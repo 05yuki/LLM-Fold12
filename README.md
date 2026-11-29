@@ -1,4 +1,4 @@
-# v100-p12-bf16
+# p12-bf16
 
 **Model-agnostic & GPU-agnostic 12-bit exact BF16 (`p12`) linear & MoE runtime for NVIDIA GPUs (SM70 Volta through SM120 Blackwell), with native SM70/SM75 FlashDecoding & 2-tier KV overflow.**
 
@@ -58,8 +58,8 @@ All CUDA kernels use portable standard CUDA primitives (verified to compile clea
 ## Quickstart
 
 ```bash
-git clone https://github.com/05yuki/v100-p12-bf16.git
-cd v100-p12-bf16
+git clone https://github.com/05yuki/p12-bf16.git
+cd p12-bf16
 
 # 1. Build all 3 CUDA libraries for your GPU arch and run all 16 CPU + GPU bit-exact tests
 ./setup.sh
