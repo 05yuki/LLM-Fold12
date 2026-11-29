@@ -104,7 +104,7 @@ else
   EXTRA_ARGS+=(--enable-prefix-caching)
 fi
 
-echo "[p12-bf16] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
+echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
 
 exec vllm serve "$MODEL" \
   --served-model-name "$SERVED_NAME" \
