@@ -1,8 +1,11 @@
 # v100-p12-bf16
 
-**Model-agnostic 12-bit exact BF16 (`p12`) linear & MoE runtime + native SM70 FlashDecoding & 2-tier KV overflow for Tesla V100 (SM70).**
+**Model-agnostic & GPU-agnostic 12-bit exact BF16 (`p12`) linear & MoE runtime for NVIDIA GPUs (SM70 Volta through SM120 Blackwell), with native SM70/SM75 FlashDecoding & 2-tier KV overflow.**
 
-Point `MODEL=` at **any unmodified Hugging Face BF16 `safetensors` checkpoint** — Dense, Hybrid (GDN/Mamba + Attention), or Mixture-of-Experts (3D fused or 2D per-expert) — and serve it on Tesla V100 GPUs with ~25% weight VRAM reduction, zero offline conversion, and native SM70 CUDA kernels.
+Point `MODEL=` at **any unmodified Hugging Face BF16 `safetensors` checkpoint** — Dense, Hybrid (GDN/Mamba + Attention), or Mixture-of-Experts (3D fused or 2D per-expert) — and serve it with ~25% weight VRAM reduction, zero offline conversion, and automatic per-architecture dispatch:
+
+- **SM80+ (Ampere / Ada / Hopper / Blackwell — A100, RTX 30/40/50, L40S, H100)**: Runs natively in **`--dtype bfloat16`** with BF16 I/O decode (`gemv_p12_bf16`, `gemv_p12_bf16_act_m`, `p12_moe_fwd_bf16`) and bit-exact BF16 unpack (`unpack_bf16_u16`, `p12_moe_unpack_range_bf16`) into BF16 Tensor Core cuBLAS — **zero FP16 conversion on both decode and prefill**, alongside vLLM's default FlashAttention-2/3.
+- **SM70 / SM75 (Volta / Turing — V100, T4, RTX 20)**: Runs in **`--dtype half`** with exact BF16 → FP32 decode GEMV/MoE kernels plus native SM70 FlashDecoding (`float16` & `fp8_e5m2`), blocked cuBLAS FP16 GEMM prefill, and dynamic SM-count split-K scaling.
 
 Even models that **physically exceed total GPU VRAM in raw BF16** (such as **Qwen3.5-35B-A3B at 67.0 GB BF16 on 64 GB 4× V100-16GB**) fit cleanly with >120K pure-GPU `float16` KV cache and run at **139.5 tok/s** decode / **1,305 tok/s** cold prefill.
 
@@ -25,31 +28,31 @@ All benchmarks run on unmodified BF16 `safetensors` checkpoints with cold prefil
 
 ## Precision Scope (What Is and Isn't Bit-Exact)
 
-- **Packed linear & MoE expert weights**: Stored bit-for-bit in 12-bit `p12` exponent planes + CSR escape tables (`-0.0` normalized to `+0.0`). Directly verified on V100 GPU by `tests/test_p12_roundtrip.py` and `tests/test_p12_moe_roundtrip.py` (`pack_gpu()` / `pack_moe_gpu()` → CUDA `unpack_bf16_u16` / `p12_moe_unpack_bf16_u16`: **0 bit mismatches**, including sub-FP16-range `1e-20` and `1e8` outliers).
-- **Decode path (`M <= 12` linear, `M <= 16` MoE)**: `decode_p12` reconstructs every packed BF16 weight bit identically into FP32 in registers and accumulates in FP32 (no FP16 truncation of packed weights).
-- **Prefill path (`M > 12` linear, `M > 16` MoE)**: Unpacks into a small reusable FP16 scratch buffer (≤ 24 MB for MoE via chunked `p12_moe_unpack_range_h16` + `torch.bmm`) for cuBLAS FP16 Tensor Core GEMM (values outside FP16 normal/subnormal range flush/clamp during prefill).
-- **Non-packed tensors & activations**: Embeddings, RMSNorm weights, `lm_head`, and activations run in `--dtype half` (FP16).
+- **Packed linear & MoE expert weights (all GPUs)**: Stored bit-for-bit in 12-bit `p12` exponent planes + CSR escape tables (`-0.0` normalized to `+0.0`). Directly verified on GPU by `tests/test_p12_roundtrip.py` and `tests/test_p12_moe_roundtrip.py` (`pack_gpu()` / `pack_moe_gpu()` → CUDA `unpack_bf16_u16` / `p12_moe_unpack_bf16_u16` / `p12_moe_unpack_range_bf16`: **0 bit mismatches**, including sub-FP16-range `1e-20` and `1e8` outliers).
+- **Decode path (`M <= 12` linear, `M <= 16` MoE, all GPUs)**: `decode_p12` reconstructs every packed BF16 weight bit identically into FP32 in registers and accumulates in FP32. Supports both FP16 (`--dtype half`) and native BF16 (`--dtype bfloat16`) I/O.
+- **Prefill path (`M > 12` linear, `M > 16` MoE)**:
+  - **SM80+ (`--dtype bfloat16`)**: Unpacks bit-exact BF16 weights (`unpack_bf16_u16` / `p12_moe_unpack_range_bf16`) directly into BF16 scratch for BF16 Tensor Core cuBLAS — **zero FP16 conversion on prefill as well**.
+  - **SM70 / SM75 (`--dtype half`)**: Unpacks into FP16 scratch (≤ 24 MB for MoE via `p12_moe_unpack_range_h16` + `torch.bmm`) for FP16 Tensor Core cuBLAS (values outside FP16 normal/subnormal range flush/clamp during prefill).
+- **Non-packed tensors & activations**: Follow `--dtype` (`bfloat16` on SM80+, `half` on SM70/SM75).
 
 ---
 
-## Model-Agnostic Architecture
+## GPU & Model-Agnostic Architecture
 
-All components attach via seam-checked runtime hooks (`python/yuzuri_1cat/_seam.py`) that verify upstream method signatures at import time and automatically step aside if the serving engine already carries the same feature:
+All CUDA kernels use portable standard CUDA primitives (verified to compile cleanly across **`sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`**) and attach via seam-checked runtime hooks (`python/yuzuri_1cat/_seam.py`) that verify upstream signatures and step aside automatically if the serving engine already provides the feature:
 
-1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (any Dense / Hybrid / MoE linear layer), `ParallelLMHead` (128-bit `uint4` FP16 GEMV at `890 GB/s`), and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Warp-parallel CSR escape accumulation, batched `M=1..16` decode GEMV, 0 bytes spill.
-2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` for any gated MoE (`is_act_and_mul=True`, `has_bias=False`, `H, N % 16 == 0`). Supports both **3D fused** (Gemma 4, Qwen3.5) and **2D per-expert** (Qwen MTP, Mixtral) checkpoint layouts with lazy per-layer CPU allocation and immediate GPU packing (avoids host RAM OOM on 67 GB+ models).
-   - Decode (`M <= 16`): 0-spill 2-kernel fused MoE GEMV (`k_p12_moe_w13_act` + `k_p12_moe_w2_reduce`, no `atomicAdd`).
-   - Prefill (`M > 16`): single `argsort` + `bincount` + chunked `p12_moe_unpack_range_h16` (≤ 24 MB scratch) + `torch.bmm` (`11.7×` faster than per-expert loops).
-3. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`** — Native SM70 FlashDecoding CUDA kernel for both `float16` and `fp8_e5m2` (`__byte_perm` unpack, 0 bytes spill), with multi-query causal verification (`q_len <= 8`) for MTP.
-4. **`triton_gemm_prefill` & `triton_decode_segments`** — Blocked cuBLAS FP16 GEMM prefill attention and dynamic split-K scaling for low KV-head counts on SM70.
-5. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow (`0` CPU traffic until GPU KV fills) and power-of-2 hybrid KV block scaling.
+1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (any Dense / Hybrid / MoE linear layer), `ParallelLMHead` (128-bit `uint4` FP16 GEMV at `890 GB/s`), and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Auto-dispatches FP16 (`h16`) or native BF16 (`bf16`) kernels based on activation dtype.
+2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` for any gated MoE (`is_act_and_mul=True`, `has_bias=False`, `H, N % 16 == 0`). Supports both **3D fused** (Gemma 4, Qwen3.5) and **2D per-expert** (Qwen MTP, Mixtral) checkpoints with lazy per-layer CPU allocation and immediate GPU packing. Auto-dispatches FP16 or native BF16 decode (`p12_moe_fwd_{h16,bf16}`) and chunked `bmm` prefill (`p12_moe_unpack_range_{h16,bf16}`).
+3. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`** — Native FlashDecoding CUDA kernel for `TRITON_ATTN` (`float16` & `fp8_e5m2`, multi-query `q_len <= 8`, dynamic SM-count split-K scaling). Enabled automatically on SM70/SM75; disabled on SM80+ where FlashAttention-2/3 runs natively.
+4. **`triton_gemm_prefill` & `triton_decode_segments`** — Blocked cuBLAS FP16 GEMM prefill and split-K scaling for SM70/SM75 `TRITON_ATTN`.
+5. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow and power-of-2 hybrid KV block scaling (works on all GPUs).
 
 ---
 
 ## Requirements
 
-- **GPUs**: Tesla V100 (`sm_70`, 16 GB or 32 GB; also builds for any CUDA arch via `CUDA_ARCH=sm_XX`).
-- **Runtime**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (or compatible vLLM with `TRITON_ATTN` seams) + CUDA Toolkit (`nvcc`).
+- **GPUs**: Any NVIDIA GPU (`sm_70` Volta, `sm_75` Turing, `sm_80`/`sm_86` Ampere, `sm_89` Ada, `sm_90` Hopper, `sm_120` Blackwell). `setup.sh` auto-detects `CUDA_ARCH`.
+- **Runtime**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) or compatible vLLM + CUDA Toolkit (`nvcc`).
 - **Model**: Any unmodified Hugging Face BF16 `safetensors` checkpoint.
 
 ## Quickstart
@@ -58,11 +61,10 @@ All components attach via seam-checked runtime hooks (`python/yuzuri_1cat/_seam.
 git clone https://github.com/05yuki/v100-p12-bf16.git
 cd v100-p12-bf16
 
-# 1. Build all 3 CUDA libraries (libp12_v2.so, libp12_moe.so, libsm70_fp8_decode.so)
-#    and run all 14 CPU + real-GPU bit-exact unit tests
+# 1. Build all 3 CUDA libraries for your GPU arch and run all 16 CPU + GPU bit-exact tests
 ./setup.sh
 
-# 2. Serve ANY BF16 model (auto-detects MoE, VL, Hybrid, GPU count from config.json)
+# 2. Serve ANY BF16 model (auto-detects GPU arch, dtype, Attention backend, MoE/VL/Hybrid, GPU count)
 MODEL=/path/to/Qwen3.5-35B-A3B CTX=114688 CHUNK=512 ./serve.sh
 MODEL=/path/to/gemma-4-26B-A4B-it CTX=131072 ./serve.sh
 MODEL=/path/to/gemma-4-31B-it KVD=fp8_e5m2 CTX=262144 OVERFLOW_KV_GB=1.0 ./serve.sh
@@ -71,17 +73,6 @@ MODEL=/path/to/Qwen3.8-27B MTP=3 KVD=float16 CTX=262144 OVERFLOW_KV_GB=2.2 ./ser
 # 3. Verify cold prefill (cached_tokens == 0), decode speed, and needle recall
 python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --lengths 12K,40K,85K
 ```
-
-## Repository Layout
-
-- `csrc/p12_v2.cu` — 12-bit BF16 linear kernels (`gemv_p12_h16`, fused `gate_up+act`, `lm_head`, `unpack_h16`, bit-exact `unpack_bf16_u16`)
-- `csrc/p12_moe.cu` — 12-bit BF16 MoE kernels (`p12_moe_fwd_h16`, `p12_moe_unpack_range_h16`, bit-exact `p12_moe_unpack_bf16_u16`)
-- `csrc/sm70_fp8_decode.cu` — Native SM70 multi-query FlashDecoding (`float16` & `fp8_e5m2`)
-- `python/yuzuri_1cat/` — Seam-checked runtime hooks loaded via `sitecustomize.py`
-- `tests/` — 14 unit tests including real-GPU bit-exact linear & MoE verification (`14/14 PASS` on V100)
-- `setup.sh` — Builds all 3 `.so` libraries and runs tests
-- `serve.sh` — Model-agnostic launcher with `config.json` auto-detection
-- `tools/bench.py` — Cold prefill (`cached_tokens == 0` verified), decode, and needle recall benchmark
 
 ## License
 

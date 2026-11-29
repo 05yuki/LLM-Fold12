@@ -1,23 +1,20 @@
 #!/usr/bin/env bash
-# Universal model-agnostic launcher for unmodified BF16 models on Tesla V100 (SM70).
+# Universal model-agnostic & GPU-agnostic launcher for unmodified BF16 models on NVIDIA GPUs
+# (SM70 Volta / SM75 Turing / SM80+ Ampere / Ada / Hopper / Blackwell).
 #
 # Usage:
 #   MODEL=/path/to/any-hf-bf16-model ./serve.sh
 #
+# Auto-detected by default:
+#   - Compute capability: SM70/SM75 -> --dtype half + TRITON_ATTN + SM70 FlashDecoding/GEMM prefill
+#                         SM80+     -> --dtype bfloat16 (native BF16 decode + prefill) + default FA2/FA3
+#   - Architecture:       MoE / Vision-Language / Hybrid (GDN/Mamba) from config.json
+#   - GPU count:          TP up to 4 (override with TP=...)
+#
 # Common overrides:
-#   TP              Tensor parallel size (default: auto-detect GPU count, capped at 4)
-#   KVD             KV cache dtype: float16 (default) or fp8_e5m2
-#   CTX             --max-model-len (default: 131072)
-#   OVERFLOW_KV_GB  Emergency pinned-RAM KV overflow GiB/GPU (default: 0 = GPU-only)
-#   UTIL            --gpu-memory-utilization (default: 0.92)
-#   CHUNK           --max-num-batched-tokens (default: 1024; use 512 for tight VRAM)
-#   SEQS            --max-num-seqs (default: 1)
-#   TEXT_ONLY       1 (default) skips vision encoder on VL models (--language-model-only)
-#   MTP             Built-in MTP speculative tokens (default: 0 = off, e.g. 3 for Qwen3.8)
-#   MTP_MODEL       Optional external MTP drafter path (e.g. google/gemma-4-31B-it-assistant)
-#   SERVED_NAME     OpenAI model name (default: basename of MODEL)
-#   HOST / PORT     Bind address (default: 127.0.0.1:8000)
-#   EXTRA           Extra vLLM flags (e.g. tool/reasoning parser flags)
+#   TP, DTYPE, ATTN, KVD (default: auto/float16), CTX (131072), OVERFLOW_KV_GB (0),
+#   UTIL (0.92), CHUNK (1024), SEQS (1), TEXT_ONLY (1), MTP (0), MTP_MODEL,
+#   SERVED_NAME, HOST (127.0.0.1), PORT (8000), EXTRA.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,12 +26,13 @@ if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f 
   exit 1
 fi
 
+CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || echo 70)"
+CC="${CC:-70}"
 if [[ -z "${TP:-}" ]]; then
   NGPU="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l || echo 1)"
   TP=$(( NGPU > 4 ? 4 : (NGPU < 1 ? 1 : NGPU) ))
 fi
 
-# Inspect config.json to auto-detect MoE / multimodal / hybrid attributes cleanly.
 read -r IS_MOE IS_VL IS_HYBRID < <(python3 - "$MODEL" << 'PY'
 import json, os, sys
 cfg = json.load(open(os.path.join(sys.argv[1], "config.json")))
@@ -53,16 +51,31 @@ export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
 export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
 export YUZURI_1CAT_P12_LIB="$ROOT/csrc/libp12_v2.so"
 export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
-export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
 export YUZURI_1CAT_SM70_FP8_DECODE_LIB="$ROOT/csrc/libsm70_fp8_decode.so"
-export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
-export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-1024}"
-export VLLM_SM70_TRITON_ATTN_NUM_WARPS="${VLLM_SM70_TRITON_ATTN_NUM_WARPS:-8}"
+
+EXTRA_ARGS=()
+if [[ "$CC" -lt 80 ]]; then
+  DTYPE="${DTYPE:-half}"
+  KVD="${KVD:-float16}"
+  ATTN="${ATTN:-TRITON_ATTN}"
+  export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
+  export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
+  export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-1024}"
+  export VLLM_SM70_TRITON_ATTN_NUM_WARPS="${VLLM_SM70_TRITON_ATTN_NUM_WARPS:-8}"
+  EXTRA_ARGS+=(--attention-backend "$ATTN")
+else
+  DTYPE="${DTYPE:-bfloat16}"
+  KVD="${KVD:-auto}"
+  export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-0}"
+  export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-0}"
+  if [[ -n "${ATTN:-}" ]]; then
+    EXTRA_ARGS+=(--attention-backend "$ATTN")
+  fi
+fi
 
 OVERFLOW="${OVERFLOW_KV_GB:-0}"
 export YUZURI_1CAT_CPU_OVERFLOW_GIB="$OVERFLOW"
 
-EXTRA_ARGS=()
 if [[ "${TEXT_ONLY:-1}" == "1" && "$IS_VL" == "1" ]]; then
   EXTRA_ARGS+=(--language-model-only)
 fi
@@ -74,7 +87,7 @@ if [[ -n "${MTP_MODEL:-}" ]]; then
   EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"model\":\"${MTP_MODEL}\",\"num_speculative_tokens\":${MTP_N}}")
   EXTRA_ARGS+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}')
 elif [[ "$MTP" -gt 0 ]]; then
-  if [[ "$IS_HYBRID" == "1" ]]; then
+  if [[ "$IS_HYBRID" == "1" && "$CC" -lt 80 ]]; then
     export VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT=0
     export VLLM_SM70_DFLASH2_FUSED_GDN_NORM=0
     export VLLM_SM70_DFLASH2_FUSED_GDN_SPLIT=0
@@ -91,15 +104,14 @@ else
   EXTRA_ARGS+=(--enable-prefix-caching)
 fi
 
-echo "[v100-p12-bf16] model=$SERVED_NAME tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID kvd=${KVD:-float16} ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
+echo "[v100-p12-bf16] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
 
 exec vllm serve "$MODEL" \
   --served-model-name "$SERVED_NAME" \
   --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}" \
   --tensor-parallel-size "$TP" \
-  --dtype half \
-  --attention-backend "${ATTN:-TRITON_ATTN}" \
-  --kv-cache-dtype "${KVD:-float16}" \
+  --dtype "$DTYPE" \
+  --kv-cache-dtype "$KVD" \
   --max-model-len "${CTX:-131072}" \
   --gpu-memory-utilization "${UTIL:-0.92}" \
   --max-num-batched-tokens "${CHUNK:-1024}" \

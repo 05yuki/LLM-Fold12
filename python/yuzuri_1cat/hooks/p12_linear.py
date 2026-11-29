@@ -83,6 +83,26 @@ def _lib():
                 ctypes.c_int,
                 ctypes.c_void_p,
             ]
+        if hasattr(_LIB, "unpack_bf16_u16"):
+            _LIB.unpack_bf16_u16.restype = None
+            _LIB.unpack_bf16_u16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_p12_bf16"):
+            _LIB.gemv_p12_bf16.restype = None
+            _LIB.gemv_p12_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint, ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_p12_bf16_act_m"):
+            _LIB.gemv_p12_bf16_act_m.restype = None
+            _LIB.gemv_p12_bf16_act_m.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+            ]
         if hasattr(_LIB, "gemma4_post_add_pre_norm_h16"):
             _LIB.gemma4_post_add_pre_norm_h16.restype = None
             _LIB.gemma4_post_add_pre_norm_h16.argtypes = [
@@ -293,6 +313,19 @@ def _ensure_custom_op():
         M = x2.shape[0]
         if M <= gemv_max:
             if (
+                hasattr(lib, "gemv_p12_bf16")
+                and x2.dtype == torch.bfloat16
+                and (C & 15) == 0
+                and 1 <= M <= 32
+            ):
+                xb = x2 if x2.is_contiguous() else x2.contiguous()
+                out = torch.empty(M, R, dtype=torch.bfloat16, device=x.device)
+                rp_ptr = _ptr(rowptr) if ecol.numel() > 0 else ctypes.c_void_p(0)
+                lib.gemv_p12_bf16(
+                    _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
+                    _ptr(xb), _ptr(out), M, R, C, base, stream,
+                )
+            elif (
                 hasattr(lib, "gemv_p12_h16")
                 and x2.dtype == torch.float16
                 and 1 <= M <= 32
@@ -335,15 +368,26 @@ def _ensure_custom_op():
                     )
                 out = y.to(x.dtype)
         else:
-            if _SCRATCH["buf"] is None or _SCRATCH["buf"].numel() < R * C:
-                _SCRATCH["buf"] = torch.empty(
-                    max(_SCRATCH["need"], R * C), dtype=torch.float16, device=x.device
+            if x2.dtype == torch.bfloat16 and hasattr(lib, "unpack_bf16_u16"):
+                if _SCRATCH["buf"] is None or _SCRATCH["buf"].numel() < R * C:
+                    _SCRATCH["buf"] = torch.empty(
+                        max(_SCRATCH["need"], R * C), dtype=torch.bfloat16, device=x.device
+                    )
+                buf = _SCRATCH["buf"].view(torch.bfloat16)
+                lib.unpack_bf16_u16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
                 )
-            buf = _SCRATCH["buf"]
-            lib.unpack_h16(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
-            )
-            out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
+                out = torch.nn.functional.linear(x2, buf[: R * C].view(R, C))
+            else:
+                if _SCRATCH["buf"] is None or _SCRATCH["buf"].numel() < R * C:
+                    _SCRATCH["buf"] = torch.empty(
+                        max(_SCRATCH["need"], R * C), dtype=torch.float16, device=x.device
+                    )
+                buf = _SCRATCH["buf"].view(torch.float16)
+                lib.unpack_h16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
+                )
+                out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
         return out.reshape(*x.shape[:-1], R)
 
     @p12_linear.register_fake
@@ -367,6 +411,23 @@ def _ensure_custom_op():
         x2 = x.reshape(-1, C)
         M = x2.shape[0]
         lib = _lib()
+        if (
+            1 <= M <= gemv_max
+            and x2.dtype == torch.bfloat16
+            and (rows & 1) == 0
+            and (C & 15) == 0
+            and os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") == "1"
+            and hasattr(lib, "gemv_p12_bf16_act_m")
+        ):
+            xb = x2 if x2.is_contiguous() else x2.contiguous()
+            out = torch.empty(M, half_rows, dtype=torch.bfloat16, device=x.device)
+            rp_ptr = _ptr(rowptr) if ecol.numel() > 0 else ctypes.c_void_p(0)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+            lib.gemv_p12_bf16_act_m(
+                _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
+                _ptr(xb), _ptr(out), M, half_rows, C, base, act_type, stream,
+            )
+            return out.reshape(*x.shape[:-1], half_rows)
         if (
             1 <= M <= gemv_max
             and x2.dtype == torch.float16

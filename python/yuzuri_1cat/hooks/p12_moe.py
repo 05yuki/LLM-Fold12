@@ -77,6 +77,25 @@ def _lib():
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
             ]
+        if hasattr(_LIB, "p12_moe_fwd_bf16"):
+            _LIB.p12_moe_fwd_bf16.restype = None
+            _LIB.p12_moe_fwd_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "p12_moe_unpack_range_bf16"):
+            _LIB.p12_moe_unpack_range_bf16.restype = None
+            _LIB.p12_moe_unpack_range_bf16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
     return _LIB
 
 
@@ -191,22 +210,35 @@ def _ensure_custom_op():
         rp13 = _ptr(w13_rowptr) if w13_ecol.numel() > 0 else ctypes.c_void_p(0)
         rp2 = _ptr(w2_rowptr) if w2_ecol.numel() > 0 else ctypes.c_void_p(0)
 
-        if 1 <= M <= moe_gemv_max and x2.dtype == torch.float16:
-            xc = x2 if x2.is_contiguous() else x2.contiguous()
+        use_bf16 = x2.dtype == torch.bfloat16 and hasattr(lib, "p12_moe_fwd_bf16")
+        if 1 <= M <= moe_gemv_max and (x2.dtype == torch.float16 or use_bf16):
             ids32 = topk_ids.reshape(M, top_k).to(torch.int32).contiguous()
             wts32 = topk_weights.reshape(M, top_k).to(torch.float32).contiguous()
-            mid = torch.empty(M * top_k, N, dtype=torch.float16, device=x.device)
-            out = torch.empty(M, H, dtype=torch.float16, device=x.device)
-            lib.p12_moe_fwd_h16(
-                _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
-                _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
-                _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
-                M, E, H, N, top_k, act_type, stream,
-            )
+            xc = x2 if x2.is_contiguous() else x2.contiguous()
+            if use_bf16:
+                mid = torch.empty(M * top_k, N, dtype=torch.bfloat16, device=x.device)
+                out = torch.empty(M, H, dtype=torch.bfloat16, device=x.device)
+                lib.p12_moe_fwd_bf16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                    M, E, H, N, top_k, act_type, stream,
+                )
+            else:
+                mid = torch.empty(M * top_k, N, dtype=torch.float16, device=x.device)
+                out = torch.empty(M, H, dtype=torch.float16, device=x.device)
+                lib.p12_moe_fwd_h16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                    M, E, H, N, top_k, act_type, stream,
+                )
             return out.reshape(x.shape)
 
         # Prefill path (M > moe_gemv_max): single argsort + chunked batch unpack + torch.bmm (zero per-expert Python loop).
-        xh = x2.to(torch.float16)
+        use_bf16_pf = x2.dtype == torch.bfloat16 and hasattr(lib, "p12_moe_unpack_range_bf16")
+        work_dtype = torch.bfloat16 if use_bf16_pf else torch.float16
+        xh = x2 if x2.dtype == work_dtype else x2.to(work_dtype)
         flat_ids = topk_ids.reshape(-1).to(torch.int64)
         flat_wts = topk_weights.reshape(-1).to(torch.float32)
         order = torch.argsort(flat_ids, stable=False)
@@ -227,10 +259,10 @@ def _ensure_custom_op():
         need13 = chunk * 2 * N * H
         need2 = chunk * H * N
         if _SCRATCH["w13"] is None or _SCRATCH["w13"].numel() < need13 or _SCRATCH["w13"].device != x.device:
-            _SCRATCH["w13"] = torch.empty(need13, dtype=torch.float16, device=x.device)
+            _SCRATCH["w13"] = torch.empty(need13, dtype=work_dtype, device=x.device)
         if _SCRATCH["w2"] is None or _SCRATCH["w2"].numel() < need2 or _SCRATCH["w2"].device != x.device:
-            _SCRATCH["w2"] = torch.empty(need2, dtype=torch.float16, device=x.device)
-        use_range = hasattr(lib, "p12_moe_unpack_range_h16")
+            _SCRATCH["w2"] = torch.empty(need2, dtype=work_dtype, device=x.device)
+        use_range = use_bf16_pf or hasattr(lib, "p12_moe_unpack_range_h16")
 
         off = 0
         for e0 in range(0, E, chunk):
@@ -241,9 +273,18 @@ def _ensure_custom_op():
                 continue
             ec = e1 - e0
             max_c = max(chunk_counts)
-            buf13 = _SCRATCH["w13"][: ec * 2 * N * H].view(ec, 2 * N, H)
-            buf2 = _SCRATCH["w2"][: ec * H * N].view(ec, H, N)
-            if use_range:
+            buf13 = _SCRATCH["w13"].view(work_dtype)[: ec * 2 * N * H].view(ec, 2 * N, H)
+            buf2 = _SCRATCH["w2"].view(work_dtype)[: ec * H * N].view(ec, H, N)
+            if use_bf16_pf:
+                lib.p12_moe_unpack_range_bf16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(buf13), e0, ec, 2 * N, H, stream,
+                )
+                lib.p12_moe_unpack_range_bf16(
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(buf2), e0, ec, H, N, stream,
+                )
+            elif use_range:
                 lib.p12_moe_unpack_range_h16(
                     _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
                     _ptr(buf13), e0, ec, 2 * N, H, stream,
@@ -266,14 +307,14 @@ def _ensure_custom_op():
             off_end = off + c_tot
             local_e = sorted_ids[off:off_end] - e0
             local_p = pos_in_exp[off:off_end]
-            x_pad = torch.zeros((ec, max_c, H), dtype=torch.float16, device=x.device)
+            x_pad = torch.zeros((ec, max_c, H), dtype=work_dtype, device=x.device)
             x_pad[local_e, local_p] = x_sorted[off:off_end]
             gu = torch.bmm(x_pad, buf13.transpose(1, 2))
             g, u = gu.chunk(2, dim=-1)
             if act_type == 0:
-                act = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(torch.float16)
+                act = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(work_dtype)
             else:
-                act = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.float16)
+                act = (torch.nn.functional.silu(g.float()) * u.float()).to(work_dtype)
             y_pad = torch.bmm(act, buf2.transpose(1, 2))
             y_sorted[off:off_end] = y_pad[local_e, local_p]
             off = off_end

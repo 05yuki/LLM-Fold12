@@ -152,6 +152,10 @@ class TestP12ProductionCUDA(unittest.TestCase):
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
         ]
+        cls.lib.gemv_p12_bf16.restype = None
+        cls.lib.gemv_p12_bf16.argtypes = cls.lib.gemv_p12_h16.argtypes
+        cls.lib.gemv_p12_bf16_act_m.restype = None
+        cls.lib.gemv_p12_bf16_act_m.argtypes = cls.lib.gemv_p12_h16_act_m.argtypes
 
     def _make_bf16_weights(self, R: int, C: int, seed: int = 123):
         torch = self.torch
@@ -247,6 +251,47 @@ class TestP12ProductionCUDA(unittest.TestCase):
                     ref = (torch.nn.functional.silu(g) * u).to(torch.float16)
                 max_err = (y.float() - ref.float()).abs().max().item()
                 self.assertLess(max_err, 5e-3, f"gemv_p12_h16_act act={act_type} M={M} max_err={max_err}")
+
+    def test_gpu_gemv_p12_bf16_and_act_match_bf16_fp32_ref(self):
+        """Native BF16 I/O kernels (gemv_p12_bf16 & gemv_p12_bf16_act_m) match BF16->FP32 reference."""
+        torch = self.torch
+        half_R, C = 256, 1024
+        w_cpu = self._make_bf16_weights(2 * half_R, C, seed=29)
+        w_cpu[2, :8] = torch.tensor([1e-12, -1e-12, 1e-20, -1e-20, 2.5, -2.5, 4.0, -4.0], dtype=torch.bfloat16)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+        w_f32 = w_cpu.to(device=self.dev, dtype=torch.float32)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+
+        for M in (1, 4):
+            x = (torch.randn((M, C), device=self.dev, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            y = torch.empty((M, 2 * half_R), device=self.dev, dtype=torch.bfloat16)
+            self.lib.gemv_p12_bf16(
+                p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+                p["ecol"].data_ptr(), p["ev"].data_ptr(),
+                x.data_ptr(), y.data_ptr(), M, 2 * half_R, C, int(p["base"]), stream,
+            )
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w_f32.T).to(torch.bfloat16)
+            max_err = (y.float() - ref.float()).abs().max().item()
+            self.assertLess(max_err, 2e-2, f"gemv_p12_bf16 M={M} max_err={max_err}")
+
+            for act_type in (0, 1):
+                ya = torch.empty((M, half_R), device=self.dev, dtype=torch.bfloat16)
+                self.lib.gemv_p12_bf16_act_m(
+                    p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+                    p["ecol"].data_ptr(), p["ev"].data_ptr(),
+                    x.data_ptr(), ya.data_ptr(), M, half_R, C, int(p["base"]), act_type, stream,
+                )
+                torch.cuda.synchronize(self.dev)
+                gu = x.float() @ w_f32.T
+                g, u = gu[:, :half_R], gu[:, half_R:]
+                ref_a = (
+                    (torch.nn.functional.gelu(g, approximate="tanh") * u)
+                    if act_type == 0
+                    else (torch.nn.functional.silu(g) * u)
+                ).to(torch.bfloat16)
+                max_err = (ya.float() - ref_a.float()).abs().max().item()
+                self.assertLess(max_err, 2e-2, f"gemv_p12_bf16_act act={act_type} M={M} max_err={max_err}")
 
 
 if __name__ == "__main__":

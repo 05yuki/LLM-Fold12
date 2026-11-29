@@ -94,14 +94,33 @@ def _get_lib():
     return lib
 
 
-def choose_splits(num_seqs: int, num_kv_heads: int, sliding_window: int) -> int:
+_CACHED_NUM_SMS: int | None = None
+
+
+def _get_num_sms() -> int:
+    global _CACHED_NUM_SMS
+    if _CACHED_NUM_SMS is not None:
+        return _CACHED_NUM_SMS
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            _CACHED_NUM_SMS = int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+            return _CACHED_NUM_SMS
+    except Exception:
+        pass
+    return 80
+
+
+def choose_splits(num_seqs: int, num_kv_heads: int, sliding_window: int, num_sms: int | None = None) -> int:
     """Choose SM-saturating split count <= 128 for Stage 1."""
+    sms = _get_num_sms() if num_sms is None else num_sms
     if sliding_window > 0:
         # For SWA (e.g. window=1024), cap splits so each split has >= 32 tokens.
         max_useful = max(1, sliding_window // 32)
-        target = max(1, (80 + num_seqs * num_kv_heads - 1) // (num_seqs * num_kv_heads))
+        target = max(1, (sms + num_seqs * num_kv_heads - 1) // (num_seqs * num_kv_heads))
         return min(max_useful, min(128, max(8, target)))
-    target = max(1, (80 + num_seqs * num_kv_heads - 1) // (num_seqs * num_kv_heads))
+    target = max(1, (sms + num_seqs * num_kv_heads - 1) // (num_seqs * num_kv_heads))
     return min(128, max(16, target))
 
 

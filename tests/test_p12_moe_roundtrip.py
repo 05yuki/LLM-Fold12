@@ -124,6 +124,62 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
                 max_err = (y.float() - ref.to(torch.float16).float()).abs().max().item()
                 self.assertLess(max_err, 5e-3, f"p12_moe act={act_type} M={M} max_err={max_err}")
 
+    def test_gpu_moe_bf16_decode_and_range_unpack(self):
+        """Native BF16 MoE decode kernel (p12_moe_fwd_bf16) and range unpack (p12_moe_unpack_range_bf16)."""
+        torch = self.torch
+        E, H, N, K = 16, 256, 64, 4
+        w13 = (torch.randn((E, 2 * N, H), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        w2 = (torch.randn((E, H, N), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        w13[0, 0, :4] = torch.tensor([1e-12, -1e-12, 3.0, -3.0], dtype=torch.bfloat16)
+        w2[0, 0, :4] = torch.tensor([1e-12, -1e-12, 2.5, -2.5], dtype=torch.bfloat16)
+        p13 = self.p12_moe.pack_moe_gpu(w13, self.dev)
+        p2 = self.p12_moe.pack_moe_gpu(w2, self.dev)
+        w13_f = w13.to(self.dev, dtype=torch.float32)
+        w2_f = w2.to(self.dev, dtype=torch.float32)
+
+        for act_type in (0, 1):
+            for M in (1, 4):
+                x = (torch.randn((M, H), device=self.dev, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+                ids = torch.randint(0, E, (M, K), device=self.dev, dtype=torch.int32)
+                wts = torch.softmax(torch.randn((M, K), device=self.dev, dtype=torch.float32), dim=-1)
+                y = torch.ops.p12.moe(
+                    x, ids, wts,
+                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["bases"],
+                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["bases"],
+                    E, H, N, act_type,
+                )
+                torch.cuda.synchronize(self.dev)
+                self.assertEqual(y.dtype, torch.bfloat16)
+                ref = torch.zeros((M, H), device=self.dev, dtype=torch.float32)
+                for m in range(M):
+                    for k in range(K):
+                        e = int(ids[m, k].item())
+                        gu = torch.nn.functional.linear(x[m].float(), w13_f[e])
+                        g, u = gu[:N], gu[N:]
+                        act = (
+                            torch.nn.functional.gelu(g, approximate="tanh") * u
+                            if act_type == 0
+                            else torch.nn.functional.silu(g) * u
+                        )
+                        ref[m] += torch.nn.functional.linear(act, w2_f[e]) * wts[m, k]
+                max_err = (y.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+                self.assertLess(max_err, 2e-2, f"p12_moe bf16 act={act_type} M={M} max_err={max_err}")
+
+        # Verify p12_moe_unpack_range_bf16 bit-exactness on experts [4..12)
+        lib = self.p12_moe._lib()
+        buf = torch.empty((8, 2 * N, H), dtype=torch.bfloat16, device=self.dev)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        lib.p12_moe_unpack_range_bf16(
+            p13["sm"].data_ptr(), p13["ex"].data_ptr(), p13["rowptr"].data_ptr(),
+            p13["ecol"].data_ptr(), p13["ev"].data_ptr(), p13["bases"].data_ptr(),
+            buf.data_ptr(), 4, 8, 2 * N, H, stream,
+        )
+        torch.cuda.synchronize(self.dev)
+        orig_i32 = w13[4:12].view(torch.int16).to(self.dev, dtype=torch.int32) & 0xFFFF
+        out_i32 = buf.view(torch.int16).to(torch.int32) & 0xFFFF
+        exp_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
+        self.assertEqual(int((out_i32 != exp_i32).sum().item()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

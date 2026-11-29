@@ -21,6 +21,21 @@ __device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, uint32_t 
   return code == 15u ? 0.f : __uint_as_float(bits);
 }
 
+__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, uint32_t base) {
+  uint32_t bits = ((b & 0x80u) << 8) | ((base + code) << 7) | (b & 0x7Fu);
+  return code == 15u ? (uint16_t)0 : (uint16_t)bits;
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t u) {
+  return __uint_as_float((uint32_t)u << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+  uint32_t u = __float_as_uint(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return (uint16_t)(u >> 16);
+}
+
 __global__ void k_gemv_p12(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
                            const int* __restrict__ rowptr, const int* __restrict__ ecol,
                            const float* __restrict__ eval, const float* __restrict__ x,
@@ -927,14 +942,37 @@ __global__ void k_gemma4_qkv_norm_rope_h16(
   }
 }
 
+__global__ void k_unpack_bf16_vec16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
+                                    uint16_t* __restrict__ out, size_t n16, uint32_t base) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n16) return;
+  uint4 sv = __ldg((const uint4*)sm + i);
+  uint2 ev = __ldg((const uint2*)ex + i);
+  uint32_t s[4] = {sv.x, sv.y, sv.z, sv.w};
+  uint32_t c[4] = {ev.x & 0xFFFFu, ev.x >> 16, ev.y & 0xFFFFu, ev.y >> 16};
+  uint32_t o[8];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    uint32_t sb = s[k], cb = c[k];
+    uint16_t u0 = decode_p12_u16(sb & 0xFFu, cb & 0xFu, base);
+    uint16_t u1 = decode_p12_u16((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base);
+    uint16_t u2 = decode_p12_u16((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base);
+    uint16_t u3 = decode_p12_u16((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base);
+    o[2 * k] = (uint32_t)u0 | ((uint32_t)u1 << 16);
+    o[2 * k + 1] = (uint32_t)u2 | ((uint32_t)u3 << 16);
+  }
+  uint4* out16 = (uint4*)out;
+  out16[2 * i] = make_uint4(o[0], o[1], o[2], o[3]);
+  out16[2 * i + 1] = make_uint4(o[4], o[5], o[6], o[7]);
+}
+
 __global__ void k_unpack_bf16_u16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
                                   uint16_t* __restrict__ out, size_t total, uint32_t base) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   uint8_t pb = ex[i >> 1];
   uint32_t code = (i & 1u) ? ((pb >> 4) & 0xFu) : (pb & 0xFu);
-  float v = decode_p12(sm[i], code, base);
-  out[i] = (uint16_t)(__float_as_uint(v) >> 16);
+  out[i] = decode_p12_u16(sm[i], code, base);
 }
 
 __global__ void k_esc_bf16_u16(const int* __restrict__ rowptr, const int* __restrict__ ecol,
@@ -944,6 +982,149 @@ __global__ void k_esc_bf16_u16(const int* __restrict__ rowptr, const int* __rest
   if (r >= rows) return;
   for (int j = rowptr[r]; j < rowptr[r + 1]; j++) {
     out[(size_t)r * cols + ecol[j]] = (uint16_t)(__float_as_uint(eval[j]) >> 16);
+  }
+}
+
+template <int MB>
+__global__ void k_gemv_p12_bf16_vec16(
+    const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
+    const int* __restrict__ rowptr, const int* __restrict__ ecol,
+    const float* __restrict__ eval, const uint16_t* __restrict__ x,
+    uint16_t* __restrict__ y, int rows, int cols, uint32_t base) {
+  int w = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int r = blockIdx.x * 4 + w;
+  if (r >= rows) return;
+  const uint4* sm16 = (const uint4*)(sm + (size_t)r * cols);
+  const uint2* ex8 = (const uint2*)(ex + (size_t)r * (cols >> 1));
+  float acc[MB];
+#pragma unroll
+  for (int m = 0; m < MB; ++m) acc[m] = 0.f;
+  int n16 = cols >> 4;
+  for (int q = lane; q < n16; q += 32) {
+    uint4 sv = __ldg(sm16 + q);
+    uint2 ev = __ldg(ex8 + q);
+    uint32_t s[4] = {sv.x, sv.y, sv.z, sv.w};
+    uint32_t c[4] = {ev.x & 0xFFFFu, ev.x >> 16, ev.y & 0xFFFFu, ev.y >> 16};
+    float wf[16];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      uint32_t sb = s[k], cb = c[k];
+      wf[4 * k + 0] = decode_p12(sb & 0xFFu, cb & 0xFu, base);
+      wf[4 * k + 1] = decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base);
+      wf[4 * k + 2] = decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base);
+      wf[4 * k + 3] = decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base);
+    }
+#pragma unroll
+    for (int m = 0; m < MB; ++m) {
+      const uint4* xv = (const uint4*)(x + (size_t)m * cols + (q << 4));
+      uint4 x0 = __ldg(xv);
+      uint4 x1 = __ldg(xv + 1);
+      uint32_t xu[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        acc[m] = fmaf(wf[2 * k], bf16_to_f32((uint16_t)(xu[k] & 0xFFFFu)), acc[m]);
+        acc[m] = fmaf(wf[2 * k + 1], bf16_to_f32((uint16_t)(xu[k] >> 16)), acc[m]);
+      }
+    }
+  }
+  int s0 = rowptr[r], s1 = rowptr[r + 1];
+  for (int i = s0 + lane; i < s1; i += 32) {
+    int c = ecol[i];
+    float ev = eval[i];
+#pragma unroll
+    for (int m = 0; m < MB; ++m) {
+      acc[m] = fmaf(ev, bf16_to_f32(__ldg(x + (size_t)m * cols + c)), acc[m]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < MB; ++m) {
+    for (int o = 16; o > 0; o >>= 1) acc[m] += __shfl_down_sync(0xffffffffu, acc[m], o);
+    if (lane == 0) y[(size_t)m * rows + r] = f32_to_bf16_rn(acc[m]);
+  }
+}
+
+template <int MB>
+__global__ void k_gemv_p12_bf16_act_m(
+    const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
+    const int* __restrict__ rowptr, const int* __restrict__ ecol,
+    const float* __restrict__ eval, const uint16_t* __restrict__ x,
+    uint16_t* __restrict__ y, int half_rows, int cols, uint32_t base, int act_type) {
+  int w = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int r = blockIdx.x * 4 + w;
+  if (r >= half_rows) return;
+  int r_u = r + half_rows;
+  const uint4* smg = (const uint4*)(sm + (size_t)r * cols);
+  const uint2* exg = (const uint2*)(ex + (size_t)r * (cols >> 1));
+  const uint4* smu = (const uint4*)(sm + (size_t)r_u * cols);
+  const uint2* exu = (const uint2*)(ex + (size_t)r_u * (cols >> 1));
+  float ag[MB], au[MB];
+#pragma unroll
+  for (int m = 0; m < MB; ++m) { ag[m] = 0.f; au[m] = 0.f; }
+  int n16 = cols >> 4;
+  for (int q = lane; q < n16; q += 32) {
+    uint4 svg = __ldg(smg + q), svu = __ldg(smu + q);
+    uint2 evg = __ldg(exg + q), evu = __ldg(exu + q);
+    uint32_t sg[4] = {svg.x, svg.y, svg.z, svg.w};
+    uint32_t cg[4] = {evg.x & 0xFFFFu, evg.x >> 16, evg.y & 0xFFFFu, evg.y >> 16};
+    uint32_t su[4] = {svu.x, svu.y, svu.z, svu.w};
+    uint32_t cu[4] = {evu.x & 0xFFFFu, evu.x >> 16, evu.y & 0xFFFFu, evu.y >> 16};
+    float wg[16], wu[16];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      uint32_t sbg = sg[k], cbg = cg[k], sbu = su[k], cbu = cu[k];
+      wg[4 * k + 0] = decode_p12(sbg & 0xFFu, cbg & 0xFu, base);
+      wg[4 * k + 1] = decode_p12((sbg >> 8) & 0xFFu, (cbg >> 4) & 0xFu, base);
+      wg[4 * k + 2] = decode_p12((sbg >> 16) & 0xFFu, (cbg >> 8) & 0xFu, base);
+      wg[4 * k + 3] = decode_p12((sbg >> 24) & 0xFFu, (cbg >> 12) & 0xFu, base);
+      wu[4 * k + 0] = decode_p12(sbu & 0xFFu, cbu & 0xFu, base);
+      wu[4 * k + 1] = decode_p12((sbu >> 8) & 0xFFu, (cbu >> 4) & 0xFu, base);
+      wu[4 * k + 2] = decode_p12((sbu >> 16) & 0xFFu, (cbu >> 8) & 0xFu, base);
+      wu[4 * k + 3] = decode_p12((sbu >> 24) & 0xFFu, (cbu >> 12) & 0xFu, base);
+    }
+#pragma unroll
+    for (int m = 0; m < MB; ++m) {
+      const uint4* xv = (const uint4*)(x + (size_t)m * cols + (q << 4));
+      uint4 x0 = __ldg(xv);
+      uint4 x1 = __ldg(xv + 1);
+      uint32_t xu[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        float xf0 = bf16_to_f32((uint16_t)(xu[k] & 0xFFFFu));
+        float xf1 = bf16_to_f32((uint16_t)(xu[k] >> 16));
+        ag[m] = fmaf(wg[2 * k], xf0, ag[m]);
+        ag[m] = fmaf(wg[2 * k + 1], xf1, ag[m]);
+        au[m] = fmaf(wu[2 * k], xf0, au[m]);
+        au[m] = fmaf(wu[2 * k + 1], xf1, au[m]);
+      }
+    }
+  }
+  int g0 = rowptr[r], g1 = rowptr[r + 1];
+  for (int i = g0 + lane; i < g1; i += 32) {
+    int c = ecol[i]; float ev = eval[i];
+#pragma unroll
+    for (int m = 0; m < MB; ++m) ag[m] = fmaf(ev, bf16_to_f32(__ldg(x + (size_t)m * cols + c)), ag[m]);
+  }
+  int u0 = rowptr[r_u], u1 = rowptr[r_u + 1];
+  for (int i = u0 + lane; i < u1; i += 32) {
+    int c = ecol[i]; float ev = eval[i];
+#pragma unroll
+    for (int m = 0; m < MB; ++m) au[m] = fmaf(ev, bf16_to_f32(__ldg(x + (size_t)m * cols + c)), au[m]);
+  }
+#pragma unroll
+  for (int m = 0; m < MB; ++m) {
+    for (int o = 16; o > 0; o >>= 1) {
+      ag[m] += __shfl_down_sync(0xffffffffu, ag[m], o);
+      au[m] += __shfl_down_sync(0xffffffffu, au[m], o);
+    }
+    if (lane == 0) {
+      float g = ag[m];
+      float act = (act_type == 0)
+          ? (0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+          : (g / (1.0f + expf(-g)));
+      y[(size_t)m * half_rows + r] = f32_to_bf16_rn(act * au[m]);
+    }
   }
 }
 
@@ -1025,10 +1206,86 @@ void unpack_h16(const void* sm, const void* ex, const void* rowptr, const void* 
 void unpack_bf16_u16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
                      void* out, int rows, int cols, unsigned base, void* stream) {
   size_t total = (size_t)rows * cols;
-  k_unpack_bf16_u16<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-      (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, total, base);
+  if ((total & 15) == 0 && (((uintptr_t)sm & 15) == 0) && (((uintptr_t)ex & 7) == 0) && (((uintptr_t)out & 15) == 0)) {
+    size_t n16 = total >> 4;
+    k_unpack_bf16_vec16<<<(unsigned)((n16 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, n16, base);
+  } else {
+    k_unpack_bf16_u16<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, total, base);
+  }
   k_esc_bf16_u16<<<(rows + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
       (const int*)rowptr, (const int*)ecol, (const float*)eval, (uint16_t*)out, rows, cols);
+}
+
+void gemv_p12_bf16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
+                   const void* x, void* y, int M, int rows, int cols, unsigned base, void* stream) {
+  const int grid = (rows + 3) >> 2;
+  cudaStream_t s = (cudaStream_t)stream;
+  const uint16_t* xp = (const uint16_t*)x;
+  uint16_t* yp = (uint16_t*)y;
+  int off = 0;
+  while (off < M) {
+    int rem = M - off;
+    const uint16_t* xc = xp + (size_t)off * cols;
+    uint16_t* yc = yp + (size_t)off * rows;
+    if (rem >= 4) {
+      k_gemv_p12_bf16_vec16<4><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, rows, cols, base);
+      off += 4;
+    } else if (rem == 3) {
+      k_gemv_p12_bf16_vec16<3><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, rows, cols, base);
+      off += 3;
+    } else if (rem == 2) {
+      k_gemv_p12_bf16_vec16<2><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, rows, cols, base);
+      off += 2;
+    } else {
+      k_gemv_p12_bf16_vec16<1><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, rows, cols, base);
+      off += 1;
+    }
+  }
+}
+
+void gemv_p12_bf16_act_m(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
+                         const void* x, void* y, int M, int half_rows, int cols, unsigned base, int act_type, void* stream) {
+  const int grid = (half_rows + 3) >> 2;
+  cudaStream_t s = (cudaStream_t)stream;
+  const uint16_t* xp = (const uint16_t*)x;
+  uint16_t* yp = (uint16_t*)y;
+  int off = 0;
+  while (off < M) {
+    int rem = M - off;
+    const uint16_t* xc = xp + (size_t)off * cols;
+    uint16_t* yc = yp + (size_t)off * half_rows;
+    if (rem >= 4) {
+      k_gemv_p12_bf16_act_m<4><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+      off += 4;
+    } else if (rem == 3) {
+      k_gemv_p12_bf16_act_m<3><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+      off += 3;
+    } else if (rem == 2) {
+      k_gemv_p12_bf16_act_m<2><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+      off += 2;
+    } else {
+      k_gemv_p12_bf16_act_m<1><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+      off += 1;
+    }
+  }
 }
 
 void gemv_p12_h16_act(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
