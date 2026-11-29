@@ -74,6 +74,12 @@ MODEL=/path/to/Qwen3.8-27B MTP=3 KVD=float16 CTX=262144 OVERFLOW_KV_GB=2.2 ./ser
 python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --lengths 12K,40K,85K
 ```
 
+## Related Work & Inspiration
+
+- **ZipServ** (Fan et al., ASPLOS '26, [`arXiv:2603.17435`](https://arxiv.org/abs/2603.17435)) — *Fast and Memory-Efficient LLM Inference with Hardware-Aware Lossless Compression*. Direct inspiration for replacing variable-length entropy coding with fixed-width exponent codes + outlier separation and fusing on-the-fly register decompression into the matrix-multiply kernel. While ZipServ uses 3-bit fixed-width exponent codes (7 exponents), `p12` widens this to 4-bit exponent offsets (15 contiguous exponents + CSR escape code `15`) because measured BF16 checkpoints such as Gemma 4 31B cover 96.7–97.5% in 7 exponents vs. **99.97–99.98%** in 15 exponents (~0.03% escapes), keeping the escape list tiny while preserving simple 128-bit coalesced loads (`sm` + `ex`).
+- **DFloat11** (Zhang et al., 2025, [`arXiv:2504.11651`](https://arxiv.org/abs/2504.11651)) & **ZipNN** (Hershcovitch et al., 2024, [`arXiv:2411.05239`](https://arxiv.org/abs/2411.05239)) — Foundational work showing that trained BF16 weight exponents have ~2.6 bits of entropy and can be losslessly separated from sign+mantissa bytes (via Huffman / byte-grouping).
+- **Cloudflare Unweight** (`Cf-TR-2026.04`) — Verbatim escape handling for rare exponent values.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
