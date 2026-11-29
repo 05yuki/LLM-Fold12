@@ -1,0 +1,973 @@
+"""12-bit exact BF16 linear weights on SM70 with GPU packing and vectorized kernels.
+
+- Seam verification on UnquantizedLinearMethod.{create_weights, process_weights_after_loading, apply}.
+- GPU-accelerated bit-exact p12 packing (-0.0 normalized to +0.0).
+- Decode (M <= 12): bit-exact BF16 -> FP32 reconstruction in registers + FP32 accumulation.
+- Prefill (M > 12): unpacks to reusable FP16 scratch buffer for cuBLAS Tensor Core GEMM.
+
+Opt-in via YUZURI_1CAT_P12_LINEAR=1 (or legacy P12_LINEAR=1).
+"""
+import ctypes
+import os
+
+from yuzuri_1cat import _features, _finder, _seam
+
+HOOK = "p12_linear"
+_features.register(
+    HOOK,
+    optional=_features.OPT,
+    group="sm70_bf16",
+    what="12-bit exact BF16 linear weights with GPU packing and SM70 GEMV/unpack kernels",
+)
+
+_LIB = None
+_SCRATCH = {"buf": None, "need": 0}
+_TOT = {"n": 0, "packed": 0, "fp16": 0, "esc": 0}
+_OP_REGISTERED = False
+
+
+def _enabled() -> bool:
+    return (
+        os.environ.get("YUZURI_1CAT_P12_LINEAR", "0") == "1"
+        or os.environ.get("P12_LINEAR", "0") == "1"
+    )
+
+
+def _find_lib_path() -> str:
+    env_path = os.environ.get("YUZURI_1CAT_P12_LIB") or os.environ.get("P12_LIB")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
+    cand = os.path.join(root, "csrc", "libp12_v2.so")
+    if os.path.exists(cand):
+        return cand
+    raise FileNotFoundError("yuzuri-1cat: libp12_v2.so not found (run ./setup.sh or set YUZURI_1CAT_P12_LIB)")
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        _LIB = ctypes.CDLL(_find_lib_path())
+        _LIB.gemv_p12.restype = None
+        _LIB.unpack_h16.restype = None
+        if hasattr(_LIB, "gemv_p12_h16"):
+            _LIB.gemv_p12_h16.restype = None
+            _LIB.gemv_p12_h16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_p12_h16_act"):
+            _LIB.gemv_p12_h16_act.restype = None
+            _LIB.gemv_p12_h16_act.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_post_add_pre_norm_h16"):
+            _LIB.gemma4_post_add_pre_norm_h16.restype = None
+            _LIB.gemma4_post_add_pre_norm_h16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_post_add_scale_h16"):
+            _LIB.gemma4_post_add_scale_h16.restype = None
+            _LIB.gemma4_post_add_scale_h16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_qkv_norm_rope_h16"):
+            _LIB.gemma4_qkv_norm_rope_h16.restype = None
+            _LIB.gemma4_qkv_norm_rope_h16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_f16_vec8"):
+            _LIB.gemv_f16_vec8.restype = None
+            _LIB.gemv_f16_vec8.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_f16_vec8_m"):
+            _LIB.gemv_f16_vec8_m.restype = None
+            _LIB.gemv_f16_vec8_m.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemv_p12_h16_act_m"):
+            _LIB.gemv_p12_h16_act_m.restype = None
+            _LIB.gemv_p12_h16_act_m.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_post_add_pre_norm_h16_m"):
+            _LIB.gemma4_post_add_pre_norm_h16_m.restype = None
+            _LIB.gemma4_post_add_pre_norm_h16_m.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_post_add_scale_h16_m"):
+            _LIB.gemma4_post_add_scale_h16_m.restype = None
+            _LIB.gemma4_post_add_scale_h16_m.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+        if hasattr(_LIB, "gemma4_qkv_norm_rope_h16_m"):
+            _LIB.gemma4_qkv_norm_rope_h16_m.restype = None
+            _LIB.gemma4_qkv_norm_rope_h16_m.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+    return _LIB
+
+
+def _ptr(t):
+    return ctypes.c_void_p(t.data_ptr())
+
+
+def pack_gpu(w_cpu, dev):
+    """Bit-exact GPU port of p12.pack(w): ~24x faster than CPU packing."""
+    import torch
+
+    w = w_cpu.to(dev)
+    R, C = w.shape
+    u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    e = (u >> 7) & 0xFF
+    h = torch.bincount(e.reshape(-1), minlength=256).double()
+    cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
+    base = int((cs[15:] - cs[:-15]).argmax().item())
+    code = e - base
+    esc = (code < 0) | (code > 14)
+    sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+    sm = torch.where(esc, torch.zeros_like(sm), sm)
+    code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+    ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
+    nz = esc & (u != 0) & (u != 0x8000)
+    idx = nz.nonzero(as_tuple=False)
+    rows, cols = idx[:, 0], idx[:, 1]
+    rowptr = torch.zeros(R + 1, dtype=torch.int32, device=dev)
+    if rows.numel() > 0:
+        rowptr[1:] = torch.bincount(rows, minlength=R).cumsum(0).to(torch.int32)
+    ebits = u[rows, cols].to(torch.int16)
+    ev = ebits.view(torch.bfloat16).float()
+    n_esc = int(esc.sum().item())
+    del w, u, e, h, cs, code, esc, code_u8, nz, idx, rows, ebits
+    return dict(
+        sm=sm,
+        ex=ex,
+        rowptr=rowptr,
+        ecol=cols.to(torch.int32),
+        ev=ev,
+        base=base,
+        shape=(R, C),
+        n_esc=n_esc,
+    )
+
+
+def _ensure_custom_op():
+    global _OP_REGISTERED
+    if _OP_REGISTERED:
+        return
+    import torch
+
+    try:
+        import vllm.logger as _vl
+        _cls = getattr(_vl, "_VllmLogger", None)
+        if _cls is not None:
+            for _m in ("info_once", "warning_once", "debug_once"):
+                _fn = getattr(_cls, _m, None)
+                if _fn is not None:
+                    torch._dynamo.config.ignore_logger_methods.add(_fn)
+    except Exception:
+        pass
+
+    gemv_max = int(os.environ.get("P12_GEMV_MAX", "12"))
+
+    @torch.library.custom_op("p12::linear", mutates_args=())
+    def p12_linear(
+        x: torch.Tensor,
+        sm: torch.Tensor,
+        ex: torch.Tensor,
+        rowptr: torch.Tensor,
+        ecol: torch.Tensor,
+        ev: torch.Tensor,
+        rows: int,
+        base: int,
+    ) -> torch.Tensor:
+        R, C = rows, x.shape[-1]
+        lib = _lib()
+        stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+        x2 = x.reshape(-1, C)
+        M = x2.shape[0]
+        if M <= gemv_max:
+            if (
+                hasattr(lib, "gemv_p12_h16")
+                and x2.dtype == torch.float16
+                and 1 <= M <= 32
+                and os.environ.get("YUZURI_1CAT_P12_H16", "1") == "1"
+            ):
+                xh = x2 if x2.is_contiguous() else x2.contiguous()
+                out = torch.empty(M, R, dtype=torch.float16, device=x.device)
+                rp_ptr = _ptr(rowptr) if ecol.numel() > 0 else ctypes.c_void_p(0)
+                lib.gemv_p12_h16(
+                    _ptr(sm),
+                    _ptr(ex),
+                    rp_ptr,
+                    _ptr(ecol),
+                    _ptr(ev),
+                    _ptr(xh),
+                    _ptr(out),
+                    M,
+                    R,
+                    C,
+                    base,
+                    stream,
+                )
+            else:
+                xf = x2.float().contiguous()
+                y = torch.empty(M, R, dtype=torch.float32, device=x.device)
+                for i in range(M):
+                    lib.gemv_p12(
+                        _ptr(sm),
+                        _ptr(ex),
+                        _ptr(rowptr),
+                        _ptr(ecol),
+                        _ptr(ev),
+                        ctypes.c_void_p(xf.data_ptr() + 4 * C * i),
+                        ctypes.c_void_p(y.data_ptr() + 4 * R * i),
+                        R,
+                        C,
+                        base,
+                        128,
+                        stream,
+                    )
+                out = y.to(x.dtype)
+        else:
+            if _SCRATCH["buf"] is None or _SCRATCH["buf"].numel() < R * C:
+                _SCRATCH["buf"] = torch.empty(
+                    max(_SCRATCH["need"], R * C), dtype=torch.float16, device=x.device
+                )
+            buf = _SCRATCH["buf"]
+            lib.unpack_h16(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
+            )
+            out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
+        return out.reshape(*x.shape[:-1], R)
+
+    @p12_linear.register_fake
+    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, base):
+        return x.new_empty((*x.shape[:-1], rows))
+
+    @torch.library.custom_op("p12::gate_up_act", mutates_args=())
+    def p12_gate_up_act(
+        x: torch.Tensor,
+        sm: torch.Tensor,
+        ex: torch.Tensor,
+        rowptr: torch.Tensor,
+        ecol: torch.Tensor,
+        ev: torch.Tensor,
+        rows: int,
+        base: int,
+        act_type: int,
+    ) -> torch.Tensor:
+        half_rows = rows // 2
+        C = x.shape[-1]
+        x2 = x.reshape(-1, C)
+        M = x2.shape[0]
+        lib = _lib()
+        if (
+            1 <= M <= gemv_max
+            and x2.dtype == torch.float16
+            and (rows & 1) == 0
+            and (C & 15) == 0
+            and os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") == "1"
+            and (hasattr(lib, "gemv_p12_h16_act_m") or (M == 1 and hasattr(lib, "gemv_p12_h16_act")))
+        ):
+            xh = x2 if x2.is_contiguous() else x2.contiguous()
+            out = torch.empty(M, half_rows, dtype=torch.float16, device=x.device)
+            rp_ptr = _ptr(rowptr) if ecol.numel() > 0 else ctypes.c_void_p(0)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+            if hasattr(lib, "gemv_p12_h16_act_m"):
+                lib.gemv_p12_h16_act_m(
+                    _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
+                    _ptr(xh), _ptr(out), M, half_rows, C, base, act_type, stream,
+                )
+            else:
+                lib.gemv_p12_h16_act(
+                    _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
+                    _ptr(xh), _ptr(out), half_rows, C, base, act_type, stream,
+                )
+            return out.reshape(*x.shape[:-1], half_rows)
+        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, base)
+        g, u = gu.chunk(2, dim=-1)
+        if act_type == 0:
+            out = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(g.dtype)
+        else:
+            out = (torch.nn.functional.silu(g.float()) * u.float()).to(g.dtype)
+        return out.reshape(*x.shape[:-1], half_rows)
+
+    @p12_gate_up_act.register_fake
+    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, base, act_type):
+        return x.new_empty((*x.shape[:-1], rows // 2))
+
+    @torch.library.custom_op("p12::gemma4_post_add_pre_norm", mutates_args=())
+    def p12_gemma4_post_add_pre_norm(
+        x: torch.Tensor,
+        res: torch.Tensor,
+        w_post: torch.Tensor,
+        w_pre: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        N = x.shape[-1]
+        x2 = x.reshape(-1, N)
+        r2 = res.reshape(-1, N)
+        lib = _lib()
+        M = x2.shape[0]
+        if (
+            M >= 1
+            and x2.dtype == torch.float16
+            and r2.dtype == torch.float16
+            and w_post.dtype == torch.float16
+            and w_pre.dtype == torch.float16
+            and N <= 12288
+            and (hasattr(lib, "gemma4_post_add_pre_norm_h16_m") or (M == 1 and hasattr(lib, "gemma4_post_add_pre_norm_h16")))
+        ):
+            xc = x2 if x2.is_contiguous() else x2.contiguous()
+            rc = r2 if r2.is_contiguous() else r2.contiguous()
+            res_out = torch.empty_like(rc)
+            norm_out = torch.empty_like(xc)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+            if hasattr(lib, "gemma4_post_add_pre_norm_h16_m"):
+                lib.gemma4_post_add_pre_norm_h16_m(
+                    _ptr(xc), _ptr(rc), _ptr(w_post), _ptr(w_pre),
+                    _ptr(res_out), _ptr(norm_out), M, N, eps, stream,
+                )
+            else:
+                lib.gemma4_post_add_pre_norm_h16(
+                    _ptr(xc), _ptr(rc), _ptr(w_post), _ptr(w_pre),
+                    _ptr(res_out), _ptr(norm_out), N, eps, stream,
+                )
+            return res_out.reshape(res.shape), norm_out.reshape(x.shape)
+        xf = x.float()
+        hn = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * w_post
+        r_new = hn + res
+        rf = r_new.float()
+        no = (rf * torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * w_pre
+        return r_new, no
+
+    @p12_gemma4_post_add_pre_norm.register_fake
+    def _p12_gemma4_post_add_pre_norm_fake(x, res, w_post, w_pre, eps):
+        return res.new_empty(res.shape), x.new_empty(x.shape)
+
+    @torch.library.custom_op("p12::gemma4_post_add_scale", mutates_args=())
+    def p12_gemma4_post_add_scale(
+        x: torch.Tensor,
+        res: torch.Tensor,
+        w_post: torch.Tensor,
+        scalar: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        N = x.shape[-1]
+        x2 = x.reshape(-1, N)
+        r2 = res.reshape(-1, N)
+        lib = _lib()
+        M = x2.shape[0]
+        if (
+            M >= 1
+            and x2.dtype == torch.float16
+            and r2.dtype == torch.float16
+            and w_post.dtype == torch.float16
+            and scalar.dtype == torch.float16
+            and N <= 12288
+            and (hasattr(lib, "gemma4_post_add_scale_h16_m") or (M == 1 and hasattr(lib, "gemma4_post_add_scale_h16")))
+        ):
+            xc = x2 if x2.is_contiguous() else x2.contiguous()
+            rc = r2 if r2.is_contiguous() else r2.contiguous()
+            out = torch.empty_like(xc)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+            if hasattr(lib, "gemma4_post_add_scale_h16_m"):
+                lib.gemma4_post_add_scale_h16_m(
+                    _ptr(xc), _ptr(rc), _ptr(w_post), _ptr(scalar),
+                    _ptr(out), M, N, eps, stream,
+                )
+            else:
+                lib.gemma4_post_add_scale_h16(
+                    _ptr(xc), _ptr(rc), _ptr(w_post), _ptr(scalar),
+                    _ptr(out), N, eps, stream,
+                )
+            return out.reshape(x.shape)
+        xf = x.float()
+        hn = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(x.dtype) * w_post
+        return (hn + res) * scalar
+
+    @p12_gemma4_post_add_scale.register_fake
+    def _p12_gemma4_post_add_scale_fake(x, res, w_post, scalar, eps):
+        return x.new_empty(x.shape)
+
+    @torch.library.custom_op("p12::gemma4_qkv_norm_rope", mutates_args=())
+    def p12_gemma4_qkv_norm_rope(
+        qkv: torch.Tensor,
+        q_w: torch.Tensor,
+        k_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions: torch.Tensor,
+        nq: int,
+        nkv: int,
+        head_dim: int,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_size = nq * head_dim
+        kv_size = nkv * head_dim
+        qkv2 = qkv.reshape(-1, q_size + 2 * kv_size)
+        rot_dim = cos_sin.shape[-1]
+        lib = _lib()
+        M = qkv2.shape[0]
+        if (
+            M >= 1
+            and qkv2.dtype == torch.float16
+            and q_w.dtype == torch.float16
+            and k_w.dtype == torch.float16
+            and cos_sin.dtype == torch.float16
+            and positions.dtype == torch.int64
+            and head_dim <= 1024
+            and (rot_dim & 1) == 0
+            and (hasattr(lib, "gemma4_qkv_norm_rope_h16_m") or (M == 1 and hasattr(lib, "gemma4_qkv_norm_rope_h16")))
+        ):
+            qc = qkv2 if qkv2.is_contiguous() else qkv2.contiguous()
+            pc = positions if positions.is_contiguous() else positions.contiguous()
+            q_out = torch.empty(M, q_size, dtype=torch.float16, device=qkv.device)
+            k_out = torch.empty(M, kv_size, dtype=torch.float16, device=qkv.device)
+            v_out = torch.empty(M, kv_size, dtype=torch.float16, device=qkv.device)
+            stream = ctypes.c_void_p(torch.cuda.current_stream(qkv.device).cuda_stream)
+            if hasattr(lib, "gemma4_qkv_norm_rope_h16_m"):
+                lib.gemma4_qkv_norm_rope_h16_m(
+                    _ptr(qc), _ptr(q_w), _ptr(k_w), _ptr(cos_sin), _ptr(pc),
+                    _ptr(q_out), _ptr(k_out), _ptr(v_out),
+                    M, nq, nkv, head_dim, rot_dim, eps, stream,
+                )
+            else:
+                lib.gemma4_qkv_norm_rope_h16(
+                    _ptr(qc), _ptr(q_w), _ptr(k_w), _ptr(cos_sin), _ptr(pc),
+                    _ptr(q_out), _ptr(k_out), _ptr(v_out),
+                    nq, nkv, head_dim, rot_dim, eps, stream,
+                )
+            lead = qkv.shape[:-1]
+            return q_out.reshape(*lead, q_size), k_out.reshape(*lead, kv_size), v_out.reshape(*lead, kv_size)
+        q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        def _rn(t, w, nh):
+            t3 = t.unflatten(-1, (nh, head_dim))
+            tf = t3.float()
+            o = (tf * torch.rsqrt(tf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(t.dtype)
+            return o * w if w is not None else o
+        q3 = _rn(q, q_w, nq)
+        k3 = _rn(k, k_w, nkv)
+        v3 = _rn(v, None, nkv)
+        rot_half = rot_dim // 2
+        cs = cos_sin[positions]
+        cos = cs[..., :rot_half].unsqueeze(-2).to(q.dtype)
+        sin = cs[..., rot_half:].unsqueeze(-2).to(q.dtype)
+        def _rope(t3):
+            if rot_dim < head_dim:
+                t_rot, t_pass = t3[..., :rot_dim], t3[..., rot_dim:]
+            else:
+                t_rot, t_pass = t3, None
+            x1, x2 = t_rot.chunk(2, dim=-1)
+            o = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+            if t_pass is not None:
+                o = torch.cat((o, t_pass), dim=-1)
+            return o.flatten(-2, -1)
+        return _rope(q3), _rope(k3), v3.flatten(-2, -1)
+
+    @p12_gemma4_qkv_norm_rope.register_fake
+    def _p12_gemma4_qkv_norm_rope_fake(qkv, q_w, k_w, cos_sin, positions, nq, nkv, head_dim, eps):
+        lead = qkv.shape[:-1]
+        return (
+            qkv.new_empty((*lead, nq * head_dim)),
+            qkv.new_empty((*lead, nkv * head_dim)),
+            qkv.new_empty((*lead, nkv * head_dim)),
+        )
+
+    _OP_REGISTERED = True
+
+
+def _pack(layer) -> None:
+    import torch
+
+    st = layer._p12_state
+    if st["done"]:
+        return
+    w = layer.weight.data
+    dev = st["dev"]
+    p = pack_gpu(w, dev)
+    for k in ("sm", "ex", "rowptr", "ecol", "ev"):
+        layer.register_buffer("p12_" + k, p[k], persistent=False)
+    layer._p12_rows = p["shape"][0]
+    layer._p12_base = p["base"]
+    nbytes = (
+        p["sm"].numel()
+        + p["ex"].numel()
+        + p["rowptr"].numel() * 4
+        + p["ecol"].numel() * 4
+        + p["ev"].numel() * 4
+    )
+    _TOT["n"] += 1
+    _TOT["packed"] += nbytes
+    _TOT["fp16"] += w.numel() * 2
+    _TOT["esc"] += p["n_esc"]
+    _SCRATCH["need"] = max(_SCRATCH["need"], w.numel())
+    layer.weight = torch.nn.Parameter(
+        torch.empty(0, dtype=torch.float16, device=dev), requires_grad=False
+    )
+    st["done"] = True
+    if _TOT["n"] % 16 == 0:
+        torch.cuda.empty_cache()
+
+
+def _hook(m) -> None:
+    cls = getattr(m, "UnquantizedLinearMethod", None)
+    if cls is None:
+        raise _seam.SeamError("yuzuri-1cat: linear has no UnquantizedLinearMethod")
+    if not _enabled():
+        _seam.check(cls, "create_weights", ["self", "layer", "..."])
+        _seam.check(cls, "process_weights_after_loading", ["self", "layer"])
+        _seam.check(cls, "apply", ["self", "layer", "x", "..."])
+        return
+
+    import torch
+
+    _ensure_custom_op()
+    min_weights = int(os.environ.get("P12_MIN_WEIGHTS", str(1 << 22)))
+
+    def _make_create(orig):
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra,
+        ):
+            rows, cols = sum(output_partition_sizes), input_size_per_partition
+            # Never pack DFlash draft layers (they read .weight directly via F.linear).
+            _skip_draft = False
+            try:
+                import sys as _sys
+                _f = _sys._getframe(1)
+                while _f is not None:
+                    if "dflash" in _f.f_code.co_filename:
+                        _skip_draft = True
+                        break
+                    _f = _f.f_back
+            except Exception:
+                pass
+            if _skip_draft or rows * cols < min_weights or cols % 4 or params_dtype not in (torch.float16, torch.bfloat16):
+                return orig(
+                    self,
+                    layer,
+                    input_size_per_partition,
+                    output_partition_sizes,
+                    input_size,
+                    output_size,
+                    params_dtype,
+                    **extra,
+                )
+            loader = extra.pop("weight_loader")
+            n = (
+                3
+                if isinstance(layer, m.QKVParallelLinear)
+                else len(getattr(layer, "output_sizes", None) or [1])
+                if isinstance(layer, m.MergedColumnParallelLinear)
+                else 1
+            )
+            dev = torch.empty(0).device
+            st = dict(left=n, done=False, dev=dev if dev.type == "cuda" else torch.device("cuda"))
+
+            def wl(param, *a, **k):
+                if param.numel() == 0:
+                    param.data = torch.empty((rows, cols), dtype=torch.bfloat16, device="cpu")
+                loader(param, *a, **k)
+                st["left"] -= 1
+                if st["left"] == 0:
+                    _pack(layer)
+
+            weight = m.ModelWeightParameter(
+                data=torch.empty(0, dtype=torch.bfloat16, device="cpu"),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=wl,
+            )
+            layer.register_parameter("weight", weight)
+            m.set_weight_attrs(weight, extra)
+            layer._p12_state = st
+
+        return create_weights
+
+    def _make_after(orig):
+        def process_weights_after_loading(self, layer):
+            if getattr(layer, "_p12_state", None) is None:
+                return orig(self, layer)
+            _pack(layer)
+            torch.cuda.empty_cache()
+
+        return process_weights_after_loading
+
+    def _make_apply(orig):
+        def apply(self, layer, x, bias=None):
+            if hasattr(layer, "_p12_rows"):
+                out = torch.ops.p12.linear(
+                    x,
+                    layer.p12_sm,
+                    layer.p12_ex,
+                    layer.p12_rowptr,
+                    layer.p12_ecol,
+                    layer.p12_ev,
+                    layer._p12_rows,
+                    layer._p12_base,
+                )
+                return out if bias is None else out + bias
+            return orig(self, layer, x, bias)
+
+        return apply
+
+    _seam.wrap(cls, "create_weights", ["self", "layer", "..."], _make_create)
+    _seam.wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_after)
+    _seam.wrap(cls, "apply", ["self", "layer", "x", "..."], _make_apply)
+
+
+def _hook_gemma4_mlp(m) -> None:
+    cls = getattr(m, "Gemma4MLP", None)
+    if cls is None:
+        return
+    if not _enabled() or os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") != "1":
+        _seam.check(cls, "forward", ["self", "x"])
+        return
+
+    import torch
+
+    _ensure_custom_op()
+
+    def _make_forward(orig):
+        def forward(self, x):
+            gup = self.gate_up_proj
+            if (
+                hasattr(gup, "_p12_rows")
+                and getattr(gup, "bias", None) is None
+                and type(self.act_fn).__name__ == "GeluAndMul"
+                and getattr(self.act_fn, "approximate", None) == "tanh"
+            ):
+                x = torch.ops.p12.gate_up_act(
+                    x,
+                    gup.p12_sm,
+                    gup.p12_ex,
+                    gup.p12_rowptr,
+                    gup.p12_ecol,
+                    gup.p12_ev,
+                    gup._p12_rows,
+                    gup._p12_base,
+                    0,
+                )
+                x, _ = self.down_proj(x)
+                return x
+            return orig(self, x)
+
+        return forward
+
+    _seam.wrap(cls, "forward", ["self", "x"], _make_forward)
+
+    if os.environ.get("YUZURI_1CAT_P12_GEMMA4_FUSE", "1") != "1":
+        return
+
+    attn_cls = getattr(m, "Gemma4Attention", None)
+    if attn_cls is not None:
+        def _make_attn_forward(orig):
+            def forward(self, positions, hidden_states, **kwargs):
+                if (
+                    not self.is_kv_shared_layer
+                    and hasattr(self.rotary_emb, "cos_sin_cache")
+                    and getattr(self.rotary_emb, "is_neox_style", False)
+                ):
+                    qkv, _ = self.qkv_proj(hidden_states)
+                    q, k, v = torch.ops.p12.gemma4_qkv_norm_rope(
+                        qkv,
+                        self.q_norm.weight.data,
+                        self.k_norm.weight.data,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        float(self.q_norm.variance_epsilon),
+                    )
+                    attn_output = self.attn(q, k, v)
+                    output, _ = self.o_proj(attn_output)
+                    return output
+                return orig(self, positions, hidden_states, **kwargs)
+
+            return forward
+
+        _seam.wrap(attn_cls, "forward", ["self", "positions", "hidden_states", "..."], _make_attn_forward)
+
+    layer_cls = getattr(m, "Gemma4DecoderLayer", None)
+    if layer_cls is not None:
+        def _make_layer_forward(orig):
+            def forward(self, positions, hidden_states, residual, per_layer_input=None, **kwargs):
+                if not self.enable_moe_block and per_layer_input is None:
+                    residual = hidden_states
+                    hidden_states = self.input_layernorm(residual)
+                    hidden_states = self.self_attn(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        **kwargs,
+                    )
+                    residual, hidden_states = torch.ops.p12.gemma4_post_add_pre_norm(
+                        hidden_states,
+                        residual,
+                        self.post_attention_layernorm.weight.data,
+                        self.pre_feedforward_layernorm.weight.data,
+                        float(self.post_attention_layernorm.variance_epsilon),
+                    )
+                    hidden_states = self.mlp(hidden_states)
+                    hidden_states = torch.ops.p12.gemma4_post_add_scale(
+                        hidden_states,
+                        residual,
+                        self.post_feedforward_layernorm.weight.data,
+                        self.layer_scalar,
+                        float(self.post_feedforward_layernorm.variance_epsilon),
+                    )
+                    return hidden_states, None
+                return orig(self, positions, hidden_states, residual, per_layer_input=per_layer_input, **kwargs)
+
+            return forward
+
+        _seam.wrap(layer_cls, "forward", ["self", "positions", "hidden_states", "residual", "..."], _make_layer_forward)
+
+
+def _hook_lm_head(m) -> None:
+    cls = getattr(m, "UnquantizedEmbeddingMethod", None)
+    if cls is None:
+        return
+    if not _enabled() or os.environ.get("YUZURI_1CAT_P12_LM_HEAD_GEMV", "1") != "1":
+        _seam.check(cls, "apply", ["self", "layer", "x", "..."])
+        return
+
+    import torch
+
+    def _make_apply(orig):
+        def apply(self, layer, x, bias=None):
+            if (
+                bias is None
+                and x.ndim == 2
+                and 1 <= x.shape[0] <= 8
+                and x.dtype == torch.float16
+                and hasattr(layer, "weight")
+                and layer.weight.dtype == torch.float16
+                and layer.weight.is_contiguous()
+                and layer.weight.shape[0] >= 16384
+                and (layer.weight.shape[1] & 7) == 0
+            ):
+                lib = _lib()
+                M = x.shape[0]
+                if hasattr(lib, "gemv_f16_vec8_m") or (M == 1 and hasattr(lib, "gemv_f16_vec8")):
+                    xc = x if x.is_contiguous() else x.contiguous()
+                    rows, cols = layer.weight.shape
+                    out = torch.empty(M, rows, dtype=torch.float16, device=x.device)
+                    stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+                    if hasattr(lib, "gemv_f16_vec8_m"):
+                        lib.gemv_f16_vec8_m(_ptr(layer.weight), _ptr(xc), _ptr(out), M, rows, cols, stream)
+                    else:
+                        lib.gemv_f16_vec8(_ptr(layer.weight), _ptr(xc), _ptr(out), rows, cols, stream)
+                    return out
+            return orig(self, layer, x, bias)
+
+        return apply
+
+    _seam.wrap(cls, "apply", ["self", "layer", "x", "..."], _make_apply)
+
+
+def _hook_qwen_mlp(m) -> None:
+    cls = getattr(m, "Qwen2MoeMLP", None)
+    if cls is None:
+        return
+    if not _enabled() or os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") != "1":
+        _seam.check(cls, "forward", ["self", "x"])
+        return
+
+    import torch
+
+    _ensure_custom_op()
+
+    def _make_forward(orig):
+        def forward(self, x):
+            gup = self.gate_up_proj
+            if (
+                getattr(self, "expert_gate", None) is None
+                and hasattr(gup, "_p12_rows")
+                and getattr(gup, "bias", None) is None
+                and type(self.act_fn).__name__ == "SiluAndMul"
+            ):
+                x = torch.ops.p12.gate_up_act(
+                    x,
+                    gup.p12_sm,
+                    gup.p12_ex,
+                    gup.p12_rowptr,
+                    gup.p12_ecol,
+                    gup.p12_ev,
+                    gup._p12_rows,
+                    gup._p12_base,
+                    1,
+                )
+                x, _ = self.down_proj(x)
+                return x
+            return orig(self, x)
+
+        return forward
+
+    _seam.wrap(cls, "forward", ["self", "x"], _make_forward)
+
+
+def _make_swiglu_mlp_hook(cls_name: str):
+    def _hook_mlp(m) -> None:
+        cls = getattr(m, cls_name, None)
+        if cls is None:
+            return
+        if not _enabled() or os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") != "1":
+            _seam.check(cls, "forward", ["self", "x"])
+            return
+
+        import torch
+
+        _ensure_custom_op()
+
+        def _make_forward(orig):
+            def forward(self, x):
+                gup = getattr(self, "gate_up_proj", None)
+                if (
+                    gup is not None
+                    and getattr(self, "expert_gate", None) is None
+                    and hasattr(gup, "_p12_rows")
+                    and (gup._p12_rows & 1) == 0
+                    and type(getattr(self, "act_fn", None)).__name__ == "SiluAndMul"
+                ):
+                    x = torch.ops.p12.gate_up_act(
+                        x,
+                        gup.p12_sm,
+                        gup.p12_ex,
+                        gup.p12_rowptr,
+                        gup.p12_ecol,
+                        gup.p12_ev,
+                        gup._p12_rows,
+                        gup._p12_base,
+                        1,
+                    )
+                    x, _ = self.down_proj(x)
+                    return x
+                return orig(self, x)
+
+            return forward
+
+        _seam.wrap(cls, "forward", ["self", "x"], _make_forward)
+
+    return _hook_mlp
+
+
+_finder.after_import("vllm.model_executor.layers.linear", _hook, hook_name=HOOK)
+_finder.after_import("vllm.model_executor.models.gemma4", _hook_gemma4_mlp, hook_name=HOOK)
+_finder.after_import("vllm.model_executor.models.qwen2_moe", _make_swiglu_mlp_hook("Qwen2MoeMLP"), hook_name=HOOK)
+_finder.after_import("vllm.model_executor.models.llama", _make_swiglu_mlp_hook("LlamaMLP"), hook_name=HOOK)
+_finder.after_import("vllm.model_executor.models.qwen2", _make_swiglu_mlp_hook("Qwen2MLP"), hook_name=HOOK)
+_finder.after_import("vllm.model_executor.models.qwen3", _make_swiglu_mlp_hook("Qwen3MLP"), hook_name=HOOK)
+_finder.after_import("vllm.model_executor.layers.vocab_parallel_embedding", _hook_lm_head, hook_name=HOOK)

@@ -1,0 +1,253 @@
+"""Bit-exact roundtrip and CUDA kernel verification tests for p12 BF16 weights.
+
+- CPU tests verify the p12 format specification (including -0.0 -> +0.0 normalization).
+- GPU tests (run automatically when CUDA + csrc/libp12_v2.so are available) exercise the
+  actual production `p12_linear.pack_gpu()` and CUDA kernels (`unpack_bf16_u16`,
+  `gemv_p12_h16`, `gemv_p12_h16_act`, `gemv_p12_h16_act_m`) against the original BF16 tensor.
+"""
+import ctypes
+import os
+import random
+import struct
+import unittest
+
+
+def _bf16_to_u16(val: float) -> int:
+    u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+    return (u32 >> 16) & 0xFFFF
+
+
+def _pack_p12_ref(u16_rows: list[list[int]]):
+    """Reference CPU specification of p12 packing."""
+    hist = [0] * 256
+    for row in u16_rows:
+        for u in row:
+            hist[(u >> 7) & 0xFF] += 1
+    best_base, best_cov = 0, -1
+    for b in range(256 - 14):
+        cov = sum(hist[b : b + 15])
+        if cov > best_cov:
+            best_cov = cov
+            best_base = b
+
+    sm_rows = []
+    ex_rows = []
+    escapes = {}
+    for r, row in enumerate(u16_rows):
+        sm_r = []
+        codes = []
+        for c, u in enumerate(row):
+            e = (u >> 7) & 0xFF
+            code = e - best_base
+            if 0 <= code <= 14:
+                sm_r.append(((u >> 8) & 0x80) | (u & 0x7F))
+                codes.append(code)
+            else:
+                sm_r.append(0)
+                codes.append(15)
+                if u not in (0x0000, 0x8000):
+                    escapes[(r, c)] = u
+        sm_rows.append(sm_r)
+        ex_rows.append([codes[i] | (codes[i + 1] << 4) for i in range(0, len(codes), 2)])
+    return best_base, sm_rows, ex_rows, escapes
+
+
+def _unpack_p12_ref(base: int, sm_rows, ex_rows, escapes) -> list[list[int]]:
+    out = []
+    for r, (sm_r, ex_r) in enumerate(zip(sm_rows, ex_rows)):
+        row = []
+        for c, sm in enumerate(sm_r):
+            packed = ex_r[c >> 1]
+            code = (packed >> (4 if (c & 1) else 0)) & 0xF
+            if code == 15:
+                row.append(escapes.get((r, c), 0x0000))
+            else:
+                e = base + code
+                u = ((sm & 0x80) << 8) | (e << 7) | (sm & 0x7F)
+                row.append(u)
+        out.append(row)
+    return out
+
+
+class TestP12FormatSpecCPU(unittest.TestCase):
+    def test_bit_exact_roundtrip_with_outliers_and_zeros(self):
+        rng = random.Random(42)
+        rows = []
+        for _ in range(16):
+            row = []
+            for _ in range(64):
+                pick = rng.random()
+                if pick < 0.05:
+                    row.append(0x0000)  # +0.0
+                elif pick < 0.08:
+                    row.append(0x8000)  # -0.0 (normalized to +0.0)
+                elif pick < 0.13:
+                    row.append(_bf16_to_u16(rng.choice([-1e4, 1e4, -1e-12, 1e-12])))
+                else:
+                    row.append(_bf16_to_u16(rng.gauss(0.0, 0.05)))
+            rows.append(row)
+
+        base, sm, ex, esc = _pack_p12_ref(rows)
+        reconstructed = _unpack_p12_ref(base, sm, ex, esc)
+
+        expected = [[0x0000 if u == 0x8000 else u for u in row] for row in rows]
+        self.assertEqual(reconstructed, expected)
+        total = len(rows) * len(rows[0])
+        self.assertLess(len(esc) / total, 0.10)
+
+
+def _gpu_and_lib_available() -> tuple[bool, str]:
+    try:
+        import torch
+    except Exception as e:
+        return False, f"torch not installed ({e})"
+    if not torch.cuda.is_available():
+        return False, "no CUDA GPU available"
+    try:
+        from yuzuri_1cat.hooks import p12_linear
+
+        path = p12_linear._find_lib_path()
+        lib = ctypes.CDLL(path)
+        if not hasattr(lib, "unpack_bf16_u16"):
+            return False, f"{path} missing unpack_bf16_u16 (rebuild with ./setup.sh)"
+        return True, path
+    except Exception as e:
+        return False, f"libp12_v2.so unavailable ({e})"
+
+
+_HAS_GPU, _GPU_REASON = _gpu_and_lib_available()
+
+
+@unittest.skipUnless(_HAS_GPU, f"GPU p12 test skipped: {_GPU_REASON}")
+class TestP12ProductionCUDA(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        from yuzuri_1cat.hooks import p12_linear
+
+        cls.torch = torch
+        cls.p12_linear = p12_linear
+        cls.dev = torch.device("cuda:0")
+        cls.lib = ctypes.CDLL(p12_linear._find_lib_path())
+        cls.lib.unpack_bf16_u16.restype = None
+        cls.lib.unpack_bf16_u16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+        ]
+        cls.lib.gemv_p12_h16.restype = None
+        cls.lib.gemv_p12_h16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_void_p,
+        ]
+        cls.lib.gemv_p12_h16_act.restype = None
+        cls.lib.gemv_p12_h16_act.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+        ]
+        cls.lib.gemv_p12_h16_act_m.restype = None
+        cls.lib.gemv_p12_h16_act_m.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+        ]
+
+    def _make_bf16_weights(self, R: int, C: int, seed: int = 123):
+        torch = self.torch
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        w = (torch.randn((R, C), generator=g, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        # Inject +0.0, -0.0, subnormals/tiny values outside FP16 range, and large outliers.
+        u = w.view(torch.uint16).clone()
+        u[0, :16] = 0x0000
+        u[1, :16] = 0x8000  # -0.0
+        w = u.view(torch.bfloat16)
+        w[2, :8] = torch.tensor([1e-12, -1e-12, 1e-20, -1e-20, 1e4, -1e4, 1e8, -1e8], dtype=torch.bfloat16)
+        return w
+
+    def test_gpu_pack_and_cuda_decode_bit_exact(self):
+        """Production pack_gpu() -> CUDA decode_p12 (unpack_bf16_u16) matches original BF16 bits."""
+        torch = self.torch
+        R, C = 512, 1024
+        w_cpu = self._make_bf16_weights(R, C, seed=7)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+
+        out_u16 = torch.empty((R, C), dtype=torch.uint16, device=self.dev)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        self.lib.unpack_bf16_u16(
+            p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+            p["ecol"].data_ptr(), p["ev"].data_ptr(),
+            out_u16.data_ptr(), R, C, int(p["base"]), stream,
+        )
+        torch.cuda.synchronize(self.dev)
+
+        orig_i32 = w_cpu.view(torch.int16).to(self.dev, dtype=torch.int32) & 0xFFFF
+        out_i32 = out_u16.view(torch.int16).to(torch.int32) & 0xFFFF
+        expected_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
+        mismatches = int((out_i32 != expected_i32).sum().item())
+        self.assertEqual(mismatches, 0, f"Found {mismatches} bit mismatches after GPU pack -> CUDA decode")
+        self.assertGreater(p["n_esc"], 0)
+
+    def test_gpu_gemv_p12_h16_matches_bf16_fp32_ref(self):
+        """Decode GEMV (M=1 and M=4) matches exact BF16->FP32 matmul within FP16 output precision."""
+        torch = self.torch
+        R, C = 512, 1024
+        w_cpu = self._make_bf16_weights(R, C, seed=11)
+        # Keep outliers bounded for finite FP16 matmul output check while still exercising CSR escapes.
+        w_cpu[2, :8] = torch.tensor([1e-12, -1e-12, 1e-20, -1e-20, 3.5, -3.5, 7.25, -7.25], dtype=torch.bfloat16)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+        w_f32 = w_cpu.to(device=self.dev, dtype=torch.float32)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+
+        for M in (1, 4):
+            x = torch.randn((M, C), device=self.dev, dtype=torch.float16) * 0.5
+            y = torch.empty((M, R), device=self.dev, dtype=torch.float16)
+            self.lib.gemv_p12_h16(
+                p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+                p["ecol"].data_ptr(), p["ev"].data_ptr(),
+                x.data_ptr(), y.data_ptr(), M, R, C, int(p["base"]), stream,
+            )
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w_f32.T).to(torch.float16)
+            max_err = (y.float() - ref.float()).abs().max().item()
+            self.assertLess(max_err, 5e-3, f"gemv_p12_h16 M={M} max_err={max_err}")
+
+    def test_gpu_gemv_p12_h16_act_matches_bf16_fp32_ref(self):
+        """Fused gate_up + GeGLU/SwiGLU (M=1 and M=4) matches exact BF16->FP32 reference."""
+        torch = self.torch
+        half_R, C = 256, 1024
+        w_cpu = self._make_bf16_weights(2 * half_R, C, seed=19)
+        w_cpu[2, :8] = torch.tensor([1e-12, -1e-12, 1e-20, -1e-20, 2.5, -2.5, 4.0, -4.0], dtype=torch.bfloat16)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+        w_f32 = w_cpu.to(device=self.dev, dtype=torch.float32)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+
+        for act_type in (0, 1):
+            for M in (1, 4):
+                x = torch.randn((M, C), device=self.dev, dtype=torch.float16) * 0.5
+                y = torch.empty((M, half_R), device=self.dev, dtype=torch.float16)
+                if M == 1:
+                    self.lib.gemv_p12_h16_act(
+                        p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+                        p["ecol"].data_ptr(), p["ev"].data_ptr(),
+                        x.data_ptr(), y.data_ptr(), half_R, C, int(p["base"]), act_type, stream,
+                    )
+                else:
+                    self.lib.gemv_p12_h16_act_m(
+                        p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
+                        p["ecol"].data_ptr(), p["ev"].data_ptr(),
+                        x.data_ptr(), y.data_ptr(), M, half_R, C, int(p["base"]), act_type, stream,
+                    )
+                torch.cuda.synchronize(self.dev)
+                gu = x.float() @ w_f32.T
+                g, u = gu[:, :half_R], gu[:, half_R:]
+                if act_type == 0:
+                    ref = (torch.nn.functional.gelu(g, approximate="tanh") * u).to(torch.float16)
+                else:
+                    ref = (torch.nn.functional.silu(g) * u).to(torch.float16)
+                max_err = (y.float() - ref.float()).abs().max().item()
+                self.assertLess(max_err, 5e-3, f"gemv_p12_h16_act act={act_type} M={M} max_err={max_err}")
+
+
+if __name__ == "__main__":
+    unittest.main()

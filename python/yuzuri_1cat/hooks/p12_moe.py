@@ -1,0 +1,482 @@
+"""12-bit exact lossless BF16 MoE weights on SM70 with per-expert GPU packing and fused MoE GEMV.
+
+Hooks UnquantizedFusedMoEMethod.{create_weights, process_weights_after_loading, forward_cuda, forward_native}:
+- Loads unmodified BF16 MoE expert weights onto CPU without FP16 truncation or VRAM spike.
+- Packs every expert on GPU into 12-bit exact p12 planes (per-expert optimal base exponent).
+- Decode (1 <= M <= 16): 2-kernel fused indexed MoE GEMV (w13+GeGLU/SwiGLU -> w2+weighted reduce, 0 spill, no atomicAdd).
+- Prefill (M > 16): per-active-expert unpack into tiny FP16 scratch + cuBLAS Tensor Cores.
+
+Opt-in via YUZURI_1CAT_P12_MOE=1 (or automatically active when YUZURI_1CAT_P12_LINEAR=1 and YUZURI_1CAT_P12_MOE!=0).
+"""
+import ctypes
+import os
+
+from yuzuri_1cat import _features, _finder, _seam
+
+HOOK = "p12_moe"
+_features.register(
+    HOOK,
+    optional=_features.OPT,
+    group="sm70_bf16",
+    what="12-bit exact BF16 MoE expert weights with per-expert GPU packing and fused SM70 MoE GEMV",
+)
+
+_LIB = None
+_OP_REGISTERED = False
+_SCRATCH = {"w13": None, "w2": None}
+_TOT = {"layers": 0, "packed": 0, "bf16": 0, "esc": 0}
+
+
+def _enabled() -> bool:
+    v = os.environ.get("YUZURI_1CAT_P12_MOE")
+    if v is not None:
+        return v == "1"
+    return (
+        os.environ.get("YUZURI_1CAT_P12_LINEAR", "0") == "1"
+        or os.environ.get("P12_LINEAR", "0") == "1"
+    )
+
+
+def _find_lib_path() -> str:
+    env_path = os.environ.get("YUZURI_1CAT_P12_MOE_LIB")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
+    cand = os.path.join(root, "csrc", "libp12_moe.so")
+    if os.path.exists(cand):
+        return cand
+    raise FileNotFoundError("yuzuri-1cat: libp12_moe.so not found (set YUZURI_1CAT_P12_MOE_LIB)")
+
+
+def _lib():
+    global _LIB
+    if _LIB is None:
+        _LIB = ctypes.CDLL(_find_lib_path())
+        _LIB.p12_moe_fwd_h16.restype = None
+        _LIB.p12_moe_fwd_h16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        _LIB.p12_moe_unpack_expert_h16.restype = None
+        _LIB.p12_moe_unpack_expert_h16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        if hasattr(_LIB, "p12_moe_unpack_range_h16"):
+            _LIB.p12_moe_unpack_range_h16.restype = None
+            _LIB.p12_moe_unpack_range_h16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+    return _LIB
+
+
+def _ptr(t):
+    return ctypes.c_void_p(t.data_ptr())
+
+
+def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
+    """Bit-exact per-expert GPU p12 packing for [E, R, C] BF16 expert weights."""
+    import torch
+
+    E, R, C = w_cpu.shape
+    sm_all = torch.empty((E, R, C), dtype=torch.uint8, device=dev)
+    ex_all = torch.empty((E, R, C // 2), dtype=torch.uint8, device=dev)
+    bases = torch.empty(E, dtype=torch.int32, device=dev)
+    row_counts = torch.zeros(E * R, dtype=torch.int32, device=dev)
+    ecol_parts = []
+    ev_parts = []
+    n_esc = 0
+
+    for e0 in range(0, E, chunk_experts):
+        e1 = min(E, e0 + chunk_experts)
+        wc = w_cpu[e0:e1].to(dev)
+        for ei in range(e1 - e0):
+            e_idx = e0 + ei
+            w = wc[ei]
+            u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+            exp = (u >> 7) & 0xFF
+            h = torch.bincount(exp.reshape(-1), minlength=256).double()
+            cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
+            base = int((cs[15:] - cs[:-15]).argmax().item())
+            bases[e_idx] = base
+            code = exp - base
+            esc = (code < 0) | (code > 14)
+            sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+            sm = torch.where(esc, torch.zeros_like(sm), sm)
+            code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+            sm_all[e_idx].copy_(sm)
+            ex_all[e_idx].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
+            nz = esc & (u != 0) & (u != 0x8000)
+            idx = nz.nonzero(as_tuple=False)
+            if idx.numel() > 0:
+                rows_nz, cols_nz = idx[:, 0], idx[:, 1]
+                row_counts[e_idx * R : (e_idx + 1) * R] = torch.bincount(rows_nz, minlength=R).to(torch.int32)
+                ebits = u[rows_nz, cols_nz].to(torch.int16)
+                ecol_parts.append(cols_nz.to(torch.int32))
+                ev_parts.append(ebits.view(torch.bfloat16).float())
+            n_esc += int(esc.sum().item())
+        del wc
+
+    rowptr = torch.zeros(E * R + 1, dtype=torch.int32, device=dev)
+    rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
+    if ecol_parts:
+        ecol = torch.cat(ecol_parts, dim=0)
+        ev = torch.cat(ev_parts, dim=0)
+    else:
+        ecol = torch.empty(0, dtype=torch.int32, device=dev)
+        ev = torch.empty(0, dtype=torch.float32, device=dev)
+    return dict(
+        sm=sm_all,
+        ex=ex_all,
+        rowptr=rowptr,
+        ecol=ecol,
+        ev=ev,
+        bases=bases,
+        n_esc=n_esc,
+    )
+
+
+def _activation_to_type(act) -> int:
+    s = str(act).lower()
+    if "gelu" in s:
+        return 0
+    return 1
+
+
+def _ensure_custom_op():
+    global _OP_REGISTERED
+    if _OP_REGISTERED:
+        return
+    import torch
+
+    moe_gemv_max = int(os.environ.get("P12_MOE_GEMV_MAX", "16"))
+
+    @torch.library.custom_op("p12::moe", mutates_args=())
+    def p12_moe(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w13_sm: torch.Tensor,
+        w13_ex: torch.Tensor,
+        w13_rowptr: torch.Tensor,
+        w13_ecol: torch.Tensor,
+        w13_ev: torch.Tensor,
+        w13_bases: torch.Tensor,
+        w2_sm: torch.Tensor,
+        w2_ex: torch.Tensor,
+        w2_rowptr: torch.Tensor,
+        w2_ecol: torch.Tensor,
+        w2_ev: torch.Tensor,
+        w2_bases: torch.Tensor,
+        E: int,
+        H: int,
+        N: int,
+        act_type: int,
+    ) -> torch.Tensor:
+        x2 = x.reshape(-1, H)
+        M = x2.shape[0]
+        top_k = topk_ids.shape[-1]
+        lib = _lib()
+        stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+        rp13 = _ptr(w13_rowptr) if w13_ecol.numel() > 0 else ctypes.c_void_p(0)
+        rp2 = _ptr(w2_rowptr) if w2_ecol.numel() > 0 else ctypes.c_void_p(0)
+
+        if 1 <= M <= moe_gemv_max and x2.dtype == torch.float16:
+            xc = x2 if x2.is_contiguous() else x2.contiguous()
+            ids32 = topk_ids.reshape(M, top_k).to(torch.int32).contiguous()
+            wts32 = topk_weights.reshape(M, top_k).to(torch.float32).contiguous()
+            mid = torch.empty(M * top_k, N, dtype=torch.float16, device=x.device)
+            out = torch.empty(M, H, dtype=torch.float16, device=x.device)
+            lib.p12_moe_fwd_h16(
+                _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                M, E, H, N, top_k, act_type, stream,
+            )
+            return out.reshape(x.shape)
+
+        # Prefill path (M > moe_gemv_max): single argsort + chunked batch unpack + torch.bmm (zero per-expert Python loop).
+        xh = x2.to(torch.float16)
+        flat_ids = topk_ids.reshape(-1).to(torch.int64)
+        flat_wts = topk_weights.reshape(-1).to(torch.float32)
+        order = torch.argsort(flat_ids, stable=False)
+        sorted_ids = flat_ids.index_select(0, order)
+        counts_t = torch.bincount(sorted_ids, minlength=E)
+        counts = counts_t.cpu().tolist()
+        starts_t = torch.zeros(E, dtype=torch.int64, device=x.device)
+        if E > 1:
+            starts_t[1:] = counts_t[:-1].cumsum(0)
+        pos_in_exp = torch.arange(sorted_ids.numel(), dtype=torch.int64, device=x.device) - starts_t.index_select(0, sorted_ids)
+        tok_sorted = torch.div(order, top_k, rounding_mode="floor")
+        wt_sorted = flat_wts.index_select(0, order)
+        x_sorted = xh.index_select(0, tok_sorted)
+        y_sorted = torch.empty_like(x_sorted)
+
+        per_exp_bytes = (2 * N * H + H * N) * 2
+        chunk = max(1, min(16, E, 24_000_000 // max(1, per_exp_bytes)))
+        need13 = chunk * 2 * N * H
+        need2 = chunk * H * N
+        if _SCRATCH["w13"] is None or _SCRATCH["w13"].numel() < need13 or _SCRATCH["w13"].device != x.device:
+            _SCRATCH["w13"] = torch.empty(need13, dtype=torch.float16, device=x.device)
+        if _SCRATCH["w2"] is None or _SCRATCH["w2"].numel() < need2 or _SCRATCH["w2"].device != x.device:
+            _SCRATCH["w2"] = torch.empty(need2, dtype=torch.float16, device=x.device)
+        use_range = hasattr(lib, "p12_moe_unpack_range_h16")
+
+        off = 0
+        for e0 in range(0, E, chunk):
+            e1 = min(E, e0 + chunk)
+            chunk_counts = counts[e0:e1]
+            c_tot = sum(chunk_counts)
+            if c_tot == 0:
+                continue
+            ec = e1 - e0
+            max_c = max(chunk_counts)
+            buf13 = _SCRATCH["w13"][: ec * 2 * N * H].view(ec, 2 * N, H)
+            buf2 = _SCRATCH["w2"][: ec * H * N].view(ec, H, N)
+            if use_range:
+                lib.p12_moe_unpack_range_h16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(buf13), e0, ec, 2 * N, H, stream,
+                )
+                lib.p12_moe_unpack_range_h16(
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(buf2), e0, ec, H, N, stream,
+                )
+            else:
+                for idx_in_chunk in range(ec):
+                    e = e0 + idx_in_chunk
+                    lib.p12_moe_unpack_expert_h16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                        _ptr(buf13[idx_in_chunk]), e, 2 * N, H, stream,
+                    )
+                    lib.p12_moe_unpack_expert_h16(
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                        _ptr(buf2[idx_in_chunk]), e, H, N, stream,
+                    )
+            off_end = off + c_tot
+            local_e = sorted_ids[off:off_end] - e0
+            local_p = pos_in_exp[off:off_end]
+            x_pad = torch.zeros((ec, max_c, H), dtype=torch.float16, device=x.device)
+            x_pad[local_e, local_p] = x_sorted[off:off_end]
+            gu = torch.bmm(x_pad, buf13.transpose(1, 2))
+            g, u = gu.chunk(2, dim=-1)
+            if act_type == 0:
+                act = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(torch.float16)
+            else:
+                act = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.float16)
+            y_pad = torch.bmm(act, buf2.transpose(1, 2))
+            y_sorted[off:off_end] = y_pad[local_e, local_p]
+            off = off_end
+
+        out_f = torch.zeros(M, H, dtype=torch.float32, device=x.device)
+        out_f.index_add_(0, tok_sorted, y_sorted.float() * wt_sorted.unsqueeze(-1))
+        return out_f.to(x.dtype).reshape(x.shape)
+
+    @p12_moe.register_fake
+    def _p12_moe_fake(
+        x, topk_ids, topk_weights,
+        w13_sm, w13_ex, w13_rowptr, w13_ecol, w13_ev, w13_bases,
+        w2_sm, w2_ex, w2_rowptr, w2_ecol, w2_ev, w2_bases,
+        E, H, N, act_type,
+    ):
+        return x.new_empty(x.shape)
+
+    _OP_REGISTERED = True
+
+
+def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
+    import torch
+
+    p = pack_moe_gpu(param.data, dev)
+    for k in ("sm", "ex", "rowptr", "ecol", "ev", "bases"):
+        layer.register_buffer(f"p12_{prefix}_{k}", p[k], persistent=False)
+    bf16_b = param.numel() * 2
+    packed_b = sum(t.numel() * t.element_size() for k, t in p.items() if k != "n_esc")
+    _TOT["bf16"] += bf16_b
+    _TOT["packed"] += packed_b
+    _TOT["esc"] += p["n_esc"]
+    param.data = torch.empty(0, dtype=torch.float16, device=dev)
+    torch.cuda.empty_cache()
+
+
+def _hook(m) -> None:
+    cls = getattr(m, "UnquantizedFusedMoEMethod", None)
+    if cls is None:
+        raise _seam.SeamError("yuzuri-1cat: unquantized_fused_moe_method has no UnquantizedFusedMoEMethod")
+    if not _enabled():
+        _seam.check(cls, "create_weights", ["self", "layer", "..."])
+        _seam.check(cls, "process_weights_after_loading", ["self", "layer"])
+        _seam.check(cls, "forward_cuda", ["self", "layer", "x", "..."])
+        return
+
+    import torch
+
+    _ensure_custom_op()
+
+    def _make_create(orig):
+        def create_weights(
+            self,
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            if (
+                not self.moe.is_act_and_mul
+                or self.moe.has_bias
+                or (hidden_size & 15) != 0
+                or (intermediate_size_per_partition & 15) != 0
+                or params_dtype not in (torch.float16, torch.bfloat16)
+            ):
+                return orig(
+                    self,
+                    layer,
+                    num_experts,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    params_dtype,
+                    **extra_weight_attrs,
+                )
+            dev = torch.empty(0).device
+            dev = dev if dev.type == "cuda" else torch.device("cuda")
+            orig_wl = extra_weight_attrs.pop("weight_loader")
+            st = dict(
+                dev=dev,
+                E=num_experts,
+                H=hidden_size,
+                N=intermediate_size_per_partition,
+                w13_done=False,
+                w2_done=False,
+                w13_seen=set(),
+                w2_seen=set(),
+            )
+
+            def _make_wl(prefix, shape, expected_2d):
+                def wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k):
+                    if param.numel() == 0:
+                        param.data = torch.empty(shape, dtype=torch.bfloat16, device="cpu")
+                    res = orig_wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k)
+                    if loaded_weight.ndim >= 3 and loaded_weight.shape[0] == num_experts:
+                        _pack_one_tensor(layer, prefix, param, dev)
+                        st[f"{prefix}_done"] = True
+                    else:
+                        seen = st[f"{prefix}_seen"]
+                        seen.add((int(expert_id), str(shard_id)))
+                        if len(seen) >= expected_2d:
+                            _pack_one_tensor(layer, prefix, param, dev)
+                            st[f"{prefix}_done"] = True
+                            seen.clear()
+                    return res
+
+                return wl
+
+            w13_weight = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="cpu"),
+                requires_grad=False,
+            )
+            layer.register_parameter("w13_weight", w13_weight)
+            w13_attrs = dict(extra_weight_attrs)
+            w13_attrs["weight_loader"] = _make_wl(
+                "w13", (num_experts, 2 * intermediate_size_per_partition, hidden_size), 2 * num_experts
+            )
+            m.set_weight_attrs(w13_weight, w13_attrs)
+
+            w2_weight = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="cpu"),
+                requires_grad=False,
+            )
+            layer.register_parameter("w2_weight", w2_weight)
+            w2_attrs = dict(extra_weight_attrs)
+            w2_attrs["weight_loader"] = _make_wl(
+                "w2", (num_experts, hidden_size, intermediate_size_per_partition), num_experts
+            )
+            m.set_weight_attrs(w2_weight, w2_attrs)
+            layer._p12_moe_state = st
+
+        return create_weights
+
+    def _make_after(orig):
+        def process_weights_after_loading(self, layer):
+            st = getattr(layer, "_p12_moe_state", None)
+            if st is None:
+                return orig(self, layer)
+            dev = st["dev"]
+            if not st["w13_done"] and layer.w13_weight.numel() > 0:
+                _pack_one_tensor(layer, "w13", layer.w13_weight, dev)
+                st["w13_done"] = True
+            if not st["w2_done"] and layer.w2_weight.numel() > 0:
+                _pack_one_tensor(layer, "w2", layer.w2_weight, dev)
+                st["w2_done"] = True
+            layer._p12_moe_E = st["E"]
+            layer._p12_moe_H = st["H"]
+            layer._p12_moe_N = st["N"]
+            _TOT["layers"] += 1
+            torch.cuda.empty_cache()
+
+        return process_weights_after_loading
+
+    def _run_p12(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        act_type = _activation_to_type(getattr(layer, "activation", "silu"))
+        out = torch.ops.p12.moe(
+            x,
+            topk_ids,
+            topk_weights,
+            layer.p12_w13_sm,
+            layer.p12_w13_ex,
+            layer.p12_w13_rowptr,
+            layer.p12_w13_ecol,
+            layer.p12_w13_ev,
+            layer.p12_w13_bases,
+            layer.p12_w2_sm,
+            layer.p12_w2_ex,
+            layer.p12_w2_rowptr,
+            layer.p12_w2_ecol,
+            layer.p12_w2_ev,
+            layer.p12_w2_bases,
+            layer._p12_moe_E,
+            layer._p12_moe_H,
+            layer._p12_moe_N,
+            act_type,
+        )
+        if shared_experts is not None:
+            se_in = shared_experts_input if shared_experts_input is not None else x
+            if hasattr(shared_experts, "apply"):
+                from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                    SharedExpertsOrder,
+                )
+                shared_experts.apply(se_in, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
+            elif callable(shared_experts):
+                out = out + shared_experts(se_in)
+        return out
+
+    def _make_fwd(orig):
+        def forward(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+            if hasattr(layer, "_p12_moe_E"):
+                return _run_p12(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+            return orig(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+
+        return forward
+
+    _seam.wrap(cls, "create_weights", ["self", "layer", "..."], _make_create)
+    _seam.wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_after)
+    _seam.wrap(cls, "forward_cuda", ["self", "layer", "x", "..."], _make_fwd)
+    _seam.wrap(cls, "forward_native", ["self", "layer", "x", "..."], _make_fwd)
+
+
+_finder.after_import(
+    "vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method",
+    _hook,
+    hook_name=HOOK,
+)
