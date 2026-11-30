@@ -95,12 +95,32 @@ def _get_lib():
     return _LIB
 
 
-def _choose_splits(num_seqs: int, num_kv_heads: int, q_len: int, sliding_window: int, max_seq_len: int) -> int:
+def _choose_splits(
+    num_seqs: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_len: int,
+    sliding_window: int,
+    max_seq_len: int,
+) -> int:
     import torch
     sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     eff_len = min(max_seq_len, sliding_window) if (sliding_window > 0 and max_seq_len > 0) else max_seq_len
+    if q_len <= 1:
+        num_q_chunks = 1
+    else:
+        gqa = max(1, num_q_heads // max(1, num_kv_heads))
+        max_warps_q1 = 16 if head_dim == 512 else 24
+        groups_q1 = max(1, max_warps_q1 // gqa)
+        groups_q2 = max(1, 16 // gqa)
+        use_qpw2 = (head_dim <= 256 and q_len > groups_q1 and (groups_q2 * 2) > groups_q1)
+        q_per_warp = 2 if use_qpw2 else 1
+        max_groups = groups_q2 if use_qpw2 else groups_q1
+        q_chunk_size = min(q_len, max_groups * q_per_warp)
+        num_q_chunks = (q_len + q_chunk_size - 1) // max(1, q_chunk_size)
     target_ctas = sm_count * 2
-    denom = max(1, num_seqs * q_len * num_kv_heads)
+    denom = max(1, num_seqs * num_q_chunks * num_kv_heads)
     splits = max(1, (target_ctas + denom - 1) // denom)
     if eff_len > 0:
         splits = min(splits, max(1, (eff_len + 63) // 64))
@@ -313,7 +333,7 @@ def _hook_triton_attn(m) -> None:
 
             # Fast decode path: register/smem cooperative FlashDecoding directly on inline p12-KV
             if (
-                max_seqlen_q <= 8
+                max_seqlen_q <= 16
                 and num_seqs > 0
                 and num_actual_tokens == num_seqs * max_seqlen_q
                 and self.alibi_slopes is None
@@ -324,7 +344,7 @@ def _hook_triton_attn(m) -> None:
                 q_in = query[:num_actual_tokens]
                 o_out = output[:num_actual_tokens]
                 num_q_heads = q_in.shape[1]
-                splits = _choose_splits(num_seqs, num_kv_heads, max_seqlen_q, sw, int(max_seqlen_k))
+                splits = _choose_splits(num_seqs, num_q_heads, num_kv_heads, self.head_size, max_seqlen_q, sw, int(max_seqlen_k))
                 po, pm, ps = _get_decode_scratch(kv_cache.device, num_actual_tokens, num_q_heads, splits, self.head_size)
                 io_bf16 = 1 if q_in.dtype == torch.bfloat16 else 0
                 lib.p12_kv_decode_coop_inline_launch(

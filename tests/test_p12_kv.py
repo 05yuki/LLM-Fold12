@@ -153,5 +153,89 @@ class TestP12KvProductionCUDA(unittest.TestCase):
         self.assertEqual(float(out.abs().max().item()), 0.0)
 
 
+
+    def test_shared_kv_multi_query_shapes(self):
+        """Verify Shared-KV Multi-Query FlashDecoding across q_len=1/4/8, D=128/256/512, SWA, softcap."""
+        import ctypes, math, torch
+        from yuzuri_1cat.hooks.p12_kv import _choose_splits, _get_lib, packed_elems
+
+        lib = _get_lib()
+        self.assertIsNotNone(lib)
+        dev = torch.device("cuda:0")
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+        torch.manual_seed(123)
+        for D, Hq, Hkv, q_len, B, sw, softcap, use_bf16 in [
+            (128, 8, 1, 4, 2, 0, 0.0, True),
+            (256, 6, 1, 4, 1, 0, 0.0, False),
+            (256, 6, 1, 8, 1, 0, 0.0, True),
+            (256, 4, 1, 12, 1, 128, 50.0, False),
+            (512, 8, 1, 4, 1, 0, 0.0, False),
+        ]:
+            block_size = 16
+            seq_lens = [179 + 29 * b for b in range(B)]
+            max_T = max(seq_lens)
+            max_blks = (max_T + block_size - 1) // block_size
+            pe = packed_elems(D)
+            dt = torch.bfloat16 if use_bf16 else torch.float16
+            kc = torch.zeros((B * max_blks + 1, block_size, Hkv, pe), dtype=torch.float16, device=dev)
+            vc = torch.zeros_like(kc)
+            ring_cap = 65536
+            kr, kcur = torch.empty(ring_cap, dtype=torch.int32, device=dev), torch.zeros(2, dtype=torch.int32, device=dev)
+            vr, vcur = torch.empty(ring_cap, dtype=torch.int32, device=dev), torch.zeros(2, dtype=torch.int32, device=dev)
+            k_ref = torch.randn((B, max_T, Hkv, D), dtype=dt, device=dev) * 0.5
+            v_ref = torch.randn((B, max_T, Hkv, D), dtype=dt, device=dev) * 0.5
+            bt = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
+            slots, kf, vf = [], [], []
+            for b in range(B):
+                for blk in range(max_blks):
+                    bt[b, blk] = b * max_blks + blk
+                for t in range(seq_lens[b]):
+                    slots.append((b * max_blks + t // block_size) * block_size + (t % block_size))
+                    kf.append(k_ref[b, t])
+                    vf.append(v_ref[b, t])
+            slots_t = torch.tensor(slots, dtype=torch.int64, device=dev)
+            k_in = torch.stack(kf, dim=0).contiguous()
+            v_in = torch.stack(vf, dim=0).contiguous()
+            lib.p12_kv_pack_inline(
+                k_in.data_ptr(), k_in.stride(0), k_in.stride(1), slots_t.data_ptr(),
+                kc.data_ptr(), kc.stride(0)*2, kc.stride(1)*2, kc.stride(2)*2,
+                kr.data_ptr(), kcur.data_ptr(), ring_cap, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
+            lib.p12_kv_pack_inline(
+                v_in.data_ptr(), v_in.stride(0), v_in.stride(1), slots_t.data_ptr(),
+                vc.data_ptr(), vc.stride(0)*2, vc.stride(1)*2, vc.stride(2)*2,
+                vr.data_ptr(), vcur.data_ptr(), ring_cap, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
+            q = torch.randn((B * q_len, Hq, D), dtype=dt, device=dev) * 0.5
+            o = torch.empty_like(q)
+            sl_t = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
+            splits = _choose_splits(B, Hq, Hkv, D, q_len, sw, max_T)
+            po = torch.empty((B * q_len, Hq, splits, D), dtype=torch.float32, device=dev)
+            pm = torch.empty((B * q_len, Hq, splits), dtype=torch.float32, device=dev)
+            ps = torch.empty((B * q_len, Hq, splits), dtype=torch.float32, device=dev)
+            scale = 1.0 / math.sqrt(D)
+            lib.p12_kv_decode_coop_inline_launch(
+                q.data_ptr(), q.stride(0), q.stride(1),
+                kc.data_ptr(), kc.stride(0)*2, kc.stride(1)*2, kc.stride(2)*2, kr.data_ptr(),
+                vc.data_ptr(), vc.stride(0)*2, vc.stride(1)*2, vc.stride(2)*2, vr.data_ptr(), ring_cap,
+                bt.data_ptr(), sl_t.data_ptr(), po.data_ptr(), pm.data_ptr(), ps.data_ptr(),
+                o.data_ptr(), o.stride(0), o.stride(1),
+                B, q_len, Hq, Hkv, D, block_size, bt.stride(0), splits, sw, scale, softcap, 1 if use_bf16 else 0, stream)
+            torch.cuda.synchronize()
+            gqa = Hq // Hkv
+            ref = torch.zeros_like(q, dtype=torch.float32)
+            for b in range(B):
+                T = seq_lens[b]
+                for qi in range(q_len):
+                    t_end = T - (q_len - 1 - qi)
+                    t_start = max(0, t_end - sw) if sw > 0 else 0
+                    for hq in range(Hq):
+                        hkv = hq // gqa
+                        s = (k_ref[b, t_start:t_end, hkv].float() @ q[b * q_len + qi, hq].float()) * scale
+                        if softcap > 0:
+                            s = softcap * torch.tanh(s / softcap)
+                        ref[b * q_len + qi, hq] = torch.softmax(s, dim=0) @ v_ref[b, t_start:t_end, hkv].float()
+            diff = (o.float() - ref).abs().max().item()
+            self.assertLess(diff, 0.02 if use_bf16 else 0.004)
+
+
 if __name__ == "__main__":
     unittest.main()

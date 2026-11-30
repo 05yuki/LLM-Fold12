@@ -1,11 +1,16 @@
 // p12_kv.cu: Inline-layout exact lossless 12-bit BF16 KV cache (p12-KV) +
-//            zero-sync GPU packer + block gather-unpacker + cooperative FlashDecoding.
+//            zero-sync GPU packer + block gather-unpacker +
+//            Shared-KV Multi-Query Cooperative FlashDecoding.
 //
 // Inline vector layout inside vLLM's kv_cache [num_blocks, 2, block_size, num_kv_heads, packed_elems]:
 //   packed_bytes(D) = D + D/2 + 16  (always 16-byte aligned; packed_elems = packed_bytes / 2):
 //     [0 .. D-1]            : sm[D]   (uint8_t: sign bit 7 + 7-bit mantissa; 0 if code == 15)
 //     [D .. 3*D/2 - 1]      : ex[D/2] (uint8_t: 4-bit exponent offset 0..14, 15 = 0.0 or escape)
-//     [3*D/2 .. 3*D/2 + 15] : uint4 meta = {base_u32, esc_off, esc_cnt, 0}
+//     [3*D/2 .. 3*D/2 + 15] : uint4 meta = {base_u32, esc_off, esc_cnt, P12_KV_MAGIC}
+//
+// Multi-Query Shared-KV FlashDecoding (q_len > 1, e.g. MTP3 q_len=4 or self-speculative verify):
+//   A single CTA decodes each K/V tile ONCE into shared memory and shares it across up to
+//   Q_BLK = 4 query positions x all GQA heads — cutting long-context KV HBM reads by up to 4x!
 //
 // Portable across SM70-SM120, zero register spills, CUDA-Graph safe.
 
@@ -46,18 +51,17 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Inline GPU Packer: packs [num_tokens, num_kv_heads, D] (FP16 or BF16)
-//    directly into paged inline kv_cache at slot_mapping[tok] = blk * block_size + off.
+// 1. Inline GPU Packer
 // ---------------------------------------------------------------------------
 template <int HEAD_DIM, bool SRC_BF16>
 __global__ void p12_kv_pack_inline_kernel(
     const void* __restrict__ src_raw,
-    int64_t src_s0, int64_t src_s1,            // element strides of src [tok, head, dim]
-    const int64_t* __restrict__ slot_mapping,  // [num_tokens] (<0 skipped)
-    uint8_t* __restrict__ dst_cache,           // base ptr of K (or V) cache
+    int64_t src_s0, int64_t src_s1,
+    const int64_t* __restrict__ slot_mapping,
+    uint8_t* __restrict__ dst_cache,
     int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
-    uint32_t* __restrict__ esc_ring,           // [ring_cap] -> (dim << 16) | bf16_u16
-    uint32_t* __restrict__ esc_cursor,         // [2]: [0]=cursor, [1]=overflow_count
+    uint32_t* __restrict__ esc_ring,
+    uint32_t* __restrict__ esc_cursor,
     uint32_t ring_cap,
     int block_size,
     int num_kv_heads
@@ -179,9 +183,7 @@ __global__ void p12_kv_pack_inline_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Gather-Unpack active blocks for prefill/extend:
-//    Unpacks block_ids[0..num_blocks-1] from inline kv_cache into contiguous
-//    [num_blocks, block_size, num_kv_heads, HEAD_DIM] (FP16 or BF16).
+// 2. Gather-Unpack active blocks for prefill/extend
 // ---------------------------------------------------------------------------
 template <int HEAD_DIM, bool DST_BF16>
 __global__ void p12_kv_unpack_blocks_inline_kernel(
@@ -189,8 +191,8 @@ __global__ void p12_kv_unpack_blocks_inline_kernel(
     int64_t src_blk_bytes, int64_t src_slot_bytes, int64_t src_head_bytes,
     const uint32_t* __restrict__ esc_ring,
     uint32_t ring_cap,
-    const int32_t* __restrict__ block_ids,  // [num_blocks]
-    void* __restrict__ dst_raw,             // [num_blocks, block_size, num_kv_heads, HEAD_DIM]
+    const int32_t* __restrict__ block_ids,
+    void* __restrict__ dst_raw,
     int block_size,
     int num_kv_heads
 ) {
@@ -402,7 +404,7 @@ __global__ void p12_kv_decode_coop_inline_stage1_kernel(
             if (km.w != P12_KV_MAGIC) {
                 #pragma unroll
                 for (int i = 0; i < EPT; ++i) sk_out[i] = __float2half(0.0f);
-            } else if (km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
+            } else if (km.w == P12_KV_MAGIC && km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
                 for (uint32_t ei = lane; ei < km.z; ei += 32) {
                     uint32_t entry = __ldg(k_esc_ring + km.y + ei);
                     uint32_t dim = entry >> 16;
@@ -452,7 +454,7 @@ __global__ void p12_kv_decode_coop_inline_stage1_kernel(
             if (vm.w != P12_KV_MAGIC) {
                 #pragma unroll
                 for (int i = 0; i < EPT; ++i) sv_out[i] = __float2half(0.0f);
-            } else if (vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
+            } else if (vm.w == P12_KV_MAGIC && vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
                 for (uint32_t ei = lane; ei < vm.z; ei += 32) {
                     uint32_t entry = __ldg(v_esc_ring + vm.y + ei);
                     uint32_t dim = entry >> 16;
@@ -499,6 +501,338 @@ __global__ void p12_kv_decode_coop_inline_stage1_kernel(
         if (lane == 0) {
             part_max[meta_idx] = m_val;
             part_sum[meta_idx] = l_val;
+        }
+    }
+}
+
+
+// 3b. Shared-KV Multi-Query Cooperative FlashDecoding on inline p12-KV
+//    grid = (num_seqs * num_q_chunks, num_kv_heads, num_splits)
+//    block = (n_warps * 32), where n_warps = min(16, max(4, gqa * q_chunk_len))
+//    Each warp handles 1 (q_pos_in_chunk, q_head) pair (when gqa * q_chunk <= 16)
+//    OR loops over Q_PER_WARP = (q_chunk + q_warp_groups - 1) / q_warp_groups!
+//    For Qwen3.8 MTP3 (gqa=8, q_len=4): 16 warps (512 threads), Q_PER_WARP=2 ->
+//    ALL 4 query tokens x 8 GQA heads share 1 SINGLE HBM read & p12 decode!
+// ---------------------------------------------------------------------------
+template <int HEAD_DIM, int TILE_T, int Q_PER_WARP, bool IO_BF16>
+__global__ void p12_kv_decode_mq_stage1_kernel(
+    const void* __restrict__ q_raw,
+    int64_t q_s0, int64_t q_s1,
+    const uint8_t* __restrict__ k_cache,
+    int64_t k_blk_bytes, int64_t k_slot_bytes, int64_t k_head_bytes,
+    const uint32_t* __restrict__ k_esc_ring,
+    const uint8_t* __restrict__ v_cache,
+    int64_t v_blk_bytes, int64_t v_slot_bytes, int64_t v_head_bytes,
+    const uint32_t* __restrict__ v_esc_ring,
+    uint32_t ring_cap,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_lens,
+    float* __restrict__ part_out,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    int64_t bt_stride,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_splits,
+    int sliding_window,
+    int q_len,
+    int q_chunk_size,
+    int num_q_chunks,
+    float scale,
+    float softcap
+) {
+    constexpr int EPT = HEAD_DIM / 32;
+    constexpr int WPT = EPT / 4;
+
+    const int seq_idx = blockIdx.x / num_q_chunks;
+    const int q_chunk_idx = blockIdx.x - seq_idx * num_q_chunks;
+    const int q_base = q_chunk_idx * q_chunk_size;
+    const int kv_head = blockIdx.y;
+    const int split_idx = blockIdx.z;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+
+    // Map warp -> (q_group, local_q_head)
+    const int q_group = warp / gqa_ratio;
+    const int local_qh = warp - q_group * gqa_ratio;
+    const int q_head = kv_head * gqa_ratio + local_qh;
+    const int n_q_groups = max(1, n_warps / gqa_ratio);
+    const bool warp_has_q = (q_group < n_q_groups);
+
+    const int full_seq_len = seq_lens[seq_idx];
+    const int max_q_in_chunk = min(q_len - 1, q_base + q_chunk_size - 1);
+    const int max_eff_seq_len = full_seq_len - (q_len - 1 - max_q_in_chunk);
+    const int min_q_in_chunk = q_base;
+    const int min_eff_seq_len = full_seq_len - (q_len - 1 - min_q_in_chunk);
+
+    const int start_tok = (sliding_window > 0 && min_eff_seq_len > sliding_window)
+                              ? (min_eff_seq_len - sliding_window)
+                              : 0;
+    const int eff_len = max_eff_seq_len - start_tok;
+    const int per_split = (eff_len + num_splits - 1) / num_splits;
+    const int t_begin = start_tok + split_idx * per_split;
+    const int t_end = min(max_eff_seq_len, t_begin + per_split);
+
+    // Precompute per-slot q_pos, eff_seq_len, start_tok_q, and active flag
+    int my_q_pos[Q_PER_WARP];
+    int my_eff_len[Q_PER_WARP];
+    int my_start[Q_PER_WARP];
+    bool my_active[Q_PER_WARP];
+
+    #pragma unroll
+    for (int qi = 0; qi < Q_PER_WARP; ++qi) {
+        int qp = q_base + q_group * Q_PER_WARP + qi;
+        bool act = warp_has_q && (qp < min(q_len, q_base + q_chunk_size));
+        my_q_pos[qi] = qp;
+        my_active[qi] = act;
+        int el = act ? (full_seq_len - (q_len - 1 - qp)) : 0;
+        my_eff_len[qi] = el;
+        my_start[qi] = (sliding_window > 0 && el > sliding_window) ? (el - sliding_window) : 0;
+    }
+
+    if (t_begin >= t_end) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int qi = 0; qi < Q_PER_WARP; ++qi) {
+                if (my_active[qi]) {
+                    int flat_q = seq_idx * q_len + my_q_pos[qi];
+                    int64_t midx = ((int64_t)flat_q * num_q_heads + q_head) * num_splits + split_idx;
+                    part_max[midx] = -INFINITY;
+                    part_sum[midx] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    extern __shared__ __half smem_kv[];
+    __half* s_k = smem_kv;
+    __half* s_v = smem_kv + TILE_T * HEAD_DIM;
+
+    float q_reg[Q_PER_WARP][EPT];
+    float acc[Q_PER_WARP][EPT];
+    float m_val[Q_PER_WARP];
+    float l_val[Q_PER_WARP];
+    const int d0 = lane * EPT;
+
+    #pragma unroll
+    for (int qi = 0; qi < Q_PER_WARP; ++qi) {
+        m_val[qi] = -INFINITY;
+        l_val[qi] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < EPT; ++i) acc[qi][i] = 0.0f;
+        if (my_active[qi]) {
+            int flat_q = seq_idx * q_len + my_q_pos[qi];
+            int64_t q_off = (int64_t)flat_q * q_s0 + (int64_t)q_head * q_s1 + d0;
+            if constexpr (IO_BF16) {
+                const uint16_t* qp = reinterpret_cast<const uint16_t*>(q_raw) + q_off;
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) q_reg[qi][i] = bf16_to_f32(qp[i]) * scale;
+            } else {
+                const __half* qp = reinterpret_cast<const __half*>(q_raw) + q_off;
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) q_reg[qi][i] = __half2float(qp[i]) * scale;
+            }
+        }
+    }
+
+    const int32_t* bt_row = block_table + (int64_t)seq_idx * bt_stride;
+
+    for (int t0 = t_begin; t0 < t_end; t0 += TILE_T) {
+        const int n_tok = min(TILE_T, t_end - t0);
+
+        // Phase A: ALL warps cooperate to decode TILE_T tokens ONCE into shared memory
+        for (int ti = warp; ti < n_tok; ti += n_warps) {
+            int t = t0 + ti;
+            int blk = t / block_size;
+            int off = t - blk * block_size;
+            int pblk = bt_row[blk];
+
+            const uint8_t* kvp = k_cache + (int64_t)pblk * k_blk_bytes + (int64_t)off * k_slot_bytes + (int64_t)kv_head * k_head_bytes;
+            const uint4 km = __ldg(reinterpret_cast<const uint4*>(kvp + HEAD_DIM + (HEAD_DIM >> 1)));
+            const uint32_t kb = km.x;
+            const uint8_t* ksm_p = kvp + d0;
+            const uint8_t* kex_p = kvp + HEAD_DIM + (d0 >> 1);
+            __half* sk_out = s_k + ti * HEAD_DIM + d0;
+            {
+                if constexpr (WPT == 1) {
+                    uint32_t sb = __ldg(reinterpret_cast<const uint32_t*>(ksm_p));
+                    uint32_t eb = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(kex_p));
+                    sk_out[0] = __float2half(decode_p12(sb & 0xFFu, eb & 0xFu, kb));
+                    sk_out[1] = __float2half(decode_p12((sb >> 8) & 0xFFu, (eb >> 4) & 0xFu, kb));
+                    sk_out[2] = __float2half(decode_p12((sb >> 16) & 0xFFu, (eb >> 8) & 0xFu, kb));
+                    sk_out[3] = __float2half(decode_p12((sb >> 24) & 0xFFu, (eb >> 12) & 0xFu, kb));
+                } else if constexpr (WPT == 2) {
+                    uint2 v2 = __ldg(reinterpret_cast<const uint2*>(ksm_p));
+                    uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(kex_p));
+                    uint32_t sbs[2] = {v2.x, v2.y};
+                    uint32_t ebs[2] = {e4 & 0xFFFFu, e4 >> 16};
+                    #pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        sk_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, kb));
+                        sk_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, kb));
+                        sk_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, kb));
+                        sk_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, kb));
+                    }
+                } else {
+                    uint4 v4 = __ldg(reinterpret_cast<const uint4*>(ksm_p));
+                    uint2 e8 = __ldg(reinterpret_cast<const uint2*>(kex_p));
+                    uint32_t sbs[4] = {v4.x, v4.y, v4.z, v4.w};
+                    uint32_t ebs[4] = {e8.x & 0xFFFFu, e8.x >> 16, e8.y & 0xFFFFu, e8.y >> 16};
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        sk_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, kb));
+                        sk_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, kb));
+                        sk_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, kb));
+                        sk_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, kb));
+                    }
+                }
+                if (km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
+                    for (uint32_t ei = lane; ei < km.z; ei += 32) {
+                        uint32_t entry = __ldg(k_esc_ring + km.y + ei);
+                        uint32_t dim = entry >> 16;
+                        if (dim < (uint32_t)HEAD_DIM) s_k[ti * HEAD_DIM + dim] = __float2half(bf16_to_f32((uint16_t)(entry & 0xFFFFu)));
+                    }
+                }
+            }
+
+            const uint8_t* vvp = v_cache + (int64_t)pblk * v_blk_bytes + (int64_t)off * v_slot_bytes + (int64_t)kv_head * v_head_bytes;
+            const uint4 vm = __ldg(reinterpret_cast<const uint4*>(vvp + HEAD_DIM + (HEAD_DIM >> 1)));
+            const uint32_t vb = vm.x;
+            const uint8_t* vsm_p = vvp + d0;
+            const uint8_t* vex_p = vvp + HEAD_DIM + (d0 >> 1);
+            __half* sv_out = s_v + ti * HEAD_DIM + d0;
+            {
+                if constexpr (WPT == 1) {
+                    uint32_t sb = __ldg(reinterpret_cast<const uint32_t*>(vsm_p));
+                    uint32_t eb = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(vex_p));
+                    sv_out[0] = __float2half(decode_p12(sb & 0xFFu, eb & 0xFu, vb));
+                    sv_out[1] = __float2half(decode_p12((sb >> 8) & 0xFFu, (eb >> 4) & 0xFu, vb));
+                    sv_out[2] = __float2half(decode_p12((sb >> 16) & 0xFFu, (eb >> 8) & 0xFu, vb));
+                    sv_out[3] = __float2half(decode_p12((sb >> 24) & 0xFFu, (eb >> 12) & 0xFu, vb));
+                } else if constexpr (WPT == 2) {
+                    uint2 v2 = __ldg(reinterpret_cast<const uint2*>(vsm_p));
+                    uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(vex_p));
+                    uint32_t sbs[2] = {v2.x, v2.y};
+                    uint32_t ebs[2] = {e4 & 0xFFFFu, e4 >> 16};
+                    #pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        sv_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, vb));
+                        sv_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, vb));
+                        sv_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, vb));
+                        sv_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, vb));
+                    }
+                } else {
+                    uint4 v4 = __ldg(reinterpret_cast<const uint4*>(vsm_p));
+                    uint2 e8 = __ldg(reinterpret_cast<const uint2*>(vex_p));
+                    uint32_t sbs[4] = {v4.x, v4.y, v4.z, v4.w};
+                    uint32_t ebs[4] = {e8.x & 0xFFFFu, e8.x >> 16, e8.y & 0xFFFFu, e8.y >> 16};
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        sv_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, vb));
+                        sv_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, vb));
+                        sv_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, vb));
+                        sv_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, vb));
+                    }
+                }
+                if (vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
+                    for (uint32_t ei = lane; ei < vm.z; ei += 32) {
+                        uint32_t entry = __ldg(v_esc_ring + vm.y + ei);
+                        uint32_t dim = entry >> 16;
+                        if (dim < (uint32_t)HEAD_DIM) s_v[ti * HEAD_DIM + dim] = __float2half(bf16_to_f32((uint16_t)(entry & 0xFFFFu)));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase B: Compute QK + online softmax + PV from shared memory
+        if (warp_has_q) {
+            if constexpr (Q_PER_WARP == 1) {
+                if (my_active[0]) {
+                    const int s0 = my_start[0];
+                    const int e0 = my_eff_len[0];
+                    for (int ti = 0; ti < n_tok; ++ti) {
+                        int t = t0 + ti;
+                        if (t < s0 || t >= e0) continue;
+                        const __half2* kh2 = reinterpret_cast<const __half2*>(s_k + ti * HEAD_DIM + d0);
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT / 2; ++i) {
+                            float2 kf = __half22float2(kh2[i]);
+                            dot = fmaf(q_reg[0][2 * i], kf.x, dot);
+                            dot = fmaf(q_reg[0][2 * i + 1], kf.y, dot);
+                        }
+                        float qk = warp_sum(dot);
+                        if (softcap > 0.0f) qk = softcap * tanhf(qk / softcap);
+                        float m_new = fmaxf(m_val[0], qk);
+                        float alpha = (m_val[0] == -INFINITY) ? 0.0f : expf(m_val[0] - m_new);
+                        float p = expf(qk - m_new);
+                        l_val[0] = l_val[0] * alpha + p;
+                        m_val[0] = m_new;
+                        const __half2* vh2 = reinterpret_cast<const __half2*>(s_v + ti * HEAD_DIM + d0);
+                        #pragma unroll
+                        for (int i = 0; i < EPT / 2; ++i) {
+                            float2 vf = __half22float2(vh2[i]);
+                            acc[0][2 * i] = fmaf(p, vf.x, acc[0][2 * i] * alpha);
+                            acc[0][2 * i + 1] = fmaf(p, vf.y, acc[0][2 * i + 1] * alpha);
+                        }
+                    }
+                }
+            } else {
+                for (int ti = 0; ti < n_tok; ++ti) {
+                    int t = t0 + ti;
+                    const __half2* kh2 = reinterpret_cast<const __half2*>(s_k + ti * HEAD_DIM + d0);
+                    const __half2* vh2 = reinterpret_cast<const __half2*>(s_v + ti * HEAD_DIM + d0);
+                    float kf_reg[EPT];
+                    float vf_reg[EPT];
+                    #pragma unroll
+                    for (int i = 0; i < EPT / 2; ++i) {
+                        float2 kf = __half22float2(kh2[i]);
+                        kf_reg[2 * i] = kf.x;
+                        kf_reg[2 * i + 1] = kf.y;
+                        float2 vf = __half22float2(vh2[i]);
+                        vf_reg[2 * i] = vf.x;
+                        vf_reg[2 * i + 1] = vf.y;
+                    }
+                    #pragma unroll
+                    for (int qi = 0; qi < Q_PER_WARP; ++qi) {
+                        if (!my_active[qi] || t < my_start[qi] || t >= my_eff_len[qi]) continue;
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; ++i) dot = fmaf(q_reg[qi][i], kf_reg[i], dot);
+                        float qk = warp_sum(dot);
+                        if (softcap > 0.0f) qk = softcap * tanhf(qk / softcap);
+                        float m_new = fmaxf(m_val[qi], qk);
+                        float alpha = (m_val[qi] == -INFINITY) ? 0.0f : expf(m_val[qi] - m_new);
+                        float p = expf(qk - m_new);
+                        l_val[qi] = l_val[qi] * alpha + p;
+                        m_val[qi] = m_new;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; ++i) acc[qi][i] = fmaf(p, vf_reg[i], acc[qi][i] * alpha);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int qi = 0; qi < Q_PER_WARP; ++qi) {
+        if (my_active[qi]) {
+            int flat_q = seq_idx * q_len + my_q_pos[qi];
+            int64_t midx = ((int64_t)flat_q * num_q_heads + q_head) * num_splits + split_idx;
+            float* out_p = part_out + midx * HEAD_DIM + d0;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) out_p[i] = acc[qi][i];
+            if (lane == 0) {
+                part_max[midx] = m_val[qi];
+                part_sum[midx] = l_val[qi];
+            }
         }
     }
 }
@@ -598,16 +932,17 @@ void p12_kv_decode_coop_inline_launch(
     float scale, float softcap, int io_bf16, void* stream
 ) {
     cudaStream_t st = (cudaStream_t)stream;
-    int gqa = num_q_heads / num_kv_heads;
+    const int gqa = num_q_heads / num_kv_heads;
     constexpr int TILE_T = 8;
-    int n_warps = (gqa < 4) ? 4 : gqa;
-    dim3 g1(num_seqs * q_len, num_kv_heads, num_splits);
-    dim3 b1(n_warps * 32);
-    size_t smem = (size_t)2 * TILE_T * head_dim * sizeof(__half);
     dim3 g2(num_seqs * q_len, num_q_heads);
     dim3 b2(head_dim);
 
-#define LAUNCH(D, BF) do { \
+    if (q_len == 1) {
+        const int n_warps = max(4, gqa);
+        dim3 g1(num_seqs, num_kv_heads, num_splits);
+        dim3 b1(n_warps * 32);
+        size_t smem = (size_t)2 * TILE_T * head_dim * sizeof(__half);
+#define LAUNCH_Q1(D, BF) do { \
     p12_kv_decode_coop_inline_stage1_kernel<D, TILE_T, BF><<<g1, b1, smem, st>>>( \
         q, q_s0, q_s1, \
         (const uint8_t*)k_cache, k_blk_bytes, k_slot_bytes, k_head_bytes, (const uint32_t*)k_esc_ring, \
@@ -615,22 +950,73 @@ void p12_kv_decode_coop_inline_launch(
         (const int32_t*)block_table, (const int32_t*)seq_lens, \
         (float*)part_out, (float*)part_max, (float*)part_sum, \
         bt_stride, block_size, num_q_heads, num_kv_heads, num_splits, \
-        sliding_window, q_len, scale, softcap); \
+        sliding_window, 1, scale, softcap); \
+    p12_kv_decode_stage2_kernel<D, BF><<<g2, b2, 0, st>>>( \
+        (const float*)part_out, (const float*)part_max, (const float*)part_sum, \
+        out, o_s0, o_s1, num_q_heads, num_splits); \
+} while (0)
+        if (io_bf16) {
+            if (head_dim == 128) LAUNCH_Q1(128, true);
+            else if (head_dim == 256) LAUNCH_Q1(256, true);
+            else LAUNCH_Q1(512, true);
+        } else {
+            if (head_dim == 128) LAUNCH_Q1(128, false);
+            else if (head_dim == 256) LAUNCH_Q1(256, false);
+            else LAUNCH_Q1(512, false);
+        }
+#undef LAUNCH_Q1
+        return;
+    }
+
+    const int max_warps_q1 = (head_dim == 512) ? 16 : 24;
+    const int groups_q1 = max(1, max_warps_q1 / max(1, gqa));
+    const int groups_q2 = max(1, 16 / max(1, gqa));
+    const bool use_qpw2 = (head_dim <= 256 && q_len > groups_q1 && (groups_q2 * 2) > groups_q1);
+    const int q_per_warp = use_qpw2 ? 2 : 1;
+    const int max_groups = use_qpw2 ? groups_q2 : groups_q1;
+    const int q_chunk_size = min(q_len, max_groups * q_per_warp);
+    const int num_q_chunks = (q_len + q_chunk_size - 1) / q_chunk_size;
+    const int n_q_groups = (q_chunk_size + q_per_warp - 1) / q_per_warp;
+    const int n_warps = max(4, n_q_groups * gqa);
+
+    dim3 g1(num_seqs * num_q_chunks, num_kv_heads, num_splits);
+    dim3 b1(n_warps * 32);
+    size_t smem = (size_t)2 * TILE_T * head_dim * sizeof(__half);
+
+#define LAUNCH_MQ(D, QPW, BF) do { \
+    p12_kv_decode_mq_stage1_kernel<D, TILE_T, QPW, BF><<<g1, b1, smem, st>>>( \
+        q, q_s0, q_s1, \
+        (const uint8_t*)k_cache, k_blk_bytes, k_slot_bytes, k_head_bytes, (const uint32_t*)k_esc_ring, \
+        (const uint8_t*)v_cache, v_blk_bytes, v_slot_bytes, v_head_bytes, (const uint32_t*)v_esc_ring, ring_cap, \
+        (const int32_t*)block_table, (const int32_t*)seq_lens, \
+        (float*)part_out, (float*)part_max, (float*)part_sum, \
+        bt_stride, block_size, num_q_heads, num_kv_heads, num_splits, \
+        sliding_window, q_len, q_chunk_size, num_q_chunks, scale, softcap); \
     p12_kv_decode_stage2_kernel<D, BF><<<g2, b2, 0, st>>>( \
         (const float*)part_out, (const float*)part_max, (const float*)part_sum, \
         out, o_s0, o_s1, num_q_heads, num_splits); \
 } while (0)
 
     if (io_bf16) {
-        if (head_dim == 128) LAUNCH(128, true);
-        else if (head_dim == 256) LAUNCH(256, true);
-        else if (head_dim == 512) LAUNCH(512, true);
+        if (q_per_warp == 2) {
+            if (head_dim == 128) LAUNCH_MQ(128, 2, true);
+            else LAUNCH_MQ(256, 2, true);
+        } else {
+            if (head_dim == 128) LAUNCH_MQ(128, 1, true);
+            else if (head_dim == 256) LAUNCH_MQ(256, 1, true);
+            else LAUNCH_MQ(512, 1, true);
+        }
     } else {
-        if (head_dim == 128) LAUNCH(128, false);
-        else if (head_dim == 256) LAUNCH(256, false);
-        else if (head_dim == 512) LAUNCH(512, false);
+        if (q_per_warp == 2) {
+            if (head_dim == 128) LAUNCH_MQ(128, 2, false);
+            else LAUNCH_MQ(256, 2, false);
+        } else {
+            if (head_dim == 128) LAUNCH_MQ(128, 1, false);
+            else if (head_dim == 256) LAUNCH_MQ(256, 1, false);
+            else LAUNCH_MQ(512, 1, false);
+        }
     }
-#undef LAUNCH
+#undef LAUNCH_MQ
 }
 
 } // extern "C"
