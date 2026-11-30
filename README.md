@@ -24,6 +24,17 @@ All benchmarks run on unmodified BF16 `safetensors` checkpoints with cold prefil
 
 *Bandwidth context: On 4× V100 (`3,193 GB/s` measured HBM2 read), Gemma 4 31B `p12` No-MTP (`51.83 tok/s`) achieves ~75% of `p12`'s own ~`68.7 tok/s` pure-read ceiling (1.5 B/weight). On MoE models (`Qwen3.5-35B-A3B`), `p12_moe` runs all 40 layers in `1.09 ms` (`M=1`) / `2.58 ms` (`M=4`, `585 GB/s`), and prefill runs at `3.53 ms/layer` (`3,627 tok/s` MoE-only).*
 
+### `p12-KV` Shared-KV Multi-Query Cooperative FlashDecoding (V100 Single-Layer Decode)
+
+For multi-token verification (`q_len > 1`, such as MTP3 or speculative decoding), `p12-KV` shares a single HBM KV read and shared-memory `p12` decode across up to 4 query tokens × all GQA heads inside one CTA (while preserving a dedicated `q_len == 1` fast path with zero regressions):
+
+| TP4 Shape | Context | `q_len = 1` | `q_len = 4` (MTP3 / Spec Verify) | `q_len = 8` |
+|---|---:|---:|---:|---:|
+| **Qwen3.5-35B** (`D=256, Hq=4, Hkv=1`) | 98,304 | `0.423 ms` (**1.09×**) | `0.522 ms` (**3.21×** vs per-query) | `1.160 ms` (**2.93×**) |
+| **Qwen3.8-27B** (`D=256, Hq=6, Hkv=1`) | 98,304 | `0.476 ms` (**1.09×**) | `0.927 ms` (**1.97×** vs per-query) | `1.784 ms` (**2.03×**) |
+| **Gemma 4 26B** (`D=512, Hq=4, Hkv=1`) | 196,608 | `1.216 ms` (`1.216 ms/tok`) | `2.392 ms` (**2.03×** per-tok) | — |
+| **Gemma 4 31B** (`D=512, Hq=8, Hkv=1`) | 98,304 | `0.615 ms` (**1.07×**) | `2.319 ms` (**1.06×**) | `4.413 ms` (**1.09×**) |
+
 ---
 
 ## Precision Scope (What Is and Isn't Bit-Exact)
@@ -43,7 +54,7 @@ All CUDA kernels use portable standard CUDA primitives (verified to compile clea
 
 1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (any Dense / Hybrid / MoE linear layer), `ParallelLMHead` (128-bit `uint4` FP16 GEMV at `890 GB/s`), and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Auto-dispatches FP16 (`h16`) or native BF16 (`bf16`) kernels based on activation dtype.
 2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` for any gated MoE (`is_act_and_mul=True`, `has_bias=False`, `H, N % 16 == 0`). Supports both **3D fused** (Gemma 4, Qwen3.5) and **2D per-expert** (Qwen MTP, Mixtral) checkpoints with lazy per-layer CPU allocation and immediate GPU packing. Auto-dispatches FP16 or native BF16 decode (`p12_moe_fwd_{h16,bf16}`) and chunked `bmm` prefill (`p12_moe_unpack_range_{h16,bf16}`).
-3. **`p12_kv` + `csrc/p12_kv.cu`** — Exact lossless 12-bit BF16 KV cache (`YUZURI_1CAT_P12_KV=1`, inline 16-byte-aligned per-vector layout inside `TRITON_ATTN`, saving 21.9–23.4% KV VRAM with 0 quantization error) + zero-sync GPU packer + GQA cooperative shared-memory FlashDecoding (~2.0–2.2× faster long-context decode on V100).
+3. **`p12_kv` + `csrc/p12_kv.cu`** — Exact lossless 12-bit BF16 KV cache (`YUZURI_1CAT_P12_KV=1`, inline 16-byte-aligned per-vector layout inside `TRITON_ATTN`, saving 21.9–23.4% KV VRAM with 0 quantization error) + zero-sync GPU packer + Shared-KV Multi-Query cooperative shared-memory FlashDecoding (~2.0–2.2× faster long-context decode vs FP16 KV on V100, and up to 3.21× faster `q_len > 1` multi-query verification).
 4. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`** — Native FlashDecoding CUDA kernel for `TRITON_ATTN` (`float16` & `fp8_e5m2`, multi-query `q_len <= 8`, dynamic SM-count split-K scaling). Enabled automatically on SM70/SM75; disabled on SM80+ where FlashAttention-2/3 runs natively.
 5. **`triton_gemm_prefill` & `triton_decode_segments`** — Blocked cuBLAS FP16 GEMM prefill and split-K scaling for SM70/SM75 `TRITON_ATTN`.
 6. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow and power-of-2 hybrid KV block scaling (works on all GPUs).
@@ -62,7 +73,7 @@ All CUDA kernels use portable standard CUDA primitives (verified to compile clea
 git clone https://github.com/05yuki/LLM-Fold12.git
 cd LLM-Fold12
 
-# 1. Build all 3 CUDA libraries for your GPU arch and run all 16 CPU + GPU bit-exact tests
+# 1. Build all 4 CUDA libraries for your GPU arch and run all CPU + GPU bit-exact tests
 ./setup.sh
 
 # 2. Serve ANY BF16 model (auto-detects GPU arch, dtype, Attention backend, MoE/VL/Hybrid, GPU count)

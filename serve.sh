@@ -21,7 +21,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL="${MODEL:?Set MODEL=/path/to/hf-bf16-checkpoint}"
 SERVED_NAME="${SERVED_NAME:-$(basename "$MODEL")}"
 
-if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f "$ROOT/csrc/libsm70_fp8_decode.so" ]]; then
+if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f "$ROOT/csrc/libp12_kv.so" || ! -f "$ROOT/csrc/libsm70_fp8_decode.so" ]]; then
   echo "Compiled kernels not found in $ROOT/csrc — run ./setup.sh first." >&2
   exit 1
 fi
@@ -51,6 +51,7 @@ export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
 export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
 export YUZURI_1CAT_P12_LIB="$ROOT/csrc/libp12_v2.so"
 export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
+export YUZURI_1CAT_P12_KV_LIB="$ROOT/csrc/libp12_kv.so"
 export YUZURI_1CAT_SM70_FP8_DECODE_LIB="$ROOT/csrc/libsm70_fp8_decode.so"
 
 EXTRA_ARGS=()
