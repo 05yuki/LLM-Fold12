@@ -17,14 +17,31 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
-__device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, uint32_t base) {
-  uint32_t bits = ((b & 0x80u) << 24) | ((base + code) << 23) | ((b & 0x7Fu) << 16);
+struct P12Lut {
+  uint64_t lo;  // codes 0..7  (byte k = exp_lut[k])
+  uint64_t hi;  // codes 8..15 (byte k-8 = exp_lut[k], code 15 = 0)
+};
+
+__device__ __forceinline__ uint32_t p12_lut_exp(uint32_t code, P12Lut lut) {
+  uint64_t w = (code < 8u) ? lut.lo : lut.hi;
+  return (uint32_t)((w >> ((code & 7u) << 3)) & 0xFFu);
+}
+
+__device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, P12Lut lut) {
+  uint32_t e = p12_lut_exp(code, lut);
+  uint32_t bits = ((b & 0x80u) << 24) | (e << 23) | ((b & 0x7Fu) << 16);
   return code == 15u ? 0.f : __uint_as_float(bits);
 }
 
-__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, uint32_t base) {
-  uint32_t bits = ((b & 0x80u) << 8) | ((base + code) << 7) | (b & 0x7Fu);
+__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, P12Lut lut) {
+  uint32_t e = p12_lut_exp(code, lut);
+  uint32_t bits = ((b & 0x80u) << 8) | (e << 7) | (b & 0x7Fu);
   return code == 15u ? (uint16_t)0 : (uint16_t)bits;
+}
+
+__device__ __forceinline__ P12Lut load_expert_lut(const uint8_t* exp_luts, int e) {
+  const uint64_t* p = reinterpret_cast<const uint64_t*>(exp_luts + (size_t)e * 16);
+  return P12Lut{__ldg(p), __ldg(p + 1)};
 }
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t u) {
@@ -46,7 +63,7 @@ __global__ void k_p12_moe_w13_act(
     const int* __restrict__ rowptr,
     const int* __restrict__ ecol,
     const float* __restrict__ eval,
-    const uint32_t* __restrict__ bases,
+    const uint8_t* __restrict__ exp_luts,
     const __half* __restrict__ x,
     const int* __restrict__ topk_ids,
     __half* __restrict__ mid,
@@ -67,7 +84,7 @@ __global__ void k_p12_moe_w13_act(
     return;
   }
 
-  const uint32_t base = __ldg(bases + e);
+  const P12Lut lut = load_expert_lut(exp_luts, e);
   const int r_g = (e * 2 * N) + r;
   const int r_u = r_g + N;
   const int n16 = H >> 4;
@@ -95,15 +112,15 @@ __global__ void k_p12_moe_w13_act(
       float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
       float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
       uint32_t v = vgs[j], c = cgs[j];
-      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), f0.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), f0.y, acc_g);
-      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), f1.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), f1.y, acc_g);
+      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), f0.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), f0.y, acc_g);
+      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), f1.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), f1.y, acc_g);
       uint32_t u = vus[j], d = cus[j];
-      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, base), f0.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, base), f0.y, acc_u);
-      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, base), f1.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, base), f1.y, acc_u);
+      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, lut), f0.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, lut), f0.y, acc_u);
+      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, lut), f1.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, lut), f1.y, acc_u);
     }
   }
   if (rowptr != nullptr) {
@@ -141,7 +158,7 @@ __global__ void k_p12_moe_w2_reduce(
     const int* __restrict__ rowptr,
     const int* __restrict__ ecol,
     const float* __restrict__ eval,
-    const uint32_t* __restrict__ bases,
+    const uint8_t* __restrict__ exp_luts,
     const __half* __restrict__ mid,
     const int* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -162,7 +179,7 @@ __global__ void k_p12_moe_w2_reduce(
     const int e = topk_ids[m * top_k + k];
     if (e < 0 || e >= E) continue;
     const float wt = topk_weights[m * top_k + k];
-    const uint32_t base = __ldg(bases + e);
+    const P12Lut lut = load_expert_lut(exp_luts, e);
     const int row_idx = e * H + r;
     const uint4* a16 = reinterpret_cast<const uint4*>(sm + (size_t)row_idx * N);
     const uint2* e16 = reinterpret_cast<const uint2*>(ex + (size_t)row_idx * (N >> 1));
@@ -181,10 +198,10 @@ __global__ void k_p12_moe_w2_reduce(
         uint2 xv = __ldg(x2 + (q << 2) + j);
         float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
         float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
-        acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), f0.x, acc);
-        acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), f0.y, acc);
-        acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), f1.x, acc);
-        acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), f1.y, acc);
+        acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), f0.x, acc);
+        acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), f0.y, acc);
+        acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), f1.x, acc);
+        acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), f1.y, acc);
       }
     }
     if (rowptr != nullptr) {
@@ -209,13 +226,13 @@ __global__ void k_p12_moe_w2_reduce(
 __global__ void k_p12_unpack_expert_vec16(
     const uint8_t* __restrict__ sm,
     const uint8_t* __restrict__ ex,
-    const uint32_t* __restrict__ bases,
+    const uint8_t* __restrict__ exp_luts,
     __half* __restrict__ out,
     int expert_id,
     size_t n16) {
   size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n16) return;
-  const uint32_t base = __ldg(bases + expert_id);
+  const P12Lut lut = load_expert_lut(exp_luts, expert_id);
   const size_t base_q = (size_t)expert_id * n16 + q;
   uint4 v4 = __ldg(((const uint4*)sm) + base_q);
   uint2 c2 = __ldg(((const uint2*)ex) + base_q);
@@ -225,10 +242,10 @@ __global__ void k_p12_unpack_expert_vec16(
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     uint32_t v = vs[j], c = cs[j];
-    float f0 = decode_p12(v & 0xFFu, c & 0xFu, base);
-    float f1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base);
-    float f2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base);
-    float f3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base);
+    float f0 = decode_p12(v & 0xFFu, c & 0xFu, lut);
+    float f1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut);
+    float f2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut);
+    float f3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut);
     h[2 * j] = __floats2half2_rn(f0, f1);
     h[2 * j + 1] = __floats2half2_rn(f2, f3);
   }
@@ -256,7 +273,7 @@ __global__ void k_p12_esc_expert_h16(
 __global__ void k_p12_unpack_range_vec16(
     const uint8_t* __restrict__ sm,
     const uint8_t* __restrict__ ex,
-    const uint32_t* __restrict__ bases,
+    const uint8_t* __restrict__ exp_luts,
     __half* __restrict__ out,
     int e_start,
     size_t n16) {
@@ -264,7 +281,7 @@ __global__ void k_p12_unpack_range_vec16(
   if (i >= n16) return;
   int e_off = blockIdx.y;
   int e = e_start + e_off;
-  uint32_t base = bases[e];
+  const P12Lut lut = load_expert_lut(exp_luts, e);
   const uint4* sm16 = (const uint4*)(sm + (size_t)e * (n16 << 4));
   const uint2* ex8 = (const uint2*)(ex + (size_t)e * (n16 << 3));
   uint4* out16 = (uint4*)(out + (size_t)e_off * (n16 << 4));
@@ -276,10 +293,10 @@ __global__ void k_p12_unpack_range_vec16(
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     uint32_t sb = s[k], cb = c[k];
-    __half h0 = __float2half(decode_p12(sb & 0xFFu, cb & 0xFu, base));
-    __half h1 = __float2half(decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base));
-    __half h2 = __float2half(decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base));
-    __half h3 = __float2half(decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base));
+    __half h0 = __float2half(decode_p12(sb & 0xFFu, cb & 0xFu, lut));
+    __half h1 = __float2half(decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut));
+    __half h2 = __float2half(decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut));
+    __half h3 = __float2half(decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut));
     o[2 * k] = (uint32_t)__half_as_ushort(h0) | ((uint32_t)__half_as_ushort(h1) << 16);
     o[2 * k + 1] = (uint32_t)__half_as_ushort(h2) | ((uint32_t)__half_as_ushort(h3) << 16);
   }
@@ -308,17 +325,17 @@ __global__ void k_p12_esc_range_h16(
 __global__ void k_p12_moe_unpack_bf16_u16(
     const uint8_t* __restrict__ sm,
     const uint8_t* __restrict__ ex,
-    const uint32_t* __restrict__ bases,
+    const uint8_t* __restrict__ exp_luts,
     uint16_t* __restrict__ out,
     size_t per_exp_elems) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= per_exp_elems) return;
   int e = blockIdx.y;
-  uint32_t base = bases[e];
+  const P12Lut lut = load_expert_lut(exp_luts, e);
   size_t g_idx = (size_t)e * per_exp_elems + i;
   uint8_t pb = ex[(size_t)e * (per_exp_elems >> 1) + (i >> 1)];
   uint32_t code = (i & 1u) ? ((pb >> 4) & 0xFu) : (pb & 0xFu);
-  float v = decode_p12(sm[g_idx], code, base);
+  float v = decode_p12(sm[g_idx], code, lut);
   out[g_idx] = (uint16_t)(__float_as_uint(v) >> 16);
 }
 
@@ -342,7 +359,7 @@ __global__ void k_p12_moe_esc_bf16_u16(
 __global__ void k_p12_moe_w13_act_bf16(
     const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
     const int* __restrict__ rowptr, const int* __restrict__ ecol,
-    const float* __restrict__ eval, const uint32_t* __restrict__ bases,
+    const float* __restrict__ eval, const uint8_t* __restrict__ exp_luts,
     const uint16_t* __restrict__ x, const int* __restrict__ topk_ids,
     uint16_t* __restrict__ mid,
     int E, int N, int H, int top_k, int act_type) {
@@ -357,7 +374,7 @@ __global__ void k_p12_moe_w13_act_bf16(
     if (lane == 0) mid[(size_t)(m * top_k + k) * N + r] = 0;
     return;
   }
-  uint32_t base = bases[e];
+  const P12Lut lut = load_expert_lut(exp_luts, e);
   int rg = (e * 2 * N) + r;
   int ru = rg + N;
   const uint4* smg = (const uint4*)(sm + (size_t)rg * H);
@@ -384,14 +401,14 @@ __global__ void k_p12_moe_w13_act_bf16(
       float xf2 = bf16_to_f32((uint16_t)(xu[2 * j + 1] & 0xFFFFu));
       float xf3 = bf16_to_f32((uint16_t)(xu[2 * j + 1] >> 16));
       uint32_t sbg = sg[j], cbg = cg[j], sbu = su[j], cbu = cu[j];
-      ag = fmaf(decode_p12(sbg & 0xFFu, cbg & 0xFu, base), xf0, ag);
-      ag = fmaf(decode_p12((sbg >> 8) & 0xFFu, (cbg >> 4) & 0xFu, base), xf1, ag);
-      ag = fmaf(decode_p12((sbg >> 16) & 0xFFu, (cbg >> 8) & 0xFu, base), xf2, ag);
-      ag = fmaf(decode_p12((sbg >> 24) & 0xFFu, (cbg >> 12) & 0xFu, base), xf3, ag);
-      au = fmaf(decode_p12(sbu & 0xFFu, cbu & 0xFu, base), xf0, au);
-      au = fmaf(decode_p12((sbu >> 8) & 0xFFu, (cbu >> 4) & 0xFu, base), xf1, au);
-      au = fmaf(decode_p12((sbu >> 16) & 0xFFu, (cbu >> 8) & 0xFu, base), xf2, au);
-      au = fmaf(decode_p12((sbu >> 24) & 0xFFu, (cbu >> 12) & 0xFu, base), xf3, au);
+      ag = fmaf(decode_p12(sbg & 0xFFu, cbg & 0xFu, lut), xf0, ag);
+      ag = fmaf(decode_p12((sbg >> 8) & 0xFFu, (cbg >> 4) & 0xFu, lut), xf1, ag);
+      ag = fmaf(decode_p12((sbg >> 16) & 0xFFu, (cbg >> 8) & 0xFu, lut), xf2, ag);
+      ag = fmaf(decode_p12((sbg >> 24) & 0xFFu, (cbg >> 12) & 0xFu, lut), xf3, ag);
+      au = fmaf(decode_p12(sbu & 0xFFu, cbu & 0xFu, lut), xf0, au);
+      au = fmaf(decode_p12((sbu >> 8) & 0xFFu, (cbu >> 4) & 0xFu, lut), xf1, au);
+      au = fmaf(decode_p12((sbu >> 16) & 0xFFu, (cbu >> 8) & 0xFu, lut), xf2, au);
+      au = fmaf(decode_p12((sbu >> 24) & 0xFFu, (cbu >> 12) & 0xFu, lut), xf3, au);
     }
   }
   if (rowptr != nullptr) {
@@ -415,7 +432,7 @@ __global__ void k_p12_moe_w13_act_bf16(
 __global__ void k_p12_moe_w2_reduce_bf16(
     const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
     const int* __restrict__ rowptr, const int* __restrict__ ecol,
-    const float* __restrict__ eval, const uint32_t* __restrict__ bases,
+    const float* __restrict__ eval, const uint8_t* __restrict__ exp_luts,
     const uint16_t* __restrict__ mid, const int* __restrict__ topk_ids,
     const float* __restrict__ topk_weights, uint16_t* __restrict__ out,
     int E, int H, int N, int top_k) {
@@ -429,7 +446,7 @@ __global__ void k_p12_moe_w2_reduce_bf16(
   for (int k = 0; k < top_k; ++k) {
     int e = topk_ids[m * top_k + k];
     if ((unsigned)e >= (unsigned)E) continue;
-    uint32_t base = bases[e];
+    const P12Lut lut = load_expert_lut(exp_luts, e);
     int gr = e * H + r;
     const uint4* smr = (const uint4*)(sm + (size_t)gr * N);
     const uint2* exr = (const uint2*)(ex + (size_t)gr * (N >> 1));
@@ -446,10 +463,10 @@ __global__ void k_p12_moe_w2_reduce_bf16(
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         uint32_t sb = s[j], cb = c[j];
-        acc = fmaf(decode_p12(sb & 0xFFu, cb & 0xFu, base), bf16_to_f32((uint16_t)(xu[2 * j] & 0xFFFFu)), acc);
-        acc = fmaf(decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base), bf16_to_f32((uint16_t)(xu[2 * j] >> 16)), acc);
-        acc = fmaf(decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base), bf16_to_f32((uint16_t)(xu[2 * j + 1] & 0xFFFFu)), acc);
-        acc = fmaf(decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base), bf16_to_f32((uint16_t)(xu[2 * j + 1] >> 16)), acc);
+        acc = fmaf(decode_p12(sb & 0xFFu, cb & 0xFu, lut), bf16_to_f32((uint16_t)(xu[2 * j] & 0xFFFFu)), acc);
+        acc = fmaf(decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut), bf16_to_f32((uint16_t)(xu[2 * j] >> 16)), acc);
+        acc = fmaf(decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut), bf16_to_f32((uint16_t)(xu[2 * j + 1] & 0xFFFFu)), acc);
+        acc = fmaf(decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut), bf16_to_f32((uint16_t)(xu[2 * j + 1] >> 16)), acc);
       }
     }
     if (rowptr != nullptr) {
@@ -464,13 +481,13 @@ __global__ void k_p12_moe_w2_reduce_bf16(
 
 __global__ void k_p12_unpack_range_bf16_vec16(
     const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
-    const uint32_t* __restrict__ bases, uint16_t* __restrict__ out,
+    const uint8_t* __restrict__ exp_luts, uint16_t* __restrict__ out,
     int e_start, size_t n16) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n16) return;
   int e_off = blockIdx.y;
   int e = e_start + e_off;
-  uint32_t base = bases[e];
+  const P12Lut lut = load_expert_lut(exp_luts, e);
   const uint4* sm16 = (const uint4*)(sm + (size_t)e * (n16 << 4));
   const uint2* ex8 = (const uint2*)(ex + (size_t)e * (n16 << 3));
   uint4* out16 = (uint4*)(out + (size_t)e_off * (n16 << 4));
@@ -482,10 +499,10 @@ __global__ void k_p12_unpack_range_bf16_vec16(
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     uint32_t sb = s[k], cb = c[k];
-    uint16_t u0 = decode_p12_u16(sb & 0xFFu, cb & 0xFu, base);
-    uint16_t u1 = decode_p12_u16((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base);
-    uint16_t u2 = decode_p12_u16((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base);
-    uint16_t u3 = decode_p12_u16((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base);
+    uint16_t u0 = decode_p12_u16(sb & 0xFFu, cb & 0xFu, lut);
+    uint16_t u1 = decode_p12_u16((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut);
+    uint16_t u2 = decode_p12_u16((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut);
+    uint16_t u3 = decode_p12_u16((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut);
     o[2 * k] = (uint32_t)u0 | ((uint32_t)u1 << 16);
     o[2 * k + 1] = (uint32_t)u2 | ((uint32_t)u3 << 16);
   }
@@ -510,33 +527,33 @@ __global__ void k_p12_esc_range_bf16(
 extern "C" {
 void p12_moe_fwd_h16(
     const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
-    const void* w13_eval, const void* w13_bases,
+    const void* w13_eval, const void* w13_luts,
     const void* w2_sm, const void* w2_ex, const void* w2_rowptr, const void* w2_ecol,
-    const void* w2_eval, const void* w2_bases,
+    const void* w2_eval, const void* w2_luts,
     const void* x, const void* topk_ids, const void* topk_weights,
     void* mid, void* out,
     int M, int E, int H, int N, int top_k, int act_type, void* stream) {
   cudaStream_t s = (cudaStream_t)stream;
   k_p12_moe_w13_act<<<dim3((N + 7) >> 3, top_k, M), 128, 0, s>>>(
       (const uint8_t*)w13_sm, (const uint8_t*)w13_ex, (const int*)w13_rowptr,
-      (const int*)w13_ecol, (const float*)w13_eval, (const uint32_t*)w13_bases,
+      (const int*)w13_ecol, (const float*)w13_eval, (const uint8_t*)w13_luts,
       (const __half*)x, (const int*)topk_ids, (__half*)mid,
       E, N, H, top_k, act_type);
   k_p12_moe_w2_reduce<<<dim3((H + 7) >> 3, M), 128, 0, s>>>(
       (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
-      (const int*)w2_ecol, (const float*)w2_eval, (const uint32_t*)w2_bases,
+      (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
       (const __half*)mid, (const int*)topk_ids, (const float*)topk_weights,
       (__half*)out, E, H, N, top_k);
 }
 
 void p12_moe_unpack_expert_h16(
     const void* sm, const void* ex, const void* rowptr, const void* ecol,
-    const void* eval, const void* bases, void* out,
+    const void* eval, const void* exp_luts, void* out,
     int expert_id, int rows, int cols, void* stream) {
   cudaStream_t s = (cudaStream_t)stream;
   size_t n16 = ((size_t)rows * cols) >> 4;
   k_p12_unpack_expert_vec16<<<(unsigned)((n16 + 255) / 256), 256, 0, s>>>(
-      (const uint8_t*)sm, (const uint8_t*)ex, (const uint32_t*)bases,
+      (const uint8_t*)sm, (const uint8_t*)ex, (const uint8_t*)exp_luts,
       (__half*)out, expert_id, n16);
   if (rowptr != nullptr) {
     k_p12_esc_expert_h16<<<(rows + 255) / 256, 256, 0, s>>>(
@@ -547,13 +564,13 @@ void p12_moe_unpack_expert_h16(
 
 void p12_moe_unpack_range_h16(
     const void* sm, const void* ex, const void* rowptr, const void* ecol,
-    const void* eval, const void* bases, void* out,
+    const void* eval, const void* exp_luts, void* out,
     int e_start, int e_count, int rows, int cols, void* stream) {
   if (e_count <= 0) return;
   cudaStream_t s = (cudaStream_t)stream;
   size_t n16 = ((size_t)rows * cols) >> 4;
   k_p12_unpack_range_vec16<<<dim3((unsigned)((n16 + 255) / 256), (unsigned)e_count), 256, 0, s>>>(
-      (const uint8_t*)sm, (const uint8_t*)ex, (const uint32_t*)bases,
+      (const uint8_t*)sm, (const uint8_t*)ex, (const uint8_t*)exp_luts,
       (__half*)out, e_start, n16);
   if (rowptr != nullptr) {
     k_p12_esc_range_h16<<<dim3((unsigned)((rows + 255) / 256), (unsigned)e_count), 256, 0, s>>>(
@@ -564,13 +581,13 @@ void p12_moe_unpack_range_h16(
 
 void p12_moe_unpack_bf16_u16(
     const void* sm, const void* ex, const void* rowptr, const void* ecol,
-    const void* eval, const void* bases, void* out,
+    const void* eval, const void* exp_luts, void* out,
     int E, int rows, int cols, void* stream) {
   if (E <= 0) return;
   cudaStream_t s = (cudaStream_t)stream;
   size_t per_exp = (size_t)rows * cols;
   k_p12_moe_unpack_bf16_u16<<<dim3((unsigned)((per_exp + 255) / 256), (unsigned)E), 256, 0, s>>>(
-      (const uint8_t*)sm, (const uint8_t*)ex, (const uint32_t*)bases,
+      (const uint8_t*)sm, (const uint8_t*)ex, (const uint8_t*)exp_luts,
       (uint16_t*)out, per_exp);
   if (rowptr != nullptr) {
     k_p12_moe_esc_bf16_u16<<<dim3((unsigned)((rows + 255) / 256), (unsigned)E), 256, 0, s>>>(
@@ -581,34 +598,34 @@ void p12_moe_unpack_bf16_u16(
 
 void p12_moe_fwd_bf16(
     const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
-    const void* w13_eval, const void* w13_bases,
+    const void* w13_eval, const void* w13_luts,
     const void* w2_sm, const void* w2_ex, const void* w2_rowptr, const void* w2_ecol,
-    const void* w2_eval, const void* w2_bases,
+    const void* w2_eval, const void* w2_luts,
     const void* x, const void* topk_ids, const void* topk_weights,
     void* mid, void* out,
     int M, int E, int H, int N, int top_k, int act_type, void* stream) {
   cudaStream_t s = (cudaStream_t)stream;
   k_p12_moe_w13_act_bf16<<<dim3((N + 7) >> 3, top_k, M), 128, 0, s>>>(
       (const uint8_t*)w13_sm, (const uint8_t*)w13_ex, (const int*)w13_rowptr,
-      (const int*)w13_ecol, (const float*)w13_eval, (const uint32_t*)w13_bases,
+      (const int*)w13_ecol, (const float*)w13_eval, (const uint8_t*)w13_luts,
       (const uint16_t*)x, (const int*)topk_ids, (uint16_t*)mid,
       E, N, H, top_k, act_type);
   k_p12_moe_w2_reduce_bf16<<<dim3((H + 7) >> 3, M), 128, 0, s>>>(
       (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
-      (const int*)w2_ecol, (const float*)w2_eval, (const uint32_t*)w2_bases,
+      (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
       (const uint16_t*)mid, (const int*)topk_ids, (const float*)topk_weights,
       (uint16_t*)out, E, H, N, top_k);
 }
 
 void p12_moe_unpack_range_bf16(
     const void* sm, const void* ex, const void* rowptr, const void* ecol,
-    const void* eval, const void* bases, void* out,
+    const void* eval, const void* exp_luts, void* out,
     int e_start, int e_count, int rows, int cols, void* stream) {
   if (e_count <= 0) return;
   cudaStream_t s = (cudaStream_t)stream;
   size_t n16 = ((size_t)rows * cols) >> 4;
   k_p12_unpack_range_bf16_vec16<<<dim3((unsigned)((n16 + 255) / 256), (unsigned)e_count), 256, 0, s>>>(
-      (const uint8_t*)sm, (const uint8_t*)ex, (const uint32_t*)bases,
+      (const uint8_t*)sm, (const uint8_t*)ex, (const uint8_t*)exp_luts,
       (uint16_t*)out, e_start, n16);
   if (rowptr != nullptr) {
     k_p12_esc_range_bf16<<<dim3((unsigned)((rows + 255) / 256), (unsigned)e_count), 256, 0, s>>>(

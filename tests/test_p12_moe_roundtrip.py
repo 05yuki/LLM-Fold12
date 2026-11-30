@@ -73,7 +73,7 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
         stream = torch.cuda.current_stream(self.dev).cuda_stream
         self.lib.p12_moe_unpack_bf16_u16(
             p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
-            p["ecol"].data_ptr(), p["ev"].data_ptr(), p["bases"].data_ptr(),
+            p["ecol"].data_ptr(), p["ev"].data_ptr(), p["exp_luts"].data_ptr(),
             out_u16.data_ptr(), E, R, C, stream,
         )
         torch.cuda.synchronize(self.dev)
@@ -104,8 +104,8 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
                 wts = torch.softmax(torch.randn((M, K), device=self.dev, dtype=torch.float32), dim=-1)
                 y = torch.ops.p12.moe(
                     x, ids, wts,
-                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["bases"],
-                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["bases"],
+                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["exp_luts"],
+                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["exp_luts"],
                     E, H, N, act_type,
                 )
                 torch.cuda.synchronize(self.dev)
@@ -144,8 +144,8 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
                 wts = torch.softmax(torch.randn((M, K), device=self.dev, dtype=torch.float32), dim=-1)
                 y = torch.ops.p12.moe(
                     x, ids, wts,
-                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["bases"],
-                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["bases"],
+                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["exp_luts"],
+                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["exp_luts"],
                     E, H, N, act_type,
                 )
                 torch.cuda.synchronize(self.dev)
@@ -171,7 +171,7 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
         stream = torch.cuda.current_stream(self.dev).cuda_stream
         lib.p12_moe_unpack_range_bf16(
             p13["sm"].data_ptr(), p13["ex"].data_ptr(), p13["rowptr"].data_ptr(),
-            p13["ecol"].data_ptr(), p13["ev"].data_ptr(), p13["bases"].data_ptr(),
+            p13["ecol"].data_ptr(), p13["ev"].data_ptr(), p13["exp_luts"].data_ptr(),
             buf.data_ptr(), 4, 8, 2 * N, H, stream,
         )
         torch.cuda.synchronize(self.dev)
@@ -180,6 +180,21 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
         exp_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
         self.assertEqual(int((out_i32 != exp_i32).sum().item()), 0)
 
+
+    def test_activation_and_dtype_guards(self):
+        """Strict activation guard rejects erf gelu and None; pack_moe_gpu rejects non-BF16."""
+        act_fn = self.p12_moe._activation_to_type
+        self.assertEqual(act_fn("silu"), 1)
+        self.assertEqual(act_fn("MoEActivation.SILU"), 1)
+        self.assertEqual(act_fn("gelu_pytorch_tanh"), 0)
+        self.assertEqual(act_fn("MoEActivation.GELU_PYTORCH_TANH"), 0)
+        self.assertIsNone(act_fn("gelu"))
+        self.assertIsNone(act_fn("MoEActivation.GELU"))
+        self.assertIsNone(act_fn(None))
+        self.assertIsNone(act_fn("relu2"))
+        w_fp16 = self.torch.randn((2, 64, 64), dtype=self.torch.float16)
+        with self.assertRaises(TypeError):
+            self.p12_moe.pack_moe_gpu(w_fp16, self.dev)
 
 if __name__ == "__main__":
     unittest.main()

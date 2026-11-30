@@ -50,58 +50,49 @@ def _lib():
     if _LIB is None:
         _LIB = ctypes.CDLL(_find_lib_path())
         _LIB.gemv_p12.restype = None
+        _LIB.gemv_p12.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+        ]
         _LIB.unpack_h16.restype = None
+        _LIB.unpack_h16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+        ]
         if hasattr(_LIB, "gemv_p12_h16"):
             _LIB.gemv_p12_h16.restype = None
             _LIB.gemv_p12_h16.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint,
-                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "gemv_p12_h16_act"):
             _LIB.gemv_p12_h16_act.restype = None
             _LIB.gemv_p12_h16_act.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint,
-                ctypes.c_int,
-                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "unpack_bf16_u16"):
             _LIB.unpack_bf16_u16.restype = None
             _LIB.unpack_bf16_u16.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "gemv_p12_bf16"):
             _LIB.gemv_p12_bf16.restype = None
             _LIB.gemv_p12_bf16.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                ctypes.c_uint, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "gemv_p12_bf16_act_m"):
             _LIB.gemv_p12_bf16_act_m.restype = None
             _LIB.gemv_p12_bf16_act_m.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "gemma4_post_add_pre_norm_h16"):
             _LIB.gemma4_post_add_pre_norm_h16.restype = None
@@ -170,19 +161,9 @@ def _lib():
         if hasattr(_LIB, "gemv_p12_h16_act_m"):
             _LIB.gemv_p12_h16_act_m.restype = None
             _LIB.gemv_p12_h16_act_m.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint,
-                ctypes.c_int,
-                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
             ]
         if hasattr(_LIB, "gemma4_post_add_pre_norm_h16_m"):
             _LIB.gemma4_post_add_pre_norm_h16_m.restype = None
@@ -237,25 +218,38 @@ def _ptr(t):
     return ctypes.c_void_p(t.data_ptr())
 
 
+def lut_to_i64_pair(exp_lut) -> tuple[int, int]:
+    """Pack a 16-byte uint8 exponent LUT into two signed int64 scalars (lo, hi)."""
+    b = bytes(int(x) & 0xFF for x in exp_lut[:16])
+    return (
+        int.from_bytes(b[:8], "little", signed=True),
+        int.from_bytes(b[8:16], "little", signed=True),
+    )
+
+
 def pack_gpu(w_cpu, dev):
-    """Bit-exact GPU port of p12.pack(w): ~24x faster than CPU packing."""
+    """Bit-exact GPU p12 packing using a Top-15 Exponent LUT (code 15 = 0.0 / escape)."""
     import torch
 
+    if w_cpu.dtype != torch.bfloat16:
+        raise TypeError(f"p12 pack_gpu requires torch.bfloat16 weights, got {w_cpu.dtype}")
     w = w_cpu.to(dev)
     R, C = w.shape
     u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
     e = (u >> 7) & 0xFF
-    h = torch.bincount(e.reshape(-1), minlength=256).double()
-    cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
-    base = int((cs[15:] - cs[:-15]).argmax().item())
-    code = e - base
-    esc = (code < 0) | (code > 14)
+    nz_val = (u != 0) & (u != 0x8000)
+    h = torch.bincount(e[nz_val], minlength=256)
+    top15 = torch.topk(h, 15).indices.sort().values
+    exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
+    exp_lut[:15] = top15.to(torch.uint8)
+    inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
+    inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
+    code_u8 = torch.where(nz_val, inv[e], torch.full((R, C), 15, dtype=torch.uint8, device=dev))
+    esc = (code_u8 == 15) & nz_val
     sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
-    sm = torch.where(esc, torch.zeros_like(sm), sm)
-    code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+    sm = torch.where(code_u8 == 15, torch.zeros_like(sm), sm)
     ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
-    nz = esc & (u != 0) & (u != 0x8000)
-    idx = nz.nonzero(as_tuple=False)
+    idx = esc.nonzero(as_tuple=False)
     rows, cols = idx[:, 0], idx[:, 1]
     rowptr = torch.zeros(R + 1, dtype=torch.int32, device=dev)
     if rows.numel() > 0:
@@ -263,14 +257,17 @@ def pack_gpu(w_cpu, dev):
     ebits = u[rows, cols].to(torch.int16)
     ev = ebits.view(torch.bfloat16).float()
     n_esc = int(esc.sum().item())
-    del w, u, e, h, cs, code, esc, code_u8, nz, idx, rows, ebits
+    lut_lo, lut_hi = lut_to_i64_pair(exp_lut.cpu().tolist())
+    del w, u, e, nz_val, h, top15, inv, code_u8, esc, idx, rows, ebits
     return dict(
         sm=sm,
         ex=ex,
         rowptr=rowptr,
         ecol=cols.to(torch.int32),
         ev=ev,
-        base=base,
+        exp_lut=exp_lut,
+        lut_lo=lut_lo,
+        lut_hi=lut_hi,
         shape=(R, C),
         n_esc=n_esc,
     )
@@ -304,7 +301,8 @@ def _ensure_custom_op():
         ecol: torch.Tensor,
         ev: torch.Tensor,
         rows: int,
-        base: int,
+        lut_lo: int,
+        lut_hi: int,
     ) -> torch.Tensor:
         R, C = rows, x.shape[-1]
         lib = _lib()
@@ -323,7 +321,7 @@ def _ensure_custom_op():
                 rp_ptr = _ptr(rowptr) if ecol.numel() > 0 else ctypes.c_void_p(0)
                 lib.gemv_p12_bf16(
                     _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
-                    _ptr(xb), _ptr(out), M, R, C, base, stream,
+                    _ptr(xb), _ptr(out), M, R, C, lut_lo, lut_hi, stream,
                 )
             elif (
                 hasattr(lib, "gemv_p12_h16")
@@ -345,7 +343,8 @@ def _ensure_custom_op():
                     M,
                     R,
                     C,
-                    base,
+                    lut_lo,
+                    lut_hi,
                     stream,
                 )
             else:
@@ -362,7 +361,8 @@ def _ensure_custom_op():
                         ctypes.c_void_p(y.data_ptr() + 4 * R * i),
                         R,
                         C,
-                        base,
+                        lut_lo,
+                        lut_hi,
                         128,
                         stream,
                     )
@@ -375,7 +375,7 @@ def _ensure_custom_op():
                     )
                 buf = _SCRATCH["buf"].view(torch.bfloat16)
                 lib.unpack_bf16_u16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, lut_lo, lut_hi, stream
                 )
                 out = torch.nn.functional.linear(x2, buf[: R * C].view(R, C))
             else:
@@ -385,13 +385,13 @@ def _ensure_custom_op():
                     )
                 buf = _SCRATCH["buf"].view(torch.float16)
                 lib.unpack_h16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, base, stream
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, lut_lo, lut_hi, stream
                 )
                 out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
         return out.reshape(*x.shape[:-1], R)
 
     @p12_linear.register_fake
-    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, base):
+    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi):
         return x.new_empty((*x.shape[:-1], rows))
 
     @torch.library.custom_op("p12::gate_up_act", mutates_args=())
@@ -403,7 +403,8 @@ def _ensure_custom_op():
         ecol: torch.Tensor,
         ev: torch.Tensor,
         rows: int,
-        base: int,
+        lut_lo: int,
+        lut_hi: int,
         act_type: int,
     ) -> torch.Tensor:
         half_rows = rows // 2
@@ -425,7 +426,7 @@ def _ensure_custom_op():
             stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
             lib.gemv_p12_bf16_act_m(
                 _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
-                _ptr(xb), _ptr(out), M, half_rows, C, base, act_type, stream,
+                _ptr(xb), _ptr(out), M, half_rows, C, lut_lo, lut_hi, act_type, stream,
             )
             return out.reshape(*x.shape[:-1], half_rows)
         if (
@@ -443,15 +444,15 @@ def _ensure_custom_op():
             if hasattr(lib, "gemv_p12_h16_act_m"):
                 lib.gemv_p12_h16_act_m(
                     _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
-                    _ptr(xh), _ptr(out), M, half_rows, C, base, act_type, stream,
+                    _ptr(xh), _ptr(out), M, half_rows, C, lut_lo, lut_hi, act_type, stream,
                 )
             else:
                 lib.gemv_p12_h16_act(
                     _ptr(sm), _ptr(ex), rp_ptr, _ptr(ecol), _ptr(ev),
-                    _ptr(xh), _ptr(out), half_rows, C, base, act_type, stream,
+                    _ptr(xh), _ptr(out), half_rows, C, lut_lo, lut_hi, act_type, stream,
                 )
             return out.reshape(*x.shape[:-1], half_rows)
-        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, base)
+        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi)
         g, u = gu.chunk(2, dim=-1)
         if act_type == 0:
             out = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(g.dtype)
@@ -460,7 +461,7 @@ def _ensure_custom_op():
         return out.reshape(*x.shape[:-1], half_rows)
 
     @p12_gate_up_act.register_fake
-    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, base, act_type):
+    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, act_type):
         return x.new_empty((*x.shape[:-1], rows // 2))
 
     @torch.library.custom_op("p12::gemma4_post_add_pre_norm", mutates_args=())
@@ -655,7 +656,8 @@ def _pack(layer) -> None:
     for k in ("sm", "ex", "rowptr", "ecol", "ev"):
         layer.register_buffer("p12_" + k, p[k], persistent=False)
     layer._p12_rows = p["shape"][0]
-    layer._p12_base = p["base"]
+    layer._p12_lut_lo = p["lut_lo"]
+    layer._p12_lut_hi = p["lut_hi"]
     nbytes = (
         p["sm"].numel()
         + p["ex"].numel()
@@ -735,15 +737,29 @@ def _hook(m) -> None:
                 else 1
             )
             dev = torch.empty(0).device
-            st = dict(left=n, done=False, dev=dev if dev.type == "cuda" else torch.device("cuda"))
+            st = dict(
+                left=n,
+                done=False,
+                non_bf16=False,
+                params_dtype=params_dtype,
+                dev=dev if dev.type == "cuda" else torch.device("cuda"),
+            )
 
             def wl(param, *a, **k):
+                lw = a[0] if a else k.get("loaded_weight")
+                if lw is not None and lw.dtype != torch.bfloat16:
+                    st["non_bf16"] = True
                 if param.numel() == 0:
-                    param.data = torch.empty((rows, cols), dtype=torch.bfloat16, device="cpu")
+                    alloc_dtype = st["params_dtype"] if st["non_bf16"] else torch.bfloat16
+                    param.data = torch.empty((rows, cols), dtype=alloc_dtype, device="cpu")
                 loader(param, *a, **k)
                 st["left"] -= 1
                 if st["left"] == 0:
-                    _pack(layer)
+                    if st["non_bf16"]:
+                        layer.weight.data = layer.weight.data.to(device=st["dev"], dtype=st["params_dtype"])
+                        st["done"] = True
+                    else:
+                        _pack(layer)
 
             weight = m.ModelWeightParameter(
                 data=torch.empty(0, dtype=torch.bfloat16, device="cpu"),
@@ -759,7 +775,13 @@ def _hook(m) -> None:
 
     def _make_after(orig):
         def process_weights_after_loading(self, layer):
-            if getattr(layer, "_p12_state", None) is None:
+            st = getattr(layer, "_p12_state", None)
+            if st is None:
+                return orig(self, layer)
+            if st.get("non_bf16"):
+                if not st["done"]:
+                    layer.weight.data = layer.weight.data.to(device=st["dev"], dtype=st["params_dtype"])
+                    st["done"] = True
                 return orig(self, layer)
             _pack(layer)
             torch.cuda.empty_cache()
@@ -768,7 +790,7 @@ def _hook(m) -> None:
 
     def _make_apply(orig):
         def apply(self, layer, x, bias=None):
-            if hasattr(layer, "_p12_rows"):
+            if hasattr(layer, "_p12_lut_lo"):
                 out = torch.ops.p12.linear(
                     x,
                     layer.p12_sm,
@@ -777,7 +799,8 @@ def _hook(m) -> None:
                     layer.p12_ecol,
                     layer.p12_ev,
                     layer._p12_rows,
-                    layer._p12_base,
+                    layer._p12_lut_lo,
+                    layer._p12_lut_hi,
                 )
                 return out if bias is None else out + bias
             return orig(self, layer, x, bias)
@@ -805,7 +828,7 @@ def _hook_gemma4_mlp(m) -> None:
         def forward(self, x):
             gup = self.gate_up_proj
             if (
-                hasattr(gup, "_p12_rows")
+                hasattr(gup, "_p12_lut_lo")
                 and getattr(gup, "bias", None) is None
                 and type(self.act_fn).__name__ == "GeluAndMul"
                 and getattr(self.act_fn, "approximate", None) == "tanh"
@@ -818,7 +841,8 @@ def _hook_gemma4_mlp(m) -> None:
                     gup.p12_ecol,
                     gup.p12_ev,
                     gup._p12_rows,
-                    gup._p12_base,
+                    gup._p12_lut_lo,
+                    gup._p12_lut_hi,
                     0,
                 )
                 x, _ = self.down_proj(x)
@@ -956,7 +980,7 @@ def _hook_qwen_mlp(m) -> None:
             gup = self.gate_up_proj
             if (
                 getattr(self, "expert_gate", None) is None
-                and hasattr(gup, "_p12_rows")
+                and hasattr(gup, "_p12_lut_lo")
                 and getattr(gup, "bias", None) is None
                 and type(self.act_fn).__name__ == "SiluAndMul"
             ):
@@ -968,7 +992,8 @@ def _hook_qwen_mlp(m) -> None:
                     gup.p12_ecol,
                     gup.p12_ev,
                     gup._p12_rows,
-                    gup._p12_base,
+                    gup._p12_lut_lo,
+                    gup._p12_lut_hi,
                     1,
                 )
                 x, _ = self.down_proj(x)
@@ -999,7 +1024,7 @@ def _make_swiglu_mlp_hook(cls_name: str):
                 if (
                     gup is not None
                     and getattr(self, "expert_gate", None) is None
-                    and hasattr(gup, "_p12_rows")
+                    and hasattr(gup, "_p12_lut_lo")
                     and (gup._p12_rows & 1) == 0
                     and type(getattr(self, "act_fn", None)).__name__ == "SiluAndMul"
                 ):
@@ -1011,7 +1036,8 @@ def _make_swiglu_mlp_hook(cls_name: str):
                         gup.p12_ecol,
                         gup.p12_ev,
                         gup._p12_rows,
-                        gup._p12_base,
+                        gup._p12_lut_lo,
+                    gup._p12_lut_hi,
                         1,
                     )
                     x, _ = self.down_proj(x)

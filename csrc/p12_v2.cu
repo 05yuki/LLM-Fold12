@@ -16,13 +16,25 @@ __device__ __forceinline__ float reduce_block(float acc, float* sh) {
   return t;
 }
 
-__device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, uint32_t base) {
-  uint32_t bits = ((b & 0x80u) << 24) | ((base + code) << 23) | ((b & 0x7Fu) << 16);
+struct P12Lut {
+  uint64_t lo;  // codes 0..7  (byte k = exp_lut[k])
+  uint64_t hi;  // codes 8..15 (byte k-8 = exp_lut[k], code 15 = 0)
+};
+
+__device__ __forceinline__ uint32_t p12_lut_exp(uint32_t code, P12Lut lut) {
+  uint64_t w = (code < 8u) ? lut.lo : lut.hi;
+  return (uint32_t)((w >> ((code & 7u) << 3)) & 0xFFu);
+}
+
+__device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, P12Lut lut) {
+  uint32_t e = p12_lut_exp(code, lut);
+  uint32_t bits = ((b & 0x80u) << 24) | (e << 23) | ((b & 0x7Fu) << 16);
   return code == 15u ? 0.f : __uint_as_float(bits);
 }
 
-__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, uint32_t base) {
-  uint32_t bits = ((b & 0x80u) << 8) | ((base + code) << 7) | (b & 0x7Fu);
+__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, P12Lut lut) {
+  uint32_t e = p12_lut_exp(code, lut);
+  uint32_t bits = ((b & 0x80u) << 8) | (e << 7) | (b & 0x7Fu);
   return code == 15u ? (uint16_t)0 : (uint16_t)bits;
 }
 
@@ -39,7 +51,7 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
 __global__ void k_gemv_p12(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
                            const int* __restrict__ rowptr, const int* __restrict__ ecol,
                            const float* __restrict__ eval, const float* __restrict__ x,
-                           float* __restrict__ y, int cols, uint32_t base) {
+                           float* __restrict__ y, int cols, P12Lut lut) {
   __shared__ float sh[32];
   int r = blockIdx.x;
   const uint32_t* a = (const uint32_t*)(sm + (size_t)r * cols);
@@ -50,10 +62,10 @@ __global__ void k_gemv_p12(const uint8_t* __restrict__ sm, const uint8_t* __rest
     uint32_t v = __ldg(a + q);
     uint32_t c = __ldg(e + q);
     float4 xv = __ldg(x4 + q);
-    acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), xv.x, acc);
-    acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), xv.y, acc);
-    acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), xv.z, acc);
-    acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), xv.w, acc);
+    acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), xv.x, acc);
+    acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), xv.y, acc);
+    acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), xv.z, acc);
+    acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), xv.w, acc);
   }
   float t = reduce_block(acc, sh);
   if (threadIdx.x == 0) {
@@ -63,7 +75,7 @@ __global__ void k_gemv_p12(const uint8_t* __restrict__ sm, const uint8_t* __rest
 }
 
 __global__ void k_unpack_h16_vec16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
-                                   __half* __restrict__ out, size_t n16, uint32_t base) {
+                                   __half* __restrict__ out, size_t n16, P12Lut lut) {
   size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n16) return;
   uint4 v4 = __ldg(((const uint4*)sm) + q);
@@ -74,10 +86,10 @@ __global__ void k_unpack_h16_vec16(const uint8_t* __restrict__ sm, const uint8_t
 #pragma unroll
   for (int j = 0; j < 4; j++) {
     uint32_t v = vs[j], c = cs[j];
-    float f0 = decode_p12(v & 0xFFu, c & 0xFu, base);
-    float f1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base);
-    float f2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base);
-    float f3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base);
+    float f0 = decode_p12(v & 0xFFu, c & 0xFu, lut);
+    float f1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut);
+    float f2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut);
+    float f3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut);
     h[2 * j] = __floats2half2_rn(f0, f1);
     h[2 * j + 1] = __floats2half2_rn(f2, f3);
   }
@@ -87,15 +99,15 @@ __global__ void k_unpack_h16_vec16(const uint8_t* __restrict__ sm, const uint8_t
 }
 
 __global__ void k_unpack_h16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
-                             __half* __restrict__ out, size_t n4, uint32_t base) {
+                             __half* __restrict__ out, size_t n4, P12Lut lut) {
   size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n4) return;
   uint32_t v = ((const uint32_t*)sm)[q];
   uint32_t c = ((const uint16_t*)ex)[q];
-  __half2 h0 = __floats2half2_rn(decode_p12(v & 0xFFu, c & 0xFu, base),
-                                 decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base));
-  __half2 h1 = __floats2half2_rn(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base),
-                                 decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base));
+  __half2 h0 = __floats2half2_rn(decode_p12(v & 0xFFu, c & 0xFu, lut),
+                                 decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut));
+  __half2 h1 = __floats2half2_rn(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut),
+                                 decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut));
   ((uint2*)out)[q] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
 }
 
@@ -119,7 +131,7 @@ __global__ void k_gemv_p12_h16_vec16(
     __half* __restrict__ y,
     int rows,
     int cols,
-    uint32_t base
+    P12Lut lut
 ) {
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -143,10 +155,10 @@ __global__ void k_gemv_p12_h16_vec16(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t v = vs[j], c = cs[j];
-      const float w0 = decode_p12(v & 0xFFu, c & 0xFu, base);
-      const float w1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base);
-      const float w2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base);
-      const float w3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base);
+      const float w0 = decode_p12(v & 0xFFu, c & 0xFu, lut);
+      const float w1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut);
+      const float w2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut);
+      const float w3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut);
       const int col4 = (q << 2) + j;
 #pragma unroll
       for (int m = 0; m < M_BATCH; ++m) {
@@ -197,7 +209,7 @@ __global__ void k_gemv_p12_h16_vec4(
     __half* __restrict__ y,
     int rows,
     int cols,
-    uint32_t base
+    P12Lut lut
 ) {
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -215,10 +227,10 @@ __global__ void k_gemv_p12_h16_vec4(
   for (int q = lane; q < n4; q += 32) {
     uint32_t v = __ldg(a4 + q);
     uint32_t c = __ldg(e4 + q);
-    float w0 = decode_p12(v & 0xFFu, c & 0xFu, base);
-    float w1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base);
-    float w2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base);
-    float w3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base);
+    float w0 = decode_p12(v & 0xFFu, c & 0xFu, lut);
+    float w1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut);
+    float w2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut);
+    float w3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut);
 #pragma unroll
     for (int m = 0; m < M_BATCH; ++m) {
       const uint2* xm = reinterpret_cast<const uint2*>(x + (size_t)m * cols);
@@ -268,7 +280,7 @@ __global__ void k_gemv_p12_h16_vec16_hw(
     __half* __restrict__ y,
     int rows,
     int cols,
-    uint32_t base
+    P12Lut lut
 ) {
   const int hw = threadIdx.x >> 4;
   const int lane = threadIdx.x & 15;
@@ -292,10 +304,10 @@ __global__ void k_gemv_p12_h16_vec16_hw(
       uint2 xv = __ldg(x2 + (q << 2) + j);
       float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
       float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
-      acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), f0.x, acc);
-      acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), f0.y, acc);
-      acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), f1.x, acc);
-      acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), f1.y, acc);
+      acc = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), f0.x, acc);
+      acc = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), f0.y, acc);
+      acc = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), f1.x, acc);
+      acc = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), f1.y, acc);
     }
   }
   if (rowptr != nullptr) {
@@ -326,7 +338,7 @@ __global__ void k_gemv_p12_h16_act_hw(
     __half* __restrict__ y,
     int half_rows,
     int cols,
-    uint32_t base,
+    P12Lut lut,
     int act_type
 ) {
   const int hw = threadIdx.x >> 4;
@@ -358,15 +370,15 @@ __global__ void k_gemv_p12_h16_act_hw(
       float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
       float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
       uint32_t v = vgs[j], c = cgs[j];
-      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), f0.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), f0.y, acc_g);
-      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), f1.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), f1.y, acc_g);
+      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), f0.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), f0.y, acc_g);
+      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), f1.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), f1.y, acc_g);
       uint32_t u = vus[j], d = cus[j];
-      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, base), f0.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, base), f0.y, acc_u);
-      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, base), f1.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, base), f1.y, acc_u);
+      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, lut), f0.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, lut), f0.y, acc_u);
+      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, lut), f1.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, lut), f1.y, acc_u);
     }
   }
   if (rowptr != nullptr) {
@@ -447,7 +459,7 @@ __global__ void k_gemv_p12_h16_act_w(
     __half* __restrict__ y,
     int half_rows,
     int cols,
-    uint32_t base,
+    P12Lut lut,
     int act_type
 ) {
   const int warp_in_blk = threadIdx.x >> 5;
@@ -479,15 +491,15 @@ __global__ void k_gemv_p12_h16_act_w(
       float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
       float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
       uint32_t v = vgs[j], c = cgs[j];
-      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, base), f0.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base), f0.y, acc_g);
-      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base), f1.x, acc_g);
-      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base), f1.y, acc_g);
+      acc_g = fmaf(decode_p12(v & 0xFFu, c & 0xFu, lut), f0.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut), f0.y, acc_g);
+      acc_g = fmaf(decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut), f1.x, acc_g);
+      acc_g = fmaf(decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut), f1.y, acc_g);
       uint32_t u = vus[j], d = cus[j];
-      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, base), f0.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, base), f0.y, acc_u);
-      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, base), f1.x, acc_u);
-      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, base), f1.y, acc_u);
+      acc_u = fmaf(decode_p12(u & 0xFFu, d & 0xFu, lut), f0.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, lut), f0.y, acc_u);
+      acc_u = fmaf(decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, lut), f1.x, acc_u);
+      acc_u = fmaf(decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, lut), f1.y, acc_u);
     }
   }
   if (rowptr != nullptr) {
@@ -586,7 +598,7 @@ __global__ void k_gemv_p12_h16_act_m(
     __half* __restrict__ y,
     int half_rows,
     int cols,
-    uint32_t base,
+    P12Lut lut,
     int act_type) {
   const int warp_in_blk = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -615,15 +627,15 @@ __global__ void k_gemv_p12_h16_act_m(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       uint32_t v = vgs[j], c = cgs[j];
-      float wg0 = decode_p12(v & 0xFFu, c & 0xFu, base);
-      float wg1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, base);
-      float wg2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, base);
-      float wg3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, base);
+      float wg0 = decode_p12(v & 0xFFu, c & 0xFu, lut);
+      float wg1 = decode_p12((v >> 8) & 0xFFu, (c >> 4) & 0xFu, lut);
+      float wg2 = decode_p12((v >> 16) & 0xFFu, (c >> 8) & 0xFu, lut);
+      float wg3 = decode_p12((v >> 24) & 0xFFu, (c >> 12) & 0xFu, lut);
       uint32_t u = vus[j], d = cus[j];
-      float wu0 = decode_p12(u & 0xFFu, d & 0xFu, base);
-      float wu1 = decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, base);
-      float wu2 = decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, base);
-      float wu3 = decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, base);
+      float wu0 = decode_p12(u & 0xFFu, d & 0xFu, lut);
+      float wu1 = decode_p12((u >> 8) & 0xFFu, (d >> 4) & 0xFu, lut);
+      float wu2 = decode_p12((u >> 16) & 0xFFu, (d >> 8) & 0xFu, lut);
+      float wu3 = decode_p12((u >> 24) & 0xFFu, (d >> 12) & 0xFu, lut);
 #pragma unroll
       for (int m = 0; m < M_BATCH; ++m) {
         const uint2* xm = reinterpret_cast<const uint2*>(x + (size_t)m * cols);
@@ -943,7 +955,7 @@ __global__ void k_gemma4_qkv_norm_rope_h16(
 }
 
 __global__ void k_unpack_bf16_vec16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
-                                    uint16_t* __restrict__ out, size_t n16, uint32_t base) {
+                                    uint16_t* __restrict__ out, size_t n16, P12Lut lut) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n16) return;
   uint4 sv = __ldg((const uint4*)sm + i);
@@ -954,10 +966,10 @@ __global__ void k_unpack_bf16_vec16(const uint8_t* __restrict__ sm, const uint8_
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     uint32_t sb = s[k], cb = c[k];
-    uint16_t u0 = decode_p12_u16(sb & 0xFFu, cb & 0xFu, base);
-    uint16_t u1 = decode_p12_u16((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base);
-    uint16_t u2 = decode_p12_u16((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base);
-    uint16_t u3 = decode_p12_u16((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base);
+    uint16_t u0 = decode_p12_u16(sb & 0xFFu, cb & 0xFu, lut);
+    uint16_t u1 = decode_p12_u16((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut);
+    uint16_t u2 = decode_p12_u16((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut);
+    uint16_t u3 = decode_p12_u16((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut);
     o[2 * k] = (uint32_t)u0 | ((uint32_t)u1 << 16);
     o[2 * k + 1] = (uint32_t)u2 | ((uint32_t)u3 << 16);
   }
@@ -967,12 +979,12 @@ __global__ void k_unpack_bf16_vec16(const uint8_t* __restrict__ sm, const uint8_
 }
 
 __global__ void k_unpack_bf16_u16(const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
-                                  uint16_t* __restrict__ out, size_t total, uint32_t base) {
+                                  uint16_t* __restrict__ out, size_t total, P12Lut lut) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   uint8_t pb = ex[i >> 1];
   uint32_t code = (i & 1u) ? ((pb >> 4) & 0xFu) : (pb & 0xFu);
-  out[i] = decode_p12_u16(sm[i], code, base);
+  out[i] = decode_p12_u16(sm[i], code, lut);
 }
 
 __global__ void k_esc_bf16_u16(const int* __restrict__ rowptr, const int* __restrict__ ecol,
@@ -990,7 +1002,7 @@ __global__ void k_gemv_p12_bf16_vec16(
     const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
     const int* __restrict__ rowptr, const int* __restrict__ ecol,
     const float* __restrict__ eval, const uint16_t* __restrict__ x,
-    uint16_t* __restrict__ y, int rows, int cols, uint32_t base) {
+    uint16_t* __restrict__ y, int rows, int cols, P12Lut lut) {
   int w = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int r = blockIdx.x * 4 + w;
@@ -1010,10 +1022,10 @@ __global__ void k_gemv_p12_bf16_vec16(
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       uint32_t sb = s[k], cb = c[k];
-      wf[4 * k + 0] = decode_p12(sb & 0xFFu, cb & 0xFu, base);
-      wf[4 * k + 1] = decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, base);
-      wf[4 * k + 2] = decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, base);
-      wf[4 * k + 3] = decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, base);
+      wf[4 * k + 0] = decode_p12(sb & 0xFFu, cb & 0xFu, lut);
+      wf[4 * k + 1] = decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut);
+      wf[4 * k + 2] = decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut);
+      wf[4 * k + 3] = decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut);
     }
 #pragma unroll
     for (int m = 0; m < MB; ++m) {
@@ -1049,7 +1061,7 @@ __global__ void k_gemv_p12_bf16_act_m(
     const uint8_t* __restrict__ sm, const uint8_t* __restrict__ ex,
     const int* __restrict__ rowptr, const int* __restrict__ ecol,
     const float* __restrict__ eval, const uint16_t* __restrict__ x,
-    uint16_t* __restrict__ y, int half_rows, int cols, uint32_t base, int act_type) {
+    uint16_t* __restrict__ y, int half_rows, int cols, P12Lut lut, int act_type) {
   int w = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int r = blockIdx.x * 4 + w;
@@ -1074,14 +1086,14 @@ __global__ void k_gemv_p12_bf16_act_m(
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       uint32_t sbg = sg[k], cbg = cg[k], sbu = su[k], cbu = cu[k];
-      wg[4 * k + 0] = decode_p12(sbg & 0xFFu, cbg & 0xFu, base);
-      wg[4 * k + 1] = decode_p12((sbg >> 8) & 0xFFu, (cbg >> 4) & 0xFu, base);
-      wg[4 * k + 2] = decode_p12((sbg >> 16) & 0xFFu, (cbg >> 8) & 0xFu, base);
-      wg[4 * k + 3] = decode_p12((sbg >> 24) & 0xFFu, (cbg >> 12) & 0xFu, base);
-      wu[4 * k + 0] = decode_p12(sbu & 0xFFu, cbu & 0xFu, base);
-      wu[4 * k + 1] = decode_p12((sbu >> 8) & 0xFFu, (cbu >> 4) & 0xFu, base);
-      wu[4 * k + 2] = decode_p12((sbu >> 16) & 0xFFu, (cbu >> 8) & 0xFu, base);
-      wu[4 * k + 3] = decode_p12((sbu >> 24) & 0xFFu, (cbu >> 12) & 0xFu, base);
+      wg[4 * k + 0] = decode_p12(sbg & 0xFFu, cbg & 0xFu, lut);
+      wg[4 * k + 1] = decode_p12((sbg >> 8) & 0xFFu, (cbg >> 4) & 0xFu, lut);
+      wg[4 * k + 2] = decode_p12((sbg >> 16) & 0xFFu, (cbg >> 8) & 0xFu, lut);
+      wg[4 * k + 3] = decode_p12((sbg >> 24) & 0xFFu, (cbg >> 12) & 0xFu, lut);
+      wu[4 * k + 0] = decode_p12(sbu & 0xFFu, cbu & 0xFu, lut);
+      wu[4 * k + 1] = decode_p12((sbu >> 8) & 0xFFu, (cbu >> 4) & 0xFu, lut);
+      wu[4 * k + 2] = decode_p12((sbu >> 16) & 0xFFu, (cbu >> 8) & 0xFu, lut);
+      wu[4 * k + 3] = decode_p12((sbu >> 24) & 0xFFu, (cbu >> 12) & 0xFu, lut);
     }
 #pragma unroll
     for (int m = 0; m < MB; ++m) {
@@ -1130,14 +1142,16 @@ __global__ void k_gemv_p12_bf16_act_m(
 
 extern "C" {
 void gemv_p12(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-              const void* x, void* y, int rows, int cols, unsigned base, int threads, void* stream) {
+              const void* x, void* y, int rows, int cols, int64_t lut_lo, int64_t lut_hi, int threads, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   k_gemv_p12<<<rows, threads, 0, (cudaStream_t)stream>>>(
       (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-      (const float*)eval, (const float*)x, (float*)y, cols, base);
+      (const float*)eval, (const float*)x, (float*)y, cols, lut);
 }
 
 void gemv_p12_h16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                  const void* x, void* y, int M, int rows, int cols, unsigned base, void* stream) {
+                  const void* x, void* y, int M, int rows, int cols, int64_t lut_lo, int64_t lut_hi, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   const int grid = (rows + 3) >> 2;
   const bool vec16 = ((cols & 15) == 0) && (((uintptr_t)sm & 15) == 0) &&
                      (((uintptr_t)ex & 7) == 0);
@@ -1147,18 +1161,18 @@ void gemv_p12_h16(const void* sm, const void* ex, const void* rowptr, const void
   if (M == 1 && vec16 && (((uintptr_t)xp & 7) == 0) && rows >= 4096 && rows <= 6144 && cols <= 6144) {
     k_gemv_p12_h16_vec16_hw<<<(rows + 7) >> 3, 128, 0, s>>>(
         (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-        (const float*)eval, xp, yp, rows, cols, base);
+        (const float*)eval, xp, yp, rows, cols, lut);
     return;
   }
 #define LAUNCH_H16(MB, XP, YP) \
   if (vec16 && (((uintptr_t)(XP) & 7) == 0)) { \
     k_gemv_p12_h16_vec16<MB><<<grid, 128, 0, s>>>( \
         (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol, \
-        (const float*)eval, (XP), (YP), rows, cols, base); \
+        (const float*)eval, (XP), (YP), rows, cols, lut); \
   } else { \
     k_gemv_p12_h16_vec4<MB><<<grid, 128, 0, s>>>( \
         (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol, \
-        (const float*)eval, (XP), (YP), rows, cols, base); \
+        (const float*)eval, (XP), (YP), rows, cols, lut); \
   }
   int off = 0;
   while (off < M) {
@@ -1188,38 +1202,41 @@ void gemv_p12_h16(const void* sm, const void* ex, const void* rowptr, const void
 #undef LAUNCH_H16
 }
 void unpack_h16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                void* out, int rows, int cols, unsigned base, void* stream) {
+                void* out, int rows, int cols, int64_t lut_lo, int64_t lut_hi, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   size_t total = (size_t)rows * cols;
   if ((total & 15) == 0 && (((uintptr_t)sm & 15) == 0) && (((uintptr_t)ex & 7) == 0) && (((uintptr_t)out & 15) == 0)) {
     size_t n16 = total >> 4;
     k_unpack_h16_vec16<<<(unsigned)((n16 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n16, base);
+        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n16, lut);
   } else {
     size_t n4 = total >> 2;
     k_unpack_h16<<<(unsigned)((n4 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n4, base);
+        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n4, lut);
   }
   k_esc_h16<<<(rows + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
       (const int*)rowptr, (const int*)ecol, (const float*)eval, (__half*)out, rows, cols);
 }
 
 void unpack_bf16_u16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                     void* out, int rows, int cols, unsigned base, void* stream) {
+                     void* out, int rows, int cols, int64_t lut_lo, int64_t lut_hi, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   size_t total = (size_t)rows * cols;
   if ((total & 15) == 0 && (((uintptr_t)sm & 15) == 0) && (((uintptr_t)ex & 7) == 0) && (((uintptr_t)out & 15) == 0)) {
     size_t n16 = total >> 4;
     k_unpack_bf16_vec16<<<(unsigned)((n16 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, n16, base);
+        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, n16, lut);
   } else {
     k_unpack_bf16_u16<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, total, base);
+        (const uint8_t*)sm, (const uint8_t*)ex, (uint16_t*)out, total, lut);
   }
   k_esc_bf16_u16<<<(rows + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
       (const int*)rowptr, (const int*)ecol, (const float*)eval, (uint16_t*)out, rows, cols);
 }
 
 void gemv_p12_bf16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                   const void* x, void* y, int M, int rows, int cols, unsigned base, void* stream) {
+                   const void* x, void* y, int M, int rows, int cols, int64_t lut_lo, int64_t lut_hi, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   const int grid = (rows + 3) >> 2;
   cudaStream_t s = (cudaStream_t)stream;
   const uint16_t* xp = (const uint16_t*)x;
@@ -1232,29 +1249,30 @@ void gemv_p12_bf16(const void* sm, const void* ex, const void* rowptr, const voi
     if (rem >= 4) {
       k_gemv_p12_bf16_vec16<4><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, rows, cols, base);
+          (const float*)eval, xc, yc, rows, cols, lut);
       off += 4;
     } else if (rem == 3) {
       k_gemv_p12_bf16_vec16<3><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, rows, cols, base);
+          (const float*)eval, xc, yc, rows, cols, lut);
       off += 3;
     } else if (rem == 2) {
       k_gemv_p12_bf16_vec16<2><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, rows, cols, base);
+          (const float*)eval, xc, yc, rows, cols, lut);
       off += 2;
     } else {
       k_gemv_p12_bf16_vec16<1><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, rows, cols, base);
+          (const float*)eval, xc, yc, rows, cols, lut);
       off += 1;
     }
   }
 }
 
 void gemv_p12_bf16_act_m(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                         const void* x, void* y, int M, int half_rows, int cols, unsigned base, int act_type, void* stream) {
+                         const void* x, void* y, int M, int half_rows, int cols, int64_t lut_lo, int64_t lut_hi, int act_type, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   const int grid = (half_rows + 3) >> 2;
   cudaStream_t s = (cudaStream_t)stream;
   const uint16_t* xp = (const uint16_t*)x;
@@ -1267,43 +1285,45 @@ void gemv_p12_bf16_act_m(const void* sm, const void* ex, const void* rowptr, con
     if (rem >= 4) {
       k_gemv_p12_bf16_act_m<4><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 4;
     } else if (rem == 3) {
       k_gemv_p12_bf16_act_m<3><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 3;
     } else if (rem == 2) {
       k_gemv_p12_bf16_act_m<2><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 2;
     } else {
       k_gemv_p12_bf16_act_m<1><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 1;
     }
   }
 }
 
 void gemv_p12_h16_act(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                      const void* x, void* y, int half_rows, int cols, unsigned base, int act_type, void* stream) {
+                      const void* x, void* y, int half_rows, int cols, int64_t lut_lo, int64_t lut_hi, int act_type, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   k_gemv_p12_h16_act_hw<<<(half_rows + 7) >> 3, 128, 0, (cudaStream_t)stream>>>(
       (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-      (const float*)eval, (const __half*)x, (__half*)y, half_rows, cols, base, act_type);
+      (const float*)eval, (const __half*)x, (__half*)y, half_rows, cols, lut, act_type);
 }
 
 void gemv_p12_h16_act_m(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
-                        const void* x, void* y, int M, int half_rows, int cols, unsigned base, int act_type, void* stream) {
+                        const void* x, void* y, int M, int half_rows, int cols, int64_t lut_lo, int64_t lut_hi, int act_type, void* stream) {
+  const P12Lut lut{(uint64_t)lut_lo, (uint64_t)lut_hi};
   cudaStream_t s = (cudaStream_t)stream;
   const __half* xp = (const __half*)x;
   __half* yp = (__half*)y;
   if (M == 1) {
     k_gemv_p12_h16_act_hw<<<(half_rows + 7) >> 3, 128, 0, s>>>(
         (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-        (const float*)eval, xp, yp, half_rows, cols, base, act_type);
+        (const float*)eval, xp, yp, half_rows, cols, lut, act_type);
     return;
   }
   const int grid = (half_rows + 3) >> 2;
@@ -1315,22 +1335,22 @@ void gemv_p12_h16_act_m(const void* sm, const void* ex, const void* rowptr, cons
     if (rem >= 4) {
       k_gemv_p12_h16_act_m<4><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 4;
     } else if (rem == 3) {
       k_gemv_p12_h16_act_m<3><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 3;
     } else if (rem == 2) {
       k_gemv_p12_h16_act_m<2><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 2;
     } else {
       k_gemv_p12_h16_act_hw<<<(half_rows + 7) >> 3, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
-          (const float*)eval, xc, yc, half_rows, cols, base, act_type);
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
       off += 1;
     }
   }

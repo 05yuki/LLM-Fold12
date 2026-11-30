@@ -132,25 +132,25 @@ class TestP12ProductionCUDA(unittest.TestCase):
         cls.lib.unpack_bf16_u16.restype = None
         cls.lib.unpack_bf16_u16.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
         ]
         cls.lib.gemv_p12_h16.restype = None
         cls.lib.gemv_p12_h16.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_uint, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
         ]
         cls.lib.gemv_p12_h16_act.restype = None
         cls.lib.gemv_p12_h16_act.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
         ]
         cls.lib.gemv_p12_h16_act_m.restype = None
         cls.lib.gemv_p12_h16_act_m.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_uint, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
         ]
         cls.lib.gemv_p12_bf16.restype = None
         cls.lib.gemv_p12_bf16.argtypes = cls.lib.gemv_p12_h16.argtypes
@@ -181,7 +181,7 @@ class TestP12ProductionCUDA(unittest.TestCase):
         self.lib.unpack_bf16_u16(
             p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
             p["ecol"].data_ptr(), p["ev"].data_ptr(),
-            out_u16.data_ptr(), R, C, int(p["base"]), stream,
+            out_u16.data_ptr(), R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
         )
         torch.cuda.synchronize(self.dev)
 
@@ -209,7 +209,7 @@ class TestP12ProductionCUDA(unittest.TestCase):
             self.lib.gemv_p12_h16(
                 p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
                 p["ecol"].data_ptr(), p["ev"].data_ptr(),
-                x.data_ptr(), y.data_ptr(), M, R, C, int(p["base"]), stream,
+                x.data_ptr(), y.data_ptr(), M, R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
             )
             torch.cuda.synchronize(self.dev)
             ref = (x.float() @ w_f32.T).to(torch.float16)
@@ -234,13 +234,13 @@ class TestP12ProductionCUDA(unittest.TestCase):
                     self.lib.gemv_p12_h16_act(
                         p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
                         p["ecol"].data_ptr(), p["ev"].data_ptr(),
-                        x.data_ptr(), y.data_ptr(), half_R, C, int(p["base"]), act_type, stream,
+                        x.data_ptr(), y.data_ptr(), half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), act_type, stream,
                     )
                 else:
                     self.lib.gemv_p12_h16_act_m(
                         p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
                         p["ecol"].data_ptr(), p["ev"].data_ptr(),
-                        x.data_ptr(), y.data_ptr(), M, half_R, C, int(p["base"]), act_type, stream,
+                        x.data_ptr(), y.data_ptr(), M, half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), act_type, stream,
                     )
                 torch.cuda.synchronize(self.dev)
                 gu = x.float() @ w_f32.T
@@ -268,7 +268,7 @@ class TestP12ProductionCUDA(unittest.TestCase):
             self.lib.gemv_p12_bf16(
                 p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
                 p["ecol"].data_ptr(), p["ev"].data_ptr(),
-                x.data_ptr(), y.data_ptr(), M, 2 * half_R, C, int(p["base"]), stream,
+                x.data_ptr(), y.data_ptr(), M, 2 * half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
             )
             torch.cuda.synchronize(self.dev)
             ref = (x.float() @ w_f32.T).to(torch.bfloat16)
@@ -280,7 +280,7 @@ class TestP12ProductionCUDA(unittest.TestCase):
                 self.lib.gemv_p12_bf16_act_m(
                     p["sm"].data_ptr(), p["ex"].data_ptr(), p["rowptr"].data_ptr(),
                     p["ecol"].data_ptr(), p["ev"].data_ptr(),
-                    x.data_ptr(), ya.data_ptr(), M, half_R, C, int(p["base"]), act_type, stream,
+                    x.data_ptr(), ya.data_ptr(), M, half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), act_type, stream,
                 )
                 torch.cuda.synchronize(self.dev)
                 gu = x.float() @ w_f32.T
@@ -293,6 +293,37 @@ class TestP12ProductionCUDA(unittest.TestCase):
                 max_err = (ya.float() - ref_a.float()).abs().max().item()
                 self.assertLess(max_err, 2e-2, f"gemv_p12_bf16_act act={act_type} M={M} max_err={max_err}")
 
+
+    def test_bimodal_exp3_top15_lut_bit_exact(self):
+        """Bimodal weights (50% dead rows at BF16 exp=3 + 50% normal) stay low-escape and bit-exact."""
+        torch = self.torch
+        R, C = 512, 1024
+        w_cpu = self._make_bf16_weights(R, C, seed=321)
+        u = w_cpu.view(torch.uint16).clone()
+        # Fill half of all rows with BF16 exponent 3 (dead-row pattern observed in Qwen3.5-35B-A3B)
+        u[R // 2 :, :] = (3 << 7) | (u[R // 2 :, :] & 0x807F)
+        w_cpu = u.view(torch.bfloat16)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+        # Top-15 LUT absorbs exp=3 in 1 slot, so escape rate stays well below 1% (vs ~50% with contiguous window)
+        self.assertLess(p["n_esc"], (R * C) // 100)
+        out_u16 = torch.empty((R, C), dtype=torch.uint16, device=self.dev)
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.dev).cuda_stream)
+        self.lib.unpack_bf16_u16(
+            p["sm"].data_ptr(), p["ex"].data_ptr(),
+            p["rowptr"].data_ptr(), p["ecol"].data_ptr(), p["ev"].data_ptr(),
+            out_u16.data_ptr(), R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
+        )
+        torch.cuda.synchronize(self.dev)
+        orig_i32 = w_cpu.view(torch.int16).to(torch.int32) & 0xFFFF
+        orig_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
+        got_i32 = out_u16.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
+        self.assertEqual(int((got_i32 != orig_i32).sum().item()), 0)
+
+    def test_pack_gpu_rejects_non_bf16(self):
+        """pack_gpu rejects non-BF16 weights instead of silently truncating FP16."""
+        w_fp16 = self.torch.randn((64, 64), dtype=self.torch.float16)
+        with self.assertRaises(TypeError):
+            self.p12_linear.pack_gpu(w_fp16, self.dev)
 
 if __name__ == "__main__":
     unittest.main()

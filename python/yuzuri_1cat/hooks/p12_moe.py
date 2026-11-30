@@ -104,17 +104,21 @@ def _ptr(t):
 
 
 def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
-    """Bit-exact per-expert GPU p12 packing for [E, R, C] BF16 expert weights."""
+    """Bit-exact per-expert GPU p12 packing for [E, R, C] BF16 weights (Top-15 Exponent LUT)."""
     import torch
 
+    if w_cpu.dtype != torch.bfloat16:
+        raise TypeError(f"p12 pack_moe_gpu requires torch.bfloat16 weights, got {w_cpu.dtype}")
     E, R, C = w_cpu.shape
     sm_all = torch.empty((E, R, C), dtype=torch.uint8, device=dev)
     ex_all = torch.empty((E, R, C // 2), dtype=torch.uint8, device=dev)
-    bases = torch.empty(E, dtype=torch.int32, device=dev)
+    exp_luts = torch.zeros((E, 16), dtype=torch.uint8, device=dev)
     row_counts = torch.zeros(E * R, dtype=torch.int32, device=dev)
     ecol_parts = []
     ev_parts = []
     n_esc = 0
+    arange15 = torch.arange(15, dtype=torch.uint8, device=dev)
+    code15 = torch.full((R, C), 15, dtype=torch.uint8, device=dev)
 
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
@@ -124,19 +128,19 @@ def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
             w = wc[ei]
             u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
             exp = (u >> 7) & 0xFF
-            h = torch.bincount(exp.reshape(-1), minlength=256).double()
-            cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
-            base = int((cs[15:] - cs[:-15]).argmax().item())
-            bases[e_idx] = base
-            code = exp - base
-            esc = (code < 0) | (code > 14)
+            nz_val = (u != 0) & (u != 0x8000)
+            h = torch.bincount(exp[nz_val], minlength=256)
+            top15 = torch.topk(h, 15).indices.sort().values
+            exp_luts[e_idx, :15] = top15.to(torch.uint8)
+            inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
+            inv[top15] = arange15
+            code_u8 = torch.where(nz_val, inv[exp], code15)
+            esc = (code_u8 == 15) & nz_val
             sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
-            sm = torch.where(esc, torch.zeros_like(sm), sm)
-            code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+            sm = torch.where(code_u8 == 15, torch.zeros_like(sm), sm)
             sm_all[e_idx].copy_(sm)
             ex_all[e_idx].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
-            nz = esc & (u != 0) & (u != 0x8000)
-            idx = nz.nonzero(as_tuple=False)
+            idx = esc.nonzero(as_tuple=False)
             if idx.numel() > 0:
                 rows_nz, cols_nz = idx[:, 0], idx[:, 1]
                 row_counts[e_idx * R : (e_idx + 1) * R] = torch.bincount(rows_nz, minlength=R).to(torch.int32)
@@ -160,16 +164,20 @@ def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
         rowptr=rowptr,
         ecol=ecol,
         ev=ev,
-        bases=bases,
+        exp_luts=exp_luts,
         n_esc=n_esc,
     )
 
 
-def _activation_to_type(act) -> int:
-    s = str(act).lower()
-    if "gelu" in s:
+def _activation_to_type(act):
+    if act is None:
+        return None
+    s = str(act).lower().strip().rsplit(".", 1)[-1]
+    if s in ("silu", "swiglu"):
+        return 1
+    if s in ("gelu_pytorch_tanh", "gelu_tanh", "geglu_tanh", "geglu_pytorch_tanh"):
         return 0
-    return 1
+    return None
 
 
 def _ensure_custom_op():
@@ -190,13 +198,13 @@ def _ensure_custom_op():
         w13_rowptr: torch.Tensor,
         w13_ecol: torch.Tensor,
         w13_ev: torch.Tensor,
-        w13_bases: torch.Tensor,
+        w13_luts: torch.Tensor,
         w2_sm: torch.Tensor,
         w2_ex: torch.Tensor,
         w2_rowptr: torch.Tensor,
         w2_ecol: torch.Tensor,
         w2_ev: torch.Tensor,
-        w2_bases: torch.Tensor,
+        w2_luts: torch.Tensor,
         E: int,
         H: int,
         N: int,
@@ -219,8 +227,8 @@ def _ensure_custom_op():
                 mid = torch.empty(M * top_k, N, dtype=torch.bfloat16, device=x.device)
                 out = torch.empty(M, H, dtype=torch.bfloat16, device=x.device)
                 lib.p12_moe_fwd_bf16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
                     _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
                     M, E, H, N, top_k, act_type, stream,
                 )
@@ -228,8 +236,8 @@ def _ensure_custom_op():
                 mid = torch.empty(M * top_k, N, dtype=torch.float16, device=x.device)
                 out = torch.empty(M, H, dtype=torch.float16, device=x.device)
                 lib.p12_moe_fwd_h16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
                     _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
                     M, E, H, N, top_k, act_type, stream,
                 )
@@ -277,31 +285,31 @@ def _ensure_custom_op():
             buf2 = _SCRATCH["w2"].view(work_dtype)[: ec * H * N].view(ec, H, N)
             if use_bf16_pf:
                 lib.p12_moe_unpack_range_bf16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
                     _ptr(buf13), e0, ec, 2 * N, H, stream,
                 )
                 lib.p12_moe_unpack_range_bf16(
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
                     _ptr(buf2), e0, ec, H, N, stream,
                 )
             elif use_range:
                 lib.p12_moe_unpack_range_h16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
                     _ptr(buf13), e0, ec, 2 * N, H, stream,
                 )
                 lib.p12_moe_unpack_range_h16(
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
                     _ptr(buf2), e0, ec, H, N, stream,
                 )
             else:
                 for idx_in_chunk in range(ec):
                     e = e0 + idx_in_chunk
                     lib.p12_moe_unpack_expert_h16(
-                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
                         _ptr(buf13[idx_in_chunk]), e, 2 * N, H, stream,
                     )
                     lib.p12_moe_unpack_expert_h16(
-                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
                         _ptr(buf2[idx_in_chunk]), e, H, N, stream,
                     )
             off_end = off + c_tot
@@ -326,8 +334,8 @@ def _ensure_custom_op():
     @p12_moe.register_fake
     def _p12_moe_fake(
         x, topk_ids, topk_weights,
-        w13_sm, w13_ex, w13_rowptr, w13_ecol, w13_ev, w13_bases,
-        w2_sm, w2_ex, w2_rowptr, w2_ecol, w2_ev, w2_bases,
+        w13_sm, w13_ex, w13_rowptr, w13_ecol, w13_ev, w13_luts,
+        w2_sm, w2_ex, w2_rowptr, w2_ecol, w2_ev, w2_luts,
         E, H, N, act_type,
     ):
         return x.new_empty(x.shape)
@@ -339,7 +347,7 @@ def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
     import torch
 
     p = pack_moe_gpu(param.data, dev)
-    for k in ("sm", "ex", "rowptr", "ecol", "ev", "bases"):
+    for k in ("sm", "ex", "rowptr", "ecol", "ev", "exp_luts"):
         layer.register_buffer(f"p12_{prefix}_{k}", p[k], persistent=False)
     bf16_b = param.numel() * 2
     packed_b = sum(t.numel() * t.element_size() for k, t in p.items() if k != "n_esc")
@@ -374,8 +382,13 @@ def _hook(m) -> None:
             params_dtype,
             **extra_weight_attrs,
         ):
+            act = getattr(layer, "activation", None)
+            if act is None:
+                act = getattr(self.moe, "activation", None)
+            act_type = _activation_to_type(act)
             if (
-                not self.moe.is_act_and_mul
+                act_type is None
+                or not self.moe.is_act_and_mul
                 or self.moe.has_bias
                 or (hidden_size & 15) != 0
                 or (intermediate_size_per_partition & 15) != 0
@@ -398,6 +411,9 @@ def _hook(m) -> None:
                 E=num_experts,
                 H=hidden_size,
                 N=intermediate_size_per_partition,
+                act_type=act_type,
+                params_dtype=params_dtype,
+                non_bf16=False,
                 w13_done=False,
                 w2_done=False,
                 w13_seen=set(),
@@ -406,9 +422,14 @@ def _hook(m) -> None:
 
             def _make_wl(prefix, shape, expected_2d):
                 def wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k):
+                    if loaded_weight.dtype != torch.bfloat16:
+                        st["non_bf16"] = True
                     if param.numel() == 0:
-                        param.data = torch.empty(shape, dtype=torch.bfloat16, device="cpu")
+                        alloc_dtype = st["params_dtype"] if st["non_bf16"] else torch.bfloat16
+                        param.data = torch.empty(shape, dtype=alloc_dtype, device="cpu")
                     res = orig_wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k)
+                    if st["non_bf16"]:
+                        return res
                     if loaded_weight.ndim >= 3 and loaded_weight.shape[0] == num_experts:
                         _pack_one_tensor(layer, prefix, param, dev)
                         st[f"{prefix}_done"] = True
@@ -454,6 +475,12 @@ def _hook(m) -> None:
             if st is None:
                 return orig(self, layer)
             dev = st["dev"]
+            if st["non_bf16"]:
+                if layer.w13_weight.numel() > 0:
+                    layer.w13_weight.data = layer.w13_weight.data.to(device=dev, dtype=st["params_dtype"])
+                if layer.w2_weight.numel() > 0:
+                    layer.w2_weight.data = layer.w2_weight.data.to(device=dev, dtype=st["params_dtype"])
+                return orig(self, layer)
             if not st["w13_done"] and layer.w13_weight.numel() > 0:
                 _pack_one_tensor(layer, "w13", layer.w13_weight, dev)
                 st["w13_done"] = True
@@ -463,13 +490,14 @@ def _hook(m) -> None:
             layer._p12_moe_E = st["E"]
             layer._p12_moe_H = st["H"]
             layer._p12_moe_N = st["N"]
+            layer._p12_moe_act_type = st["act_type"]
             _TOT["layers"] += 1
             torch.cuda.empty_cache()
 
         return process_weights_after_loading
 
     def _run_p12(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
-        act_type = _activation_to_type(getattr(layer, "activation", "silu"))
+        act_type = layer._p12_moe_act_type
         out = torch.ops.p12.moe(
             x,
             topk_ids,
@@ -479,13 +507,13 @@ def _hook(m) -> None:
             layer.p12_w13_rowptr,
             layer.p12_w13_ecol,
             layer.p12_w13_ev,
-            layer.p12_w13_bases,
+            layer.p12_w13_exp_luts,
             layer.p12_w2_sm,
             layer.p12_w2_ex,
             layer.p12_w2_rowptr,
             layer.p12_w2_ecol,
             layer.p12_w2_ev,
-            layer.p12_w2_bases,
+            layer.p12_w2_exp_luts,
             layer._p12_moe_E,
             layer._p12_moe_H,
             layer._p12_moe_N,
