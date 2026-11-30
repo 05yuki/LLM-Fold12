@@ -59,6 +59,9 @@ if [[ "$CC" -lt 80 ]]; then
   KVD="${KVD:-float16}"
   ATTN="${ATTN:-TRITON_ATTN}"
   export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
+  if [[ "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ]]; then
+    export YUZURI_1CAT_P12_KV="${P12_KV:-${YUZURI_1CAT_P12_KV:-1}}"
+  fi
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
   export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-1024}"
   export VLLM_SM70_TRITON_ATTN_NUM_WARPS="${VLLM_SM70_TRITON_ATTN_NUM_WARPS:-8}"

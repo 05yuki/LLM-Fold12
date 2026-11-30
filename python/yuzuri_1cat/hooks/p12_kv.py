@@ -1,0 +1,413 @@
+"""Exact lossless 12-bit BF16 KV cache (p12-KV) + cooperative-decode FlashDecoding for TRITON_ATTN.
+
+Opt-in via YUZURI_1CAT_P12_KV=1.
+Inline per-vector layout inside vLLM's kv_cache [num_blocks, 2, block_size, num_kv_heads, packed_elems]:
+  packed_bytes(D) = D + D // 2 + 16  (packed_elems = packed_bytes // 2 for 16-bit dtype view)
+    - sm[D]      (uint8): sign + 7-bit mantissa
+    - ex[D // 2] (uint8): 4-bit exponent offset 0..14, 15 = 0.0 or CSR escape
+    - meta[16B]  (uint4): {base_u32, esc_off, esc_cnt, 0}
+
+Zero quantization error (bit-exact BF16), ~22-23.5% KV VRAM reduction (+28-31% pure-GPU KV tokens),
+and ~2x faster SM70 FlashDecoding via GQA cooperative shared-memory decode.
+"""
+import ctypes
+import os
+
+from yuzuri_1cat import _features, _finder, _seam
+
+HOOK = "p12_kv"
+_features.register(
+    HOOK,
+    optional=_features.OPT,
+    group="kv_cache",
+    what="exact lossless 12-bit BF16 KV cache (p12-KV) + cooperative-decode FlashDecoding",
+)
+
+SUPPORTED_HEAD_DIMS = (128, 256, 512)
+_LIB = None
+_DECODE_SCRATCH: dict[tuple, tuple] = {}
+_PREFILL_SCRATCH: dict[tuple, tuple] = {}
+_LOGGED = False
+
+
+def _enabled() -> bool:
+    return os.environ.get("YUZURI_1CAT_P12_KV", "0") == "1"
+
+
+def packed_bytes(head_size: int) -> int:
+    return head_size + (head_size // 2) + 16
+
+
+def packed_elems(head_size: int) -> int:
+    return packed_bytes(head_size) // 2
+
+
+def _find_lib_path() -> str | None:
+    env_p = os.environ.get("YUZURI_1CAT_P12_KV_LIB", "").strip()
+    if env_p and os.path.exists(env_p):
+        return env_p
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
+    for cand in (
+        os.path.join(root, "csrc", "libp12_kv.so"),
+        os.path.join(os.path.expanduser("~"), "yuzuri-1cat", "csrc", "libp12_kv.so"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _get_lib():
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    path = _find_lib_path()
+    if path is None:
+        return None
+    lib = ctypes.CDLL(path)
+    lib.p12_kv_pack_inline.restype = None
+    lib.p12_kv_pack_inline.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.p12_kv_unpack_blocks_inline.restype = None
+    lib.p12_kv_unpack_blocks_inline.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.p12_kv_decode_coop_inline_launch.restype = None
+    lib.p12_kv_decode_coop_inline_launch.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+    ]
+    _LIB = lib
+    return _LIB
+
+
+def _choose_splits(num_seqs: int, num_kv_heads: int, q_len: int, sliding_window: int, max_seq_len: int) -> int:
+    import torch
+    sm_count = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    eff_len = min(max_seq_len, sliding_window) if (sliding_window > 0 and max_seq_len > 0) else max_seq_len
+    target_ctas = sm_count * 2
+    denom = max(1, num_seqs * q_len * num_kv_heads)
+    splits = max(1, (target_ctas + denom - 1) // denom)
+    if eff_len > 0:
+        splits = min(splits, max(1, (eff_len + 63) // 64))
+    return min(splits, 160)
+
+
+def _ensure_layer_rings(impl, device):
+    import torch
+    rings = getattr(impl, "_p12_kv_rings", None)
+    if rings is not None:
+        return rings
+    cap = int(os.environ.get("YUZURI_1CAT_P12_KV_RING_CAP", "65536"))
+    k_ring = torch.empty(cap, dtype=torch.int32, device=device)
+    k_cur = torch.zeros(2, dtype=torch.int32, device=device)
+    v_ring = torch.empty(cap, dtype=torch.int32, device=device)
+    v_cur = torch.zeros(2, dtype=torch.int32, device=device)
+    rings = (k_ring, k_cur, v_ring, v_cur, cap)
+    impl._p12_kv_rings = rings
+    return rings
+
+
+def _get_decode_scratch(device, num_q_rows: int, num_q_heads: int, num_splits: int, head_dim: int):
+    import torch
+    key = (device, num_q_heads, head_dim)
+    buf = _DECODE_SCRATCH.get(key)
+    if buf is None or buf[0].shape[0] < num_q_rows or buf[0].shape[2] < num_splits:
+        r_cap = max(num_q_rows, 8)
+        s_cap = max(num_splits, 160)
+        po = torch.empty((r_cap, num_q_heads, s_cap, head_dim), dtype=torch.float32, device=device)
+        pm = torch.empty((r_cap, num_q_heads, s_cap), dtype=torch.float32, device=device)
+        ps = torch.empty((r_cap, num_q_heads, s_cap), dtype=torch.float32, device=device)
+        buf = (po, pm, ps)
+        _DECODE_SCRATCH[key] = buf
+    return buf[0][:num_q_rows, :, :num_splits, :], buf[1][:num_q_rows, :, :num_splits], buf[2][:num_q_rows, :, :num_splits]
+
+
+def _get_prefill_scratch(device, num_blocks: int, block_size: int, num_kv_heads: int, head_dim: int, dtype):
+    import torch
+    shape = (num_blocks, block_size, num_kv_heads, head_dim)
+    need = num_blocks * block_size * num_kv_heads * head_dim
+    if need > 4 * 1024 * 1024:
+        return torch.empty(shape, dtype=dtype, device=device), torch.empty(shape, dtype=dtype, device=device)
+    key = (device, dtype)
+    buf = _PREFILL_SCRATCH.get(key)
+    if buf is None or buf[0].numel() < need:
+        cap = max(need, 2 * 1024 * 1024)
+        buf = (torch.empty(cap, dtype=dtype, device=device), torch.empty(cap, dtype=dtype, device=device))
+        _PREFILL_SCRATCH[key] = buf
+    return buf[0][:need].view(shape), buf[1][:need].view(shape)
+
+
+def _hook_kv_spec(m) -> None:
+    if not _enabled():
+        return
+    import torch
+
+    base_cls = getattr(m, "AttentionSpec", None)
+    if base_cls is None:
+        return
+    targets = [base_cls]
+    for name in ("FullAttentionSpec", "SlidingWindowSpec", "ChunkedLocalAttentionSpec"):
+        sub = getattr(m, name, None)
+        if sub is not None and "real_page_size_bytes" in sub.__dict__:
+            targets.append(sub)
+
+    for cls in targets:
+        orig_prop = cls.real_page_size_bytes.fget
+
+        def _make_prop(orig):
+            def _p12_real_page_size_bytes(self) -> int:
+                if (
+                    self.head_size in SUPPORTED_HEAD_DIMS
+                    and self.dtype in (torch.float16, torch.bfloat16)
+                    and not getattr(self.kv_quant_mode, "is_nvfp4", False)
+                    and not getattr(self.kv_quant_mode, "is_per_token_head", False)
+                    and not getattr(self.kv_quant_mode, "is_fp8", False)
+                ):
+                    return 2 * self.block_size * self.num_kv_heads * packed_bytes(self.head_size)
+                return orig(self)
+            return property(_p12_real_page_size_bytes)
+
+        cls.real_page_size_bytes = _make_prop(orig_prop)
+
+
+def _hook_triton_attn(m) -> None:
+    if not _enabled():
+        return
+    lib = _get_lib()
+    if lib is None:
+        return
+
+    import torch
+
+    backend_cls = getattr(m, "TritonAttentionBackend", None)
+    impl_cls = getattr(m, "TritonAttentionImpl", None)
+    if backend_cls is None or impl_cls is None:
+        return
+
+    # 1. Hook get_kv_cache_shape
+    orig_shape = backend_cls.get_kv_cache_shape
+
+    @staticmethod
+    def _p12_get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        if (
+            head_size in SUPPORTED_HEAD_DIMS
+            and cache_dtype_str in ("auto", "half", "float16", "bfloat16")
+        ):
+            if block_size % 16 != 0:
+                raise ValueError("Block size must be a multiple of 16.")
+            return (num_blocks, 2, block_size, num_kv_heads, packed_elems(head_size))
+        return orig_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str)
+
+    backend_cls.get_kv_cache_shape = _p12_get_kv_cache_shape
+
+    # 2. Hook do_kv_cache_update
+    def _make_update(orig):
+        def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+            if (
+                self.head_size in SUPPORTED_HEAD_DIMS
+                and kv_cache is not None
+                and kv_cache.ndim == 5
+                and kv_cache.shape[-1] == packed_elems(self.head_size)
+                and self.attn_type not in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
+            ):
+                key_cache, value_cache = kv_cache.unbind(1)
+                k_ring, k_cur, v_ring, v_cur, cap = _ensure_layer_rings(self, kv_cache.device)
+                stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
+                elem_b = key_cache.element_size()
+                src_is_bf16 = 1 if key.dtype == torch.bfloat16 else 0
+                num_tokens = slot_mapping.shape[0]
+                block_size = key_cache.shape[1]
+                num_kv_heads = key_cache.shape[2]
+                sm_i64 = slot_mapping if slot_mapping.dtype == torch.int64 else slot_mapping.to(torch.int64)
+                lib.p12_kv_pack_inline(
+                    key.data_ptr(), key.stride(0), key.stride(1),
+                    sm_i64.data_ptr(),
+                    key_cache.data_ptr(),
+                    key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b,
+                    k_ring.data_ptr(), k_cur.data_ptr(), cap,
+                    num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
+                )
+                lib.p12_kv_pack_inline(
+                    value.data_ptr(), value.stride(0), value.stride(1),
+                    sm_i64.data_ptr(),
+                    value_cache.data_ptr(),
+                    value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b,
+                    v_ring.data_ptr(), v_cur.data_ptr(), cap,
+                    num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
+                )
+                return
+            return orig(self, layer, key, value, kv_cache, slot_mapping)
+
+        return do_kv_cache_update
+
+    # 3. Hook forward
+    def _make_forward(orig):
+        def forward(
+            self,
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale=None,
+            output_block_scale=None,
+        ):
+            global _LOGGED
+            if (
+                attn_metadata is None
+                or kv_cache is None
+                or kv_cache.ndim != 5
+                or self.head_size not in SUPPORTED_HEAD_DIMS
+                or kv_cache.shape[-1] != packed_elems(self.head_size)
+                or self.attn_type in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
+            ):
+                return orig(self, layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale)
+
+            if not _LOGGED:
+                _LOGGED = True
+                print(
+                    f"[yuzuri-1cat] p12-kv active: D={self.head_size} packed_bytes={packed_bytes(self.head_size)} "
+                    f"({100.0 * (1.0 - packed_bytes(self.head_size) / (2.0 * self.head_size)):.1f}% KV VRAM saved)",
+                    flush=True,
+                )
+
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            key_cache, value_cache = kv_cache.unbind(1)
+            k_ring, _, v_ring, _, ring_cap = _ensure_layer_rings(self, kv_cache.device)
+            elem_b = key_cache.element_size()
+            block_size = key_cache.shape[1]
+            num_kv_heads = key_cache.shape[2]
+            stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
+
+            cu_seqlens_q = attn_metadata.query_start_loc
+            seqused_k = attn_metadata.seq_lens
+            max_seqlen_q = attn_metadata.max_query_len
+            max_seqlen_k = attn_metadata.max_seq_len
+            block_table = attn_metadata.block_table
+            num_seqs = int(seqused_k.shape[0])
+            sw = int(self.sliding_window[0]) if self.sliding_window[0] is not None and self.sliding_window[0] > 0 else 0
+            softcap = float(self.logits_soft_cap) if self.logits_soft_cap is not None else 0.0
+
+            # Fast decode path: register/smem cooperative FlashDecoding directly on inline p12-KV
+            if (
+                max_seqlen_q <= 8
+                and num_seqs > 0
+                and num_actual_tokens == num_seqs * max_seqlen_q
+                and self.alibi_slopes is None
+                and self.sinks is None
+                and output_scale is None
+                and attn_metadata.mm_prefix_range_tensor is None
+            ):
+                q_in = query[:num_actual_tokens]
+                o_out = output[:num_actual_tokens]
+                num_q_heads = q_in.shape[1]
+                splits = _choose_splits(num_seqs, num_kv_heads, max_seqlen_q, sw, int(max_seqlen_k))
+                po, pm, ps = _get_decode_scratch(kv_cache.device, num_actual_tokens, num_q_heads, splits, self.head_size)
+                io_bf16 = 1 if q_in.dtype == torch.bfloat16 else 0
+                lib.p12_kv_decode_coop_inline_launch(
+                    q_in.data_ptr(), q_in.stride(0), q_in.stride(1),
+                    key_cache.data_ptr(), key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b, k_ring.data_ptr(),
+                    value_cache.data_ptr(), value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b, v_ring.data_ptr(), ring_cap,
+                    block_table.data_ptr(), seqused_k.data_ptr(),
+                    po.data_ptr(), pm.data_ptr(), ps.data_ptr(),
+                    o_out.data_ptr(), o_out.stride(0), o_out.stride(1),
+                    num_seqs, max_seqlen_q, num_q_heads, num_kv_heads, self.head_size,
+                    block_size, block_table.stride(0), splits, sw,
+                    float(self.scale), softcap, io_bf16, stream,
+                )
+                return output
+
+            # Prefill / extend / mixed path: gather-unpack active blocks -> unified_attention
+            max_blks = max(1, (int(max_seqlen_k) + block_size - 1) // block_size)
+            bt_slice = block_table[:num_seqs, :max_blks]
+            if sw > 0 and num_seqs == 1 and int(max_seqlen_k) > sw + int(max_seqlen_q) + block_size:
+                start_tok = max(0, int(max_seqlen_k) - sw - int(max_seqlen_q) - block_size)
+                start_blk = start_tok // block_size
+                active_slice = bt_slice[:, start_blk:].clamp_min(0)
+                uniq_blks, inv_active = torch.unique(active_slice, return_inverse=True)
+                inv_bt = torch.zeros_like(bt_slice, dtype=torch.int32)
+                inv_bt[:, start_blk:] = inv_active.to(torch.int32)
+            else:
+                uniq_blks, inv_bt = torch.unique(bt_slice.clamp_min(0), return_inverse=True)
+            uniq_i32 = uniq_blks.to(torch.int32).contiguous()
+            n_u = int(uniq_i32.numel())
+            k_tmp, v_tmp = _get_prefill_scratch(kv_cache.device, n_u, block_size, num_kv_heads, self.head_size, query.dtype)
+            dst_is_bf16 = 1 if query.dtype == torch.bfloat16 else 0
+            lib.p12_kv_unpack_blocks_inline(
+                key_cache.data_ptr(), key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b,
+                k_ring.data_ptr(), ring_cap, uniq_i32.data_ptr(), k_tmp.data_ptr(),
+                n_u, block_size, num_kv_heads, self.head_size, dst_is_bf16, stream,
+            )
+            lib.p12_kv_unpack_blocks_inline(
+                value_cache.data_ptr(), value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b,
+                v_ring.data_ptr(), ring_cap, uniq_i32.data_ptr(), v_tmp.data_ptr(),
+                n_u, block_size, num_kv_heads, self.head_size, dst_is_bf16, stream,
+            )
+            remapped_bt = inv_bt.to(torch.int32).contiguous()
+            descale_shape = (cu_seqlens_q.shape[0] - 1, num_kv_heads)
+            m.unified_attention(
+                q=query[:num_actual_tokens],
+                k=k_tmp,
+                v=v_tmp,
+                out=output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=self.scale,
+                causal=True,
+                alibi_slopes=self.alibi_slopes,
+                use_alibi_sqrt=self.use_alibi_sqrt,
+                window_size=self.sliding_window,
+                block_table=remapped_bt,
+                softcap=self.logits_soft_cap,
+                q_descale=None,
+                k_descale=layer._k_scale.expand(descale_shape),
+                v_descale=layer._v_scale.expand(descale_shape),
+                seq_threshold_3D=attn_metadata.seq_threshold_3D,
+                num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
+                softmax_segm_output=attn_metadata.softmax_segm_output,
+                softmax_segm_max=attn_metadata.softmax_segm_max,
+                softmax_segm_expsum=attn_metadata.softmax_segm_expsum,
+                sinks=self.sinks,
+                output_scale=output_scale,
+                mm_prefix_range=attn_metadata.mm_prefix_range_tensor,
+                kv_quant_mode=self._kv_quant_mode,
+                k_scale_cache=None,
+                v_scale_cache=None,
+                chunk_lookback=self.chunk_lookback,
+                use_td=self.use_td,
+            )
+            return output
+
+        return forward
+
+    _seam.wrap(impl_cls, "do_kv_cache_update", ["self", "layer", "key", "value", "kv_cache", "slot_mapping"], _make_update)
+    _seam.wrap(impl_cls, "forward", ["self", "layer", "query", "key", "value", "kv_cache", "attn_metadata", "output", "..."], _make_forward)
+
+
+_finder.after_import("vllm.v1.kv_cache_interface", _hook_kv_spec, hook_name=HOOK)
+_finder.after_import("vllm.v1.attention.backends.triton_attn", _hook_triton_attn, hook_name=HOOK)

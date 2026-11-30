@@ -5,6 +5,7 @@ from yuzuri_1cat.hooks import (  # noqa: F401
     hybrid_kv_page_scale,
     p12_linear,
     p12_moe,
+    p12_kv,
     sm70_fp8_decode,
     triton_decode_segments,
     triton_gemm_prefill,

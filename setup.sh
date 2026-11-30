@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build all SM70 CUDA kernels (libp12_v2.so, libp12_moe.so, libsm70_fp8_decode.so)
+# Build all CUDA kernels (libp12_v2.so, libp12_moe.so, libp12_kv.so, libsm70_fp8_decode.so)
 # and run the full CPU + GPU bit-exact test suite.
 set -euo pipefail
 
@@ -29,10 +29,12 @@ echo "Building CUDA kernels for ${CUDA_ARCH} with ${NVCC}..."
 "$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
   "$ROOT/csrc/p12_moe.cu" -o "$ROOT/csrc/libp12_moe.so"
 "$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
+  "$ROOT/csrc/p12_kv.cu" -o "$ROOT/csrc/libp12_kv.so"
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
   "$ROOT/csrc/sm70_fp8_decode.cu" -o "$ROOT/csrc/libsm70_fp8_decode.so"
 
 echo "Built:"
-ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libsm70_fp8_decode.so"
+ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so"
 
 echo ""
 echo "Running unit tests (CPU + GPU bit-exact when CUDA is available)..."

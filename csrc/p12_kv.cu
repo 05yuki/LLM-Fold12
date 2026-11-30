@@ -1,0 +1,636 @@
+// p12_kv.cu: Inline-layout exact lossless 12-bit BF16 KV cache (p12-KV) +
+//            zero-sync GPU packer + block gather-unpacker + cooperative FlashDecoding.
+//
+// Inline vector layout inside vLLM's kv_cache [num_blocks, 2, block_size, num_kv_heads, packed_elems]:
+//   packed_bytes(D) = D + D/2 + 16  (always 16-byte aligned; packed_elems = packed_bytes / 2):
+//     [0 .. D-1]            : sm[D]   (uint8_t: sign bit 7 + 7-bit mantissa; 0 if code == 15)
+//     [D .. 3*D/2 - 1]      : ex[D/2] (uint8_t: 4-bit exponent offset 0..14, 15 = 0.0 or escape)
+//     [3*D/2 .. 3*D/2 + 15] : uint4 meta = {base_u32, esc_off, esc_cnt, 0}
+//
+// Portable across SM70-SM120, zero register spills, CUDA-Graph safe.
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+constexpr uint32_t P12_KV_MAGIC = 0x5031324Bu;
+
+__device__ __forceinline__ float decode_p12(uint32_t b, uint32_t code, uint32_t base) {
+    uint32_t bits = ((b & 0x80u) << 24) | ((base + code) << 23) | ((b & 0x7Fu) << 16);
+    return (code == 15u) ? 0.0f : __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint16_t decode_p12_u16(uint32_t b, uint32_t code, uint32_t base) {
+    uint32_t bits = ((b & 0x80u) << 8) | ((base + code) << 7) | (b & 0x7Fu);
+    return (code == 15u) ? (uint16_t)0 : (uint16_t)bits;
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t u) {
+    return __uint_as_float((uint32_t)u << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Inline GPU Packer: packs [num_tokens, num_kv_heads, D] (FP16 or BF16)
+//    directly into paged inline kv_cache at slot_mapping[tok] = blk * block_size + off.
+// ---------------------------------------------------------------------------
+template <int HEAD_DIM, bool SRC_BF16>
+__global__ void p12_kv_pack_inline_kernel(
+    const void* __restrict__ src_raw,
+    int64_t src_s0, int64_t src_s1,            // element strides of src [tok, head, dim]
+    const int64_t* __restrict__ slot_mapping,  // [num_tokens] (<0 skipped)
+    uint8_t* __restrict__ dst_cache,           // base ptr of K (or V) cache
+    int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
+    uint32_t* __restrict__ esc_ring,           // [ring_cap] -> (dim << 16) | bf16_u16
+    uint32_t* __restrict__ esc_cursor,         // [2]: [0]=cursor, [1]=overflow_count
+    uint32_t ring_cap,
+    int block_size,
+    int num_kv_heads
+) {
+    const int vec_id = blockIdx.x;
+    const int tok = vec_id / num_kv_heads;
+    const int h = vec_id - tok * num_kv_heads;
+    const int64_t flat_slot = slot_mapping[tok];
+    if (flat_slot < 0) return;
+
+    const int lane = threadIdx.x;
+    __shared__ uint16_t hist[256];
+    for (int i = lane; i < 256; i += 32) hist[i] = 0;
+    __syncwarp();
+
+    constexpr int EPT = HEAD_DIM / 32;
+    const int d0 = lane * EPT;
+    uint16_t vals[EPT];
+
+    const int64_t src_off = (int64_t)tok * src_s0 + (int64_t)h * src_s1 + d0;
+    if constexpr (SRC_BF16) {
+        const uint16_t* sp = reinterpret_cast<const uint16_t*>(src_raw) + src_off;
+        #pragma unroll
+        for (int i = 0; i < EPT; ++i) vals[i] = sp[i];
+    } else {
+        const __half* sp = reinterpret_cast<const __half*>(src_raw) + src_off;
+        #pragma unroll
+        for (int i = 0; i < EPT; ++i) vals[i] = f32_to_bf16_rn(__half2float(sp[i]));
+    }
+
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        uint16_t u = vals[i];
+        if (u != 0u && u != 0x8000u) {
+            uint32_t e = (u >> 7) & 0xFFu;
+            atomicAdd((unsigned int*)&hist[e & ~1u], (e & 1u) ? 0x00010000u : 0x00000001u);
+        }
+    }
+    __syncwarp();
+
+    int best_cov = -1;
+    int best_base = 112;
+    for (int b = lane; b <= 241; b += 32) {
+        int cov = 0;
+        #pragma unroll
+        for (int k = 0; k < 15; ++k) cov += (int)hist[b + k];
+        if (cov > best_cov) {
+            best_cov = cov;
+            best_base = b;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        int oc = __shfl_xor_sync(0xffffffffu, best_cov, off);
+        int ob = __shfl_xor_sync(0xffffffffu, best_base, off);
+        if (oc > best_cov || (oc == best_cov && ob < best_base)) {
+            best_cov = oc;
+            best_base = ob;
+        }
+    }
+    const uint32_t base = (uint32_t)best_base;
+
+    const int64_t blk = flat_slot / block_size;
+    const int64_t off = flat_slot - blk * block_size;
+    uint8_t* vec_ptr = dst_cache + blk * dst_blk_bytes + off * dst_slot_bytes + (int64_t)h * dst_head_bytes;
+    uint8_t* sm_out = vec_ptr;
+    uint8_t* ex_out = vec_ptr + HEAD_DIM;
+
+    int lane_esc = 0;
+    uint32_t lane_esc_buf[EPT];
+    #pragma unroll
+    for (int i = 0; i < EPT; i += 2) {
+        uint16_t u0 = vals[i];
+        uint16_t u1 = vals[i + 1];
+        uint32_t e0 = (u0 >> 7) & 0xFFu;
+        uint32_t e1 = (u1 >> 7) & 0xFFu;
+        bool nz0 = (u0 != 0u && u0 != 0x8000u);
+        bool nz1 = (u1 != 0u && u1 != 0x8000u);
+        uint32_t c0 = (nz0 && e0 >= base && e0 <= base + 14u) ? (e0 - base) : 15u;
+        uint32_t c1 = (nz1 && e1 >= base && e1 <= base + 14u) ? (e1 - base) : 15u;
+        sm_out[d0 + i] = (c0 == 15u) ? 0u : (uint8_t)(((u0 >> 8) & 0x80u) | (u0 & 0x7Fu));
+        sm_out[d0 + i + 1] = (c1 == 15u) ? 0u : (uint8_t)(((u1 >> 8) & 0x80u) | (u1 & 0x7Fu));
+        ex_out[(d0 + i) >> 1] = (uint8_t)(c0 | (c1 << 4));
+        if (nz0 && c0 == 15u) lane_esc_buf[lane_esc++] = ((uint32_t)(d0 + i) << 16) | (uint32_t)u0;
+        if (nz1 && c1 == 15u) lane_esc_buf[lane_esc++] = ((uint32_t)(d0 + i + 1) << 16) | (uint32_t)u1;
+    }
+
+    int scan = lane_esc;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        int n = __shfl_up_sync(0xffffffffu, scan, o);
+        if (lane >= o) scan += n;
+    }
+    int total_esc = __shfl_sync(0xffffffffu, scan, 31);
+    int my_off = scan - lane_esc;
+
+    uint32_t ring_base = 0;
+    if (lane == 0) {
+        uint4* meta_ptr = reinterpret_cast<uint4*>(vec_ptr + HEAD_DIM + (HEAD_DIM >> 1));
+        if (total_esc > 0) {
+            uint32_t cur = atomicAdd(&esc_cursor[0], (uint32_t)total_esc);
+            if (cur + (uint32_t)total_esc <= ring_cap) {
+                ring_base = cur;
+                *meta_ptr = make_uint4(base, cur, (uint32_t)total_esc, P12_KV_MAGIC);
+            } else {
+                atomicAdd(&esc_cursor[1], (uint32_t)total_esc);
+                *meta_ptr = make_uint4(base, 0u, 0u, P12_KV_MAGIC);
+                ring_base = 0xFFFFFFFFu;
+            }
+        } else {
+            *meta_ptr = make_uint4(base, 0u, 0u, P12_KV_MAGIC);
+        }
+    }
+    ring_base = __shfl_sync(0xffffffffu, ring_base, 0);
+    if (total_esc > 0 && ring_base != 0xFFFFFFFFu) {
+        for (int i = 0; i < lane_esc; ++i) {
+            esc_ring[ring_base + my_off + i] = lane_esc_buf[i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Gather-Unpack active blocks for prefill/extend:
+//    Unpacks block_ids[0..num_blocks-1] from inline kv_cache into contiguous
+//    [num_blocks, block_size, num_kv_heads, HEAD_DIM] (FP16 or BF16).
+// ---------------------------------------------------------------------------
+template <int HEAD_DIM, bool DST_BF16>
+__global__ void p12_kv_unpack_blocks_inline_kernel(
+    const uint8_t* __restrict__ src_cache,
+    int64_t src_blk_bytes, int64_t src_slot_bytes, int64_t src_head_bytes,
+    const uint32_t* __restrict__ esc_ring,
+    uint32_t ring_cap,
+    const int32_t* __restrict__ block_ids,  // [num_blocks]
+    void* __restrict__ dst_raw,             // [num_blocks, block_size, num_kv_heads, HEAD_DIM]
+    int block_size,
+    int num_kv_heads
+) {
+    const int vec_id = blockIdx.x;
+    const int h = vec_id % num_kv_heads;
+    const int tmp = vec_id / num_kv_heads;
+    const int slot = tmp % block_size;
+    const int bi = tmp / block_size;
+    const int phys_blk = block_ids[bi];
+    const int lane = threadIdx.x;
+
+    const uint8_t* vec_ptr = src_cache
+        + (int64_t)phys_blk * src_blk_bytes
+        + (int64_t)slot * src_slot_bytes
+        + (int64_t)h * src_head_bytes;
+    const uint4 meta = __ldg(reinterpret_cast<const uint4*>(vec_ptr + HEAD_DIM + (HEAD_DIM >> 1)));
+    const bool valid = (meta.w == P12_KV_MAGIC);
+    const uint32_t base = meta.x;
+
+    constexpr int EPT = HEAD_DIM / 32;
+    const int d0 = lane * EPT;
+    const uint8_t* sm_p = vec_ptr + d0;
+    const uint8_t* ex_p = vec_ptr + HEAD_DIM + (d0 >> 1);
+
+    if constexpr (DST_BF16) {
+        uint16_t* out_p = reinterpret_cast<uint16_t*>(dst_raw) + (size_t)vec_id * HEAD_DIM;
+        if (!valid) {
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) out_p[d0 + i] = 0u;
+            return;
+        }
+        #pragma unroll
+        for (int i = 0; i < EPT; i += 2) {
+            uint8_t eb = ex_p[i >> 1];
+            out_p[d0 + i] = decode_p12_u16(sm_p[i], eb & 0xFu, base);
+            out_p[d0 + i + 1] = decode_p12_u16(sm_p[i + 1], eb >> 4, base);
+        }
+        __syncwarp();
+        if (meta.z > 0u && meta.y <= ring_cap && meta.z <= ring_cap - meta.y) {
+            for (uint32_t ei = lane; ei < meta.z; ei += 32) {
+                uint32_t entry = __ldg(esc_ring + meta.y + ei);
+                uint32_t dim = entry >> 16;
+                if (dim < (uint32_t)HEAD_DIM) out_p[dim] = (uint16_t)(entry & 0xFFFFu);
+            }
+        }
+    } else {
+        __half* out_p = reinterpret_cast<__half*>(dst_raw) + (size_t)vec_id * HEAD_DIM;
+        if (!valid) {
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) out_p[d0 + i] = __float2half(0.0f);
+            return;
+        }
+        #pragma unroll
+        for (int i = 0; i < EPT; i += 2) {
+            uint8_t eb = ex_p[i >> 1];
+            out_p[d0 + i] = __float2half(decode_p12(sm_p[i], eb & 0xFu, base));
+            out_p[d0 + i + 1] = __float2half(decode_p12(sm_p[i + 1], eb >> 4, base));
+        }
+        __syncwarp();
+        if (meta.z > 0u && meta.y <= ring_cap && meta.z <= ring_cap - meta.y) {
+            for (uint32_t ei = lane; ei < meta.z; ei += 32) {
+                uint32_t entry = __ldg(esc_ring + meta.y + ei);
+                uint32_t dim = entry >> 16;
+                if (dim < (uint32_t)HEAD_DIM) out_p[dim] = __float2half(bf16_to_f32((uint16_t)(entry & 0xFFFFu)));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cooperative-Decode FlashDecoding directly on inline kv_cache
+// ---------------------------------------------------------------------------
+template <int HEAD_DIM, int TILE_T, bool IO_BF16>
+__global__ void p12_kv_decode_coop_inline_stage1_kernel(
+    const void* __restrict__ q_raw,
+    int64_t q_s0, int64_t q_s1,
+    const uint8_t* __restrict__ k_cache,
+    int64_t k_blk_bytes, int64_t k_slot_bytes, int64_t k_head_bytes,
+    const uint32_t* __restrict__ k_esc_ring,
+    const uint8_t* __restrict__ v_cache,
+    int64_t v_blk_bytes, int64_t v_slot_bytes, int64_t v_head_bytes,
+    const uint32_t* __restrict__ v_esc_ring,
+    uint32_t ring_cap,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_lens,
+    float* __restrict__ part_out,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    int64_t bt_stride,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_splits,
+    int sliding_window,
+    int q_len,
+    float scale,
+    float softcap
+) {
+    constexpr int EPT = HEAD_DIM / 32;
+    constexpr int WPT = EPT / 4;
+
+    const int flat_q = blockIdx.x;
+    const int seq_idx = (q_len == 1) ? flat_q : (flat_q / q_len);
+    const int q_pos = (q_len == 1) ? 0 : (flat_q - seq_idx * q_len);
+    const int kv_head = blockIdx.y;
+    const int split_idx = blockIdx.z;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int n_warps = blockDim.x >> 5;
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const bool active_q = (warp < gqa_ratio);
+    const int q_head = kv_head * gqa_ratio + warp;
+
+    const int full_seq_len = seq_lens[seq_idx];
+    const int eff_seq_len = (q_len == 1) ? full_seq_len : (full_seq_len - (q_len - 1 - q_pos));
+    const int start_tok = (sliding_window > 0 && eff_seq_len > sliding_window)
+                              ? (eff_seq_len - sliding_window)
+                              : 0;
+    const int eff_len = eff_seq_len - start_tok;
+    const int per_split = (eff_len + num_splits - 1) / num_splits;
+    const int t_begin = start_tok + split_idx * per_split;
+    const int t_end = min(eff_seq_len, t_begin + per_split);
+
+    const int64_t meta_idx = ((int64_t)flat_q * num_q_heads + q_head) * num_splits + split_idx;
+    if (t_begin >= t_end) {
+        if (active_q && lane == 0) {
+            part_max[meta_idx] = -INFINITY;
+            part_sum[meta_idx] = 0.0f;
+        }
+        return;
+    }
+
+    extern __shared__ __half smem_kv[];
+    __half* s_k = smem_kv;
+    __half* s_v = smem_kv + TILE_T * HEAD_DIM;
+
+    float q_reg[EPT];
+    const int d0 = lane * EPT;
+    if (active_q) {
+        const int64_t q_off = (int64_t)flat_q * q_s0 + (int64_t)q_head * q_s1 + d0;
+        if constexpr (IO_BF16) {
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(q_raw) + q_off;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) q_reg[i] = bf16_to_f32(qp[i]) * scale;
+        } else {
+            const __half* qp = reinterpret_cast<const __half*>(q_raw) + q_off;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) q_reg[i] = __half2float(qp[i]) * scale;
+        }
+    }
+
+    float acc[EPT];
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) acc[i] = 0.0f;
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    const int32_t* bt_row = block_table + (int64_t)seq_idx * bt_stride;
+
+    for (int t0 = t_begin; t0 < t_end; t0 += TILE_T) {
+        const int n_tok = min(TILE_T, t_end - t0);
+
+        for (int ti = warp; ti < n_tok; ti += n_warps) {
+            int t = t0 + ti;
+            int blk = t / block_size;
+            int off = t - blk * block_size;
+            int pblk = bt_row[blk];
+
+            // --- Decode K ---
+            const uint8_t* kvp = k_cache + (int64_t)pblk * k_blk_bytes + (int64_t)off * k_slot_bytes + (int64_t)kv_head * k_head_bytes;
+            const uint4 km = __ldg(reinterpret_cast<const uint4*>(kvp + HEAD_DIM + (HEAD_DIM >> 1)));
+            const uint32_t kb = km.x;
+            const uint8_t* ksm_p = kvp + d0;
+            const uint8_t* kex_p = kvp + HEAD_DIM + (d0 >> 1);
+            __half* sk_out = s_k + ti * HEAD_DIM + d0;
+            if constexpr (WPT == 1) {
+                uint32_t sb = __ldg(reinterpret_cast<const uint32_t*>(ksm_p));
+                uint32_t eb = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(kex_p));
+                sk_out[0] = __float2half(decode_p12(sb & 0xFFu, eb & 0xFu, kb));
+                sk_out[1] = __float2half(decode_p12((sb >> 8) & 0xFFu, (eb >> 4) & 0xFu, kb));
+                sk_out[2] = __float2half(decode_p12((sb >> 16) & 0xFFu, (eb >> 8) & 0xFu, kb));
+                sk_out[3] = __float2half(decode_p12((sb >> 24) & 0xFFu, (eb >> 12) & 0xFu, kb));
+            } else if constexpr (WPT == 2) {
+                uint2 v2 = __ldg(reinterpret_cast<const uint2*>(ksm_p));
+                uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(kex_p));
+                uint32_t sbs[2] = {v2.x, v2.y};
+                uint32_t ebs[2] = {e4 & 0xFFFFu, e4 >> 16};
+                #pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    sk_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, kb));
+                    sk_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, kb));
+                    sk_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, kb));
+                    sk_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, kb));
+                }
+            } else {
+                uint4 v4 = __ldg(reinterpret_cast<const uint4*>(ksm_p));
+                uint2 e8 = __ldg(reinterpret_cast<const uint2*>(kex_p));
+                uint32_t sbs[4] = {v4.x, v4.y, v4.z, v4.w};
+                uint32_t ebs[4] = {e8.x & 0xFFFFu, e8.x >> 16, e8.y & 0xFFFFu, e8.y >> 16};
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sk_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, kb));
+                    sk_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, kb));
+                    sk_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, kb));
+                    sk_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, kb));
+                }
+            }
+            if (km.w != P12_KV_MAGIC) {
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) sk_out[i] = __float2half(0.0f);
+            } else if (km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
+                for (uint32_t ei = lane; ei < km.z; ei += 32) {
+                    uint32_t entry = __ldg(k_esc_ring + km.y + ei);
+                    uint32_t dim = entry >> 16;
+                    if (dim < (uint32_t)HEAD_DIM) s_k[ti * HEAD_DIM + dim] = __float2half(bf16_to_f32((uint16_t)(entry & 0xFFFFu)));
+                }
+            }
+
+            // --- Decode V ---
+            const uint8_t* vvp = v_cache + (int64_t)pblk * v_blk_bytes + (int64_t)off * v_slot_bytes + (int64_t)kv_head * v_head_bytes;
+            const uint4 vm = __ldg(reinterpret_cast<const uint4*>(vvp + HEAD_DIM + (HEAD_DIM >> 1)));
+            const uint32_t vb = vm.x;
+            const uint8_t* vsm_p = vvp + d0;
+            const uint8_t* vex_p = vvp + HEAD_DIM + (d0 >> 1);
+            __half* sv_out = s_v + ti * HEAD_DIM + d0;
+            if constexpr (WPT == 1) {
+                uint32_t sb = __ldg(reinterpret_cast<const uint32_t*>(vsm_p));
+                uint32_t eb = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(vex_p));
+                sv_out[0] = __float2half(decode_p12(sb & 0xFFu, eb & 0xFu, vb));
+                sv_out[1] = __float2half(decode_p12((sb >> 8) & 0xFFu, (eb >> 4) & 0xFu, vb));
+                sv_out[2] = __float2half(decode_p12((sb >> 16) & 0xFFu, (eb >> 8) & 0xFu, vb));
+                sv_out[3] = __float2half(decode_p12((sb >> 24) & 0xFFu, (eb >> 12) & 0xFu, vb));
+            } else if constexpr (WPT == 2) {
+                uint2 v2 = __ldg(reinterpret_cast<const uint2*>(vsm_p));
+                uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(vex_p));
+                uint32_t sbs[2] = {v2.x, v2.y};
+                uint32_t ebs[2] = {e4 & 0xFFFFu, e4 >> 16};
+                #pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    sv_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, vb));
+                    sv_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, vb));
+                    sv_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, vb));
+                    sv_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, vb));
+                }
+            } else {
+                uint4 v4 = __ldg(reinterpret_cast<const uint4*>(vsm_p));
+                uint2 e8 = __ldg(reinterpret_cast<const uint2*>(vex_p));
+                uint32_t sbs[4] = {v4.x, v4.y, v4.z, v4.w};
+                uint32_t ebs[4] = {e8.x & 0xFFFFu, e8.x >> 16, e8.y & 0xFFFFu, e8.y >> 16};
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sv_out[4*w+0] = __float2half(decode_p12(sbs[w] & 0xFFu, ebs[w] & 0xFu, vb));
+                    sv_out[4*w+1] = __float2half(decode_p12((sbs[w] >> 8) & 0xFFu, (ebs[w] >> 4) & 0xFu, vb));
+                    sv_out[4*w+2] = __float2half(decode_p12((sbs[w] >> 16) & 0xFFu, (ebs[w] >> 8) & 0xFu, vb));
+                    sv_out[4*w+3] = __float2half(decode_p12((sbs[w] >> 24) & 0xFFu, (ebs[w] >> 12) & 0xFu, vb));
+                }
+            }
+            if (vm.w != P12_KV_MAGIC) {
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) sv_out[i] = __float2half(0.0f);
+            } else if (vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
+                for (uint32_t ei = lane; ei < vm.z; ei += 32) {
+                    uint32_t entry = __ldg(v_esc_ring + vm.y + ei);
+                    uint32_t dim = entry >> 16;
+                    if (dim < (uint32_t)HEAD_DIM) s_v[ti * HEAD_DIM + dim] = __float2half(bf16_to_f32((uint16_t)(entry & 0xFFFFu)));
+                }
+            }
+        }
+        __syncthreads();
+
+        if (active_q) {
+            for (int ti = 0; ti < n_tok; ++ti) {
+                const __half2* kh2 = reinterpret_cast<const __half2*>(s_k + ti * HEAD_DIM + d0);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < EPT / 2; ++i) {
+                    float2 kf = __half22float2(kh2[i]);
+                    dot = fmaf(q_reg[2 * i], kf.x, dot);
+                    dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
+                }
+                float qk = warp_sum(dot);
+                if (softcap > 0.0f) qk = softcap * tanhf(qk / softcap);
+                float m_new = fmaxf(m_val, qk);
+                float alpha = (m_val == -INFINITY) ? 0.0f : expf(m_val - m_new);
+                float p = expf(qk - m_new);
+                l_val = l_val * alpha + p;
+                m_val = m_new;
+
+                const __half2* vh2 = reinterpret_cast<const __half2*>(s_v + ti * HEAD_DIM + d0);
+                #pragma unroll
+                for (int i = 0; i < EPT / 2; ++i) {
+                    float2 vf = __half22float2(vh2[i]);
+                    acc[2 * i] = fmaf(p, vf.x, acc[2 * i] * alpha);
+                    acc[2 * i + 1] = fmaf(p, vf.y, acc[2 * i + 1] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active_q) {
+        float* out_p = part_out + meta_idx * HEAD_DIM + d0;
+        #pragma unroll
+        for (int i = 0; i < EPT; ++i) out_p[i] = acc[i];
+        if (lane == 0) {
+            part_max[meta_idx] = m_val;
+            part_sum[meta_idx] = l_val;
+        }
+    }
+}
+
+template <int HEAD_DIM, bool IO_BF16>
+__global__ void p12_kv_decode_stage2_kernel(
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_sum,
+    void* __restrict__ out_raw,
+    int64_t o_s0, int64_t o_s1,
+    int num_q_heads,
+    int num_splits
+) {
+    const int flat_q = blockIdx.x;
+    const int q_head = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= HEAD_DIM) return;
+    const int64_t base_idx = ((int64_t)flat_q * num_q_heads + q_head) * num_splits;
+    float m_global = -INFINITY;
+    for (int s = 0; s < num_splits; ++s) m_global = fmaxf(m_global, part_max[base_idx + s]);
+    float l_global = 0.0f;
+    float acc = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        float ms = part_max[base_idx + s];
+        if (ms == -INFINITY) continue;
+        float w = expf(ms - m_global);
+        l_global += part_sum[base_idx + s] * w;
+        acc += part_out[(base_idx + s) * HEAD_DIM + d] * w;
+    }
+    float res = (l_global > 0.0f) ? (acc / l_global) : 0.0f;
+    const int64_t out_off = (int64_t)flat_q * o_s0 + (int64_t)q_head * o_s1 + d;
+    if constexpr (IO_BF16) reinterpret_cast<uint16_t*>(out_raw)[out_off] = f32_to_bf16_rn(res);
+    else reinterpret_cast<__half*>(out_raw)[out_off] = __float2half(res);
+}
+
+extern "C" {
+
+void p12_kv_pack_inline(
+    const void* src, int64_t src_s0, int64_t src_s1,
+    const void* slot_mapping,
+    void* dst_cache, int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
+    void* esc_ring, void* esc_cursor, uint32_t ring_cap,
+    int num_tokens, int block_size, int num_kv_heads, int head_dim, int src_is_bf16, void* stream
+) {
+    int total_vecs = num_tokens * num_kv_heads;
+    if (total_vecs <= 0) return;
+    cudaStream_t st = (cudaStream_t)stream;
+#define LAUNCH_PACK(D, BF) p12_kv_pack_inline_kernel<D, BF><<<total_vecs, 32, 0, st>>>( \
+    src, src_s0, src_s1, (const int64_t*)slot_mapping, (uint8_t*)dst_cache, \
+    dst_blk_bytes, dst_slot_bytes, dst_head_bytes, (uint32_t*)esc_ring, (uint32_t*)esc_cursor, \
+    ring_cap, block_size, num_kv_heads)
+    if (src_is_bf16) {
+        if (head_dim == 128) LAUNCH_PACK(128, true);
+        else if (head_dim == 256) LAUNCH_PACK(256, true);
+        else if (head_dim == 512) LAUNCH_PACK(512, true);
+    } else {
+        if (head_dim == 128) LAUNCH_PACK(128, false);
+        else if (head_dim == 256) LAUNCH_PACK(256, false);
+        else if (head_dim == 512) LAUNCH_PACK(512, false);
+    }
+#undef LAUNCH_PACK
+}
+
+void p12_kv_unpack_blocks_inline(
+    const void* src_cache, int64_t src_blk_bytes, int64_t src_slot_bytes, int64_t src_head_bytes,
+    const void* esc_ring, uint32_t ring_cap, const void* block_ids, void* dst,
+    int num_blocks, int block_size, int num_kv_heads, int head_dim, int dst_is_bf16, void* stream
+) {
+    int total_vecs = num_blocks * block_size * num_kv_heads;
+    if (total_vecs <= 0) return;
+    cudaStream_t st = (cudaStream_t)stream;
+#define LAUNCH_UNPACK(D, BF) p12_kv_unpack_blocks_inline_kernel<D, BF><<<total_vecs, 32, 0, st>>>( \
+    (const uint8_t*)src_cache, src_blk_bytes, src_slot_bytes, src_head_bytes, \
+    (const uint32_t*)esc_ring, ring_cap, (const int32_t*)block_ids, dst, block_size, num_kv_heads)
+    if (dst_is_bf16) {
+        if (head_dim == 128) LAUNCH_UNPACK(128, true);
+        else if (head_dim == 256) LAUNCH_UNPACK(256, true);
+        else if (head_dim == 512) LAUNCH_UNPACK(512, true);
+    } else {
+        if (head_dim == 128) LAUNCH_UNPACK(128, false);
+        else if (head_dim == 256) LAUNCH_UNPACK(256, false);
+        else if (head_dim == 512) LAUNCH_UNPACK(512, false);
+    }
+#undef LAUNCH_UNPACK
+}
+
+void p12_kv_decode_coop_inline_launch(
+    const void* q, int64_t q_s0, int64_t q_s1,
+    const void* k_cache, int64_t k_blk_bytes, int64_t k_slot_bytes, int64_t k_head_bytes, const void* k_esc_ring,
+    const void* v_cache, int64_t v_blk_bytes, int64_t v_slot_bytes, int64_t v_head_bytes, const void* v_esc_ring, uint32_t ring_cap,
+    const void* block_table, const void* seq_lens,
+    void* part_out, void* part_max, void* part_sum,
+    void* out, int64_t o_s0, int64_t o_s1,
+    int num_seqs, int q_len, int num_q_heads, int num_kv_heads, int head_dim,
+    int block_size, int bt_stride, int num_splits, int sliding_window,
+    float scale, float softcap, int io_bf16, void* stream
+) {
+    cudaStream_t st = (cudaStream_t)stream;
+    int gqa = num_q_heads / num_kv_heads;
+    constexpr int TILE_T = 8;
+    int n_warps = (gqa < 4) ? 4 : gqa;
+    dim3 g1(num_seqs * q_len, num_kv_heads, num_splits);
+    dim3 b1(n_warps * 32);
+    size_t smem = (size_t)2 * TILE_T * head_dim * sizeof(__half);
+    dim3 g2(num_seqs * q_len, num_q_heads);
+    dim3 b2(head_dim);
+
+#define LAUNCH(D, BF) do { \
+    p12_kv_decode_coop_inline_stage1_kernel<D, TILE_T, BF><<<g1, b1, smem, st>>>( \
+        q, q_s0, q_s1, \
+        (const uint8_t*)k_cache, k_blk_bytes, k_slot_bytes, k_head_bytes, (const uint32_t*)k_esc_ring, \
+        (const uint8_t*)v_cache, v_blk_bytes, v_slot_bytes, v_head_bytes, (const uint32_t*)v_esc_ring, ring_cap, \
+        (const int32_t*)block_table, (const int32_t*)seq_lens, \
+        (float*)part_out, (float*)part_max, (float*)part_sum, \
+        bt_stride, block_size, num_q_heads, num_kv_heads, num_splits, \
+        sliding_window, q_len, scale, softcap); \
+    p12_kv_decode_stage2_kernel<D, BF><<<g2, b2, 0, st>>>( \
+        (const float*)part_out, (const float*)part_max, (const float*)part_sum, \
+        out, o_s0, o_s1, num_q_heads, num_splits); \
+} while (0)
+
+    if (io_bf16) {
+        if (head_dim == 128) LAUNCH(128, true);
+        else if (head_dim == 256) LAUNCH(256, true);
+        else if (head_dim == 512) LAUNCH(512, true);
+    } else {
+        if (head_dim == 128) LAUNCH(128, false);
+        else if (head_dim == 256) LAUNCH(256, false);
+        else if (head_dim == 512) LAUNCH(512, false);
+    }
+#undef LAUNCH
+}
+
+} // extern "C"

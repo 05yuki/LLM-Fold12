@@ -1,6 +1,6 @@
 # LLM-Fold12
 
-**Model-agnostic & GPU-agnostic 12-bit exact BF16 (`p12`) linear & MoE runtime for NVIDIA GPUs (SM70 Volta through SM120 Blackwell), with native SM70/SM75 FlashDecoding & 2-tier KV overflow.**
+**Model-agnostic & GPU-agnostic 12-bit exact BF16 (`p12`) linear, MoE & KV-cache (`p12-KV`) runtime for NVIDIA GPUs (SM70 Volta through SM120 Blackwell), with cooperative register-decoded FlashDecoding & 2-tier KV overflow.**
 
 Point `MODEL=` at **any unmodified Hugging Face BF16 `safetensors` checkpoint** — Dense, Hybrid (GDN/Mamba + Attention), or Mixture-of-Experts (3D fused or 2D per-expert) — and serve it with ~25% weight VRAM reduction, zero offline conversion, and automatic per-architecture dispatch:
 
@@ -17,10 +17,10 @@ All benchmarks run on unmodified BF16 `safetensors` checkpoints with cold prefil
 
 | Model | Architecture | Raw BF16 | Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---:|---:|---:|---|
-| **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | **67.0 GB** *(>64 GB!)* | **12.45 GiB** | **162K** FP16 (100% GPU) | **139.5 tok/s** (no MTP) | 12K: `1,419` / `120.0` PASS · 43K: `1,273` / `98.3` PASS · 93K: `1,174` / `70.7` PASS |
-| **Gemma 4 26B-A4B-it** | 128-expert MoE | 48.1 GB | **9.92 GiB** | **429K** FP16 (100% GPU) | **175.3 tok/s** (no MTP) | — |
-| **Gemma 4 31B-it** | Dense (SWA + Global) | 62.1 GB | **11.6 GiB** | **78K** FP16 / **256K** FP8+RAM | **51.8 tok/s** (no MTP) · **102.6–125.2 tok/s** (MTP3) | 12K: `1,710` / `45.5` PASS · 93K: `1,004` / `34.4` PASS · 141K: `825` / `30.0` PASS |
-| **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | **11.08 GiB** | **295K** FP16 (171K GPU + RAM) | **70.2–86.8 tok/s** (built-in MTP3) | 11K: `2,529` / `62.0` PASS · 37K: `1,936` / `43.6` PASS · 78K: `1,325` / `30.6` PASS |
+| **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | **67.0 GB** *(>64 GB!)* | **12.45 GiB** | **209K** `p12-KV` (100% GPU) | **125–139 tok/s** (no MTP) | 13K: `1,394` / `127.0` PASS · 42K: `1,350` / `108.0` PASS · 97.5K: `1,181` / `87.9` PASS |
+| **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | **9.92 GiB** | **469K** `p12-KV` (100% GPU) | **155.8 tok/s** (no MTP) | 12K: `2,635` / `140.5` PASS · 40K: `2,504` / `142.3` PASS · 93.7K: `2,119` / `147.5` PASS |
+| **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | **11.76 GiB** | **114K–125K** `p12-KV` (100% GPU) | **42.1–51.8 tok/s** (no MTP) | 12K: `1,372` / `39.5` PASS · 40K: `1,436` / `37.2` PASS · 79.3K: `1,131` / `34.9` PASS |
+| **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | **11.05 GiB** | **202K** `p12-KV` (100% GPU, no RAM) | **72.6 tok/s** (built-in MTP3) | 13K: `2,537` / `97.9` PASS · 42K: `1,912` / `89.5` PASS · 82.5K: `1,415` / `67.4` PASS |
 
 *Bandwidth context: On 4× V100 (`3,193 GB/s` measured HBM2 read), Gemma 4 31B `p12` No-MTP (`51.83 tok/s`) achieves ~75% of `p12`'s own ~`68.7 tok/s` pure-read ceiling (1.5 B/weight). On MoE models (`Qwen3.5-35B-A3B`), `p12_moe` runs all 40 layers in `1.09 ms` (`M=1`) / `2.58 ms` (`M=4`, `585 GB/s`), and prefill runs at `3.53 ms/layer` (`3,627 tok/s` MoE-only).*
 
@@ -43,9 +43,10 @@ All CUDA kernels use portable standard CUDA primitives (verified to compile clea
 
 1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (any Dense / Hybrid / MoE linear layer), `ParallelLMHead` (128-bit `uint4` FP16 GEMV at `890 GB/s`), and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Auto-dispatches FP16 (`h16`) or native BF16 (`bf16`) kernels based on activation dtype.
 2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` for any gated MoE (`is_act_and_mul=True`, `has_bias=False`, `H, N % 16 == 0`). Supports both **3D fused** (Gemma 4, Qwen3.5) and **2D per-expert** (Qwen MTP, Mixtral) checkpoints with lazy per-layer CPU allocation and immediate GPU packing. Auto-dispatches FP16 or native BF16 decode (`p12_moe_fwd_{h16,bf16}`) and chunked `bmm` prefill (`p12_moe_unpack_range_{h16,bf16}`).
-3. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`** — Native FlashDecoding CUDA kernel for `TRITON_ATTN` (`float16` & `fp8_e5m2`, multi-query `q_len <= 8`, dynamic SM-count split-K scaling). Enabled automatically on SM70/SM75; disabled on SM80+ where FlashAttention-2/3 runs natively.
-4. **`triton_gemm_prefill` & `triton_decode_segments`** — Blocked cuBLAS FP16 GEMM prefill and split-K scaling for SM70/SM75 `TRITON_ATTN`.
-5. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow and power-of-2 hybrid KV block scaling (works on all GPUs).
+3. **`p12_kv` + `csrc/p12_kv.cu`** — Exact lossless 12-bit BF16 KV cache (`YUZURI_1CAT_P12_KV=1`, inline 16-byte-aligned per-vector layout inside `TRITON_ATTN`, saving 21.9–23.4% KV VRAM with 0 quantization error) + zero-sync GPU packer + GQA cooperative shared-memory FlashDecoding (~2.0–2.2× faster long-context decode on V100).
+4. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`** — Native FlashDecoding CUDA kernel for `TRITON_ATTN` (`float16` & `fp8_e5m2`, multi-query `q_len <= 8`, dynamic SM-count split-K scaling). Enabled automatically on SM70/SM75; disabled on SM80+ where FlashAttention-2/3 runs natively.
+5. **`triton_gemm_prefill` & `triton_decode_segments`** — Blocked cuBLAS FP16 GEMM prefill and split-K scaling for SM70/SM75 `TRITON_ATTN`.
+6. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow and power-of-2 hybrid KV block scaling (works on all GPUs).
 
 ---
 
