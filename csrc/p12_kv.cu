@@ -224,9 +224,39 @@ __global__ void p12_kv_pack_inline_kernel(
         }
     }
     ring_base = __shfl_sync(0xffffffffu, ring_base, 0);
-    if (total_esc > 0 && ring_base != 0xFFFFFFFFu) {
-        for (int i = 0; i < lane_esc; ++i) {
-            esc_pool[ring_base + my_off + i] = lane_esc_buf[i];
+    if (total_esc > 0) {
+        if (ring_base != 0xFFFFFFFFu) {
+            for (int i = 0; i < lane_esc; ++i) {
+                esc_pool[ring_base + my_off + i] = lane_esc_buf[i];
+            }
+        } else if (lane_esc > 0) {
+            // Escape slice overflowed: clamp large outliers (e > base + 14) to the window
+            // boundary (code=14, mantissa=0x7F, preserving sign) rather than zeroing them.
+            #pragma unroll
+            for (int i = 0; i < EPT; i += 2) {
+                uint16_t u0 = vals[i];
+                uint16_t u1 = vals[i + 1];
+                uint32_t e0 = (u0 >> 7) & 0xFFu;
+                uint32_t e1 = (u1 >> 7) & 0xFFu;
+                bool nz0 = (u0 != 0u && u0 != 0x8000u);
+                bool nz1 = (u1 != 0u && u1 != 0x8000u);
+                bool hi0 = nz0 && (e0 > base + 14u);
+                bool hi1 = nz1 && (e1 > base + 14u);
+                if (hi0 || hi1) {
+                    uint8_t eb = ex_out[(d0 + i) >> 1];
+                    uint32_t c0 = eb & 0xFu;
+                    uint32_t c1 = (eb >> 4) & 0xFu;
+                    if (hi0) {
+                        c0 = 14u;
+                        sm_out[d0 + i] = (uint8_t)(((u0 >> 8) & 0x80u) | 0x7Fu);
+                    }
+                    if (hi1) {
+                        c1 = 14u;
+                        sm_out[d0 + i + 1] = (uint8_t)(((u1 >> 8) & 0x80u) | 0x7Fu);
+                    }
+                    ex_out[(d0 + i) >> 1] = (uint8_t)(c0 | (c1 << 4));
+                }
+            }
         }
     }
 }

@@ -235,7 +235,7 @@ def _check_ring_overflow(impl, k_drop, v_drop, esc_per_block: int, num_tokens: i
         msg = (
             f"[yuzuri-1cat] WARNING: p12-kv per-block escape pool overflowed "
             f"(k_dropped={kd}, v_dropped={vd}, esc_per_block={esc_per_block}). "
-            f"Dropped outlier dims read as 0.0; increase YUZURI_1CAT_P12_KV_ESC_PER_BLOCK."
+            f"Overflowed high outliers clamped to 15-exp window boundary; increase YUZURI_1CAT_P12_KV_ESC_PER_BLOCK."
         )
         print(msg, file=sys.stderr, flush=True)
         if os.environ.get("YUZURI_1CAT_P12_KV_STRICT", "0") == "1":

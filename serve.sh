@@ -26,11 +26,14 @@ if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f 
   exit 1
 fi
 
-CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || echo 70)"
+CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || true)"
 CC="${CC:-70}"
+if ! [[ "$CC" =~ ^[0-9]+$ ]]; then CC=70; fi
 if [[ -z "${TP:-}" ]]; then
-  NGPU="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l || echo 1)"
-  TP=$(( NGPU > 4 ? 4 : (NGPU < 1 ? 1 : NGPU) ))
+  NGPU="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c '^[0-9]' || true)"
+  NGPU="${NGPU:-1}"
+  if ! [[ "$NGPU" =~ ^[0-9]+$ ]] || [[ "$NGPU" -lt 1 ]]; then NGPU=1; fi
+  TP=$(( NGPU > 4 ? 4 : NGPU ))
 fi
 
 read -r IS_MOE IS_VL IS_HYBRID < <(python3 - "$MODEL" << 'PY'
@@ -57,7 +60,7 @@ export YUZURI_1CAT_SM70_FP8_DECODE_LIB="$ROOT/csrc/libsm70_fp8_decode.so"
 OVERFLOW="${OVERFLOW_KV_GB:-0}"
 export YUZURI_1CAT_CPU_OVERFLOW_GIB="$OVERFLOW"
 HAS_OVERFLOW=0
-if [[ "$OVERFLOW" != "0" && "$OVERFLOW" != "0.0" && "$OVERFLOW" != "" ]]; then
+if awk "BEGIN{exit !((${OVERFLOW:-0} + 0) > 0)}" 2>/dev/null; then
   HAS_OVERFLOW=1
 fi
 
@@ -120,7 +123,7 @@ elif [[ "$MTP" -gt 0 ]]; then
   EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP}}")
 fi
 
-if [[ "$OVERFLOW" != "0" && "$OVERFLOW" != "0.0" && "$IS_HYBRID" == "1" ]]; then
+if [[ "$HAS_OVERFLOW" == "1" && "$IS_HYBRID" == "1" ]]; then
   EXTRA_ARGS+=(--mamba-cache-mode none --no-enable-prefix-caching)
 else
   EXTRA_ARGS+=(--enable-prefix-caching)

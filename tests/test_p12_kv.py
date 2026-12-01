@@ -605,6 +605,49 @@ class TestP12KvProductionCUDA(unittest.TestCase):
         self.assertGreater(float(out[0, 0, 0].float().item()), 70000.0)
         self.assertGreater(float(out[0, 0, 1].float().item()), 1e-13)
 
+    def test_per_block_escape_overflow_clamps_to_window_boundary(self):
+        """When a per-block escape slice overflows, large outliers clamp to the window boundary (preserving sign) instead of zeroing."""
+        torch = self.torch
+        p12_kv = self.p12_kv
+        dev = self.dev
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+        D, B, H_kv = 128, 16, 1
+        pe = p12_kv.packed_elems(D)
+        kv_cache = torch.empty((1, 2, B, H_kv, pe), dtype=torch.float16, device=dev)
+        k_cache, _ = kv_cache.unbind(1)
+        elem_b = k_cache.element_size()
+        k_pool = torch.empty(1, dtype=torch.int32, device=dev)
+        k_cur = torch.zeros(1, dtype=torch.int32, device=dev)
+        k_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        K_bf = torch.full((1, H_kv, D), 1.0, dtype=torch.bfloat16, device=dev)
+        K_bf[0, 0, 3] = 1e8   # exp=153, >15 exponents above 1.0 (exp=127) -> guaranteed escape
+        K_bf[0, 0, 7] = -1e8
+        slots = torch.tensor([0], dtype=torch.int64, device=dev)
+        blks = torch.tensor([0], dtype=torch.int32, device=dev)
+
+        # esc_per_block=0 forces overflow for both 1e4 and -1e4
+        self.lib.p12_kv_pack_inline(
+            K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slots.data_ptr(),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), k_cur.data_ptr(), k_drop.data_ptr(), 0,
+            1, B, H_kv, D, 1, stream,
+        )
+        k_unp = torch.empty((1, B, H_kv, D), dtype=torch.bfloat16, device=dev)
+        self.lib.p12_kv_unpack_blocks_inline(
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), 1, blks.data_ptr(), k_unp.data_ptr(), 1, B, H_kv, D, 1, stream,
+        )
+        torch.cuda.synchronize(dev)
+        self.assertEqual(int(k_drop[0].item()), 2)
+        v_pos = float(k_unp[0, 0, 0, 3].float().item())
+        v_neg = float(k_unp[0, 0, 0, 7].float().item())
+        # Clamped to the 15-exponent window upper bound (preserving sign, never zeroed to 0.0)
+        self.assertGreater(v_pos, 1.5)
+        self.assertLess(v_neg, -1.5)
+        self.assertAlmostEqual(v_pos, -v_neg, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

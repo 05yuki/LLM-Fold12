@@ -705,18 +705,24 @@ def _hook(m) -> None:
             **extra,
         ):
             rows, cols = sum(output_partition_sizes), input_size_per_partition
-            # Never pack DFlash draft layers (they read .weight directly via F.linear).
+            # Never pack draft-model layers that read .weight directly via F.linear (e.g. DFlash).
+            # Prefer explicit layer prefix/class checks; fall back to caller module check only as last resort.
             _skip_draft = False
-            try:
-                import sys as _sys
-                _f = _sys._getframe(1)
-                while _f is not None:
-                    if "dflash" in _f.f_code.co_filename:
-                        _skip_draft = True
-                        break
-                    _f = _f.f_back
-            except Exception:
-                pass
+            _prefix = str(getattr(layer, "prefix", "") or "").lower()
+            if "dflash" in _prefix or "draft_model" in _prefix:
+                _skip_draft = True
+            else:
+                try:
+                    import sys as _sys
+                    _f = _sys._getframe(1)
+                    while _f is not None:
+                        _mod = str(_f.f_globals.get("__name__", "")).lower()
+                        if "dflash" in _mod:
+                            _skip_draft = True
+                            break
+                        _f = _f.f_back
+                except Exception:
+                    pass
             if _skip_draft or rows * cols < min_weights or cols % 4 or params_dtype not in (torch.float16, torch.bfloat16):
                 return orig(
                     self,
