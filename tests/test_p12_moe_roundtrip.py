@@ -31,6 +31,77 @@ def _gpu_and_moe_lib_available() -> tuple[bool, str]:
 _HAS_GPU, _GPU_REASON = _gpu_and_moe_lib_available()
 
 
+class TestP12MoeFormatSpecCPU(unittest.TestCase):
+    """Pure-CPU bit-exact verification of per-expert Top-15 LUT + CSR escape format (runs in CI without GPU)."""
+
+    def test_per_expert_bimodal_and_outlier_roundtrip_bit_exact(self):
+        import struct
+
+        def f32_to_bf16_u16(x: float) -> int:
+            u = struct.unpack("<I", struct.pack("<f", x))[0]
+            u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFFFFFF
+            return (u >> 16) & 0xFFFF
+
+        E, R, C = 4, 16, 32
+        # Build per-expert weights with bimodal exp=3 dead rows, -0.0, +0.0, and 1e-20 / 1e8 outliers
+        experts = []
+        for e in range(E):
+            rows = []
+            for r in range(R):
+                row = []
+                for c in range(C):
+                    if r < R // 2:
+                        # Dead row at BF16 exp=3
+                        row.append((3 << 7) | ((e + r + c) & 0x7F))
+                    else:
+                        row.append(f32_to_bf16_u16(((r * 7 + c * 3 + e) % 19 - 9) * 0.05))
+                rows.append(row)
+            rows[0][0] = 0x8000  # -0.0
+            rows[0][1] = 0x0000  # +0.0
+            rows[1][2] = f32_to_bf16_u16(1e-20)
+            rows[1][3] = f32_to_bf16_u16(-1e8)
+            experts.append(rows)
+
+        mismatches = 0
+        for e in range(E):
+            hist = [0] * 256
+            for r in range(R):
+                for u in experts[e][r]:
+                    if u not in (0, 0x8000):
+                        hist[(u >> 7) & 0xFF] += 1
+            top15 = sorted(range(1, 255), key=lambda x: hist[x], reverse=True)[:15]
+            inv = {exp: idx for idx, exp in enumerate(top15)}
+            sm = [[0] * C for _ in range(R)]
+            ex = [[0] * (C // 2) for _ in range(R)]
+            escapes = [[] for _ in range(R)]
+            for r in range(R):
+                for c in range(0, C, 2):
+                    u0, u1 = experts[e][r][c], experts[e][r][c + 1]
+                    c0 = inv.get((u0 >> 7) & 0xFF, 15) if u0 not in (0, 0x8000) else 15
+                    c1 = inv.get((u1 >> 7) & 0xFF, 15) if u1 not in (0, 0x8000) else 15
+                    sm[r][c] = 0 if c0 == 15 else (((u0 >> 8) & 0x80) | (u0 & 0x7F))
+                    sm[r][c + 1] = 0 if c1 == 15 else (((u1 >> 8) & 0x80) | (u1 & 0x7F))
+                    ex[r][c >> 1] = c0 | (c1 << 4)
+                    if u0 not in (0, 0x8000) and c0 == 15:
+                        escapes[r].append((c, u0))
+                    if u1 not in (0, 0x8000) and c1 == 15:
+                        escapes[r].append((c + 1, u1))
+            # Decode and verify 0 bit mismatches (-0.0 normalized to +0.0)
+            for r in range(R):
+                rec = [0] * C
+                for c in range(0, C, 2):
+                    eb = ex[r][c >> 1]
+                    for k, code in ((0, eb & 0xF), (1, (eb >> 4) & 0xF)):
+                        if code != 15:
+                            b = sm[r][c + k]
+                            rec[c + k] = ((b & 0x80) << 8) | (top15[code] << 7) | (b & 0x7F)
+                for col, u_val in escapes[r]:
+                    rec[col] = u_val
+                exp_row = [0 if u == 0x8000 else u for u in experts[e][r]]
+                mismatches += sum(1 for a, b in zip(rec, exp_row) if a != b)
+        self.assertEqual(mismatches, 0)
+
+
 @unittest.skipUnless(_HAS_GPU, f"GPU p12_moe test skipped: {_GPU_REASON}")
 class TestP12MoeProductionCUDA(unittest.TestCase):
     @classmethod

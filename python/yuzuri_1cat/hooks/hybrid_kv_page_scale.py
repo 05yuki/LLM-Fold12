@@ -29,9 +29,9 @@ _features.register(
 def _hook(m) -> None:
     def _make_wrap(orig):
         def unify_kv_cache_spec_page_size(kv_cache_spec, vllm_config=None):
-            kv_cache_spec = m._compact_sm70_hybrid_sliding_window_pages(
-                kv_cache_spec, vllm_config
-            )
+            compact = getattr(m, "_compact_sm70_hybrid_sliding_window_pages", None)
+            if compact is not None:
+                kv_cache_spec = compact(kv_cache_spec, vllm_config)
             page_sizes = {layer.page_size_bytes for layer in kv_cache_spec.values()}
             if len(page_sizes) <= 1:
                 return kv_cache_spec

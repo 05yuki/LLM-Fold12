@@ -54,13 +54,25 @@ export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
 export YUZURI_1CAT_P12_KV_LIB="$ROOT/csrc/libp12_kv.so"
 export YUZURI_1CAT_SM70_FP8_DECODE_LIB="$ROOT/csrc/libsm70_fp8_decode.so"
 
+OVERFLOW="${OVERFLOW_KV_GB:-0}"
+export YUZURI_1CAT_CPU_OVERFLOW_GIB="$OVERFLOW"
+HAS_OVERFLOW=0
+if [[ "$OVERFLOW" != "0" && "$OVERFLOW" != "0.0" && "$OVERFLOW" != "" ]]; then
+  HAS_OVERFLOW=1
+fi
+
 EXTRA_ARGS=()
 if [[ "$CC" -lt 80 ]]; then
   DTYPE="${DTYPE:-half}"
   KVD="${KVD:-float16}"
   ATTN="${ATTN:-TRITON_ATTN}"
   export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
-  if [[ "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ]]; then
+  if [[ "$HAS_OVERFLOW" == "1" ]]; then
+    if [[ "${P12_KV:-0}" == "1" ]]; then
+      echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
+    fi
+    export YUZURI_1CAT_P12_KV=0
+  elif [[ "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ]]; then
     export YUZURI_1CAT_P12_KV="${P12_KV:-${YUZURI_1CAT_P12_KV:-1}}"
   fi
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
@@ -72,13 +84,19 @@ else
   KVD="${KVD:-auto}"
   export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-0}"
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-0}"
+  if [[ "$HAS_OVERFLOW" == "1" ]]; then
+    if [[ "${P12_KV:-0}" == "1" ]]; then
+      echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
+    fi
+    export YUZURI_1CAT_P12_KV=0
+  elif [[ "${P12_KV:-0}" == "1" ]]; then
+    ATTN="${ATTN:-TRITON_ATTN}"
+    export YUZURI_1CAT_P12_KV=1
+  fi
   if [[ -n "${ATTN:-}" ]]; then
     EXTRA_ARGS+=(--attention-backend "$ATTN")
   fi
 fi
-
-OVERFLOW="${OVERFLOW_KV_GB:-0}"
-export YUZURI_1CAT_CPU_OVERFLOW_GIB="$OVERFLOW"
 
 if [[ "${TEXT_ONLY:-1}" == "1" && "$IS_VL" == "1" ]]; then
   EXTRA_ARGS+=(--language-model-only)

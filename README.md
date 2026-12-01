@@ -47,9 +47,11 @@ For multi-token verification (`q_len > 1`, such as MTP3 or speculative decoding)
   - **SM80+ (`--dtype bfloat16`)**: Unpacks bit-exact BF16 weights (`unpack_bf16_u16` / `p12_moe_unpack_range_bf16`) directly into BF16 scratch for BF16 Tensor Core cuBLAS — **zero FP16 conversion on prefill as well**.
   - **SM70 / SM75 (`--dtype half`)**: Unpacks into FP16 scratch (≤ 24 MB for MoE via `p12_moe_unpack_range_h16` + `torch.bmm`) for FP16 Tensor Core cuBLAS (values outside FP16 normal/subnormal range flush to `0.0` or overflow to `±inf` via `__float2half`).
 - **`p12-KV` cache (`YUZURI_1CAT_P12_KV=1`)**:
-  - **SM80+ (`--dtype bfloat16`)**: Stores BF16 K/V activations bit-for-bit in 12-bit `p12` exponent+mantissa planes + per-block self-reclaiming CSR escape pool (0 quantization error against BF16 KV).
+  - **Backend & mutual exclusion**: `p12-KV` hooks `TRITON_ATTN` (`VLLM_ATTENTION_BACKEND=TRITON_ATTN`) and is mutually exclusive with `cpu_overflow_kv` (`OVERFLOW_KV_GB > 0`). `serve.sh` enables `p12-KV` automatically on SM70/SM75 when `OVERFLOW_KV_GB=0`; on SM80+ `serve.sh` uses FlashAttention-2/3 by default, and users can opt into `p12-KV` via `P12_KV=1 ./serve.sh` (which selects `TRITON_ATTN`). If `OVERFLOW_KV_GB > 0`, both `serve.sh` and the runtime hook disable `p12-KV` automatically.
+  - **SM80+ (`--dtype bfloat16`)**: Stores BF16 K/V activations bit-for-bit in 12-bit `p12` exponent+mantissa planes + per-block self-reclaiming CSR escape pool, and stages BF16 (`uint16_t`) in shared memory during decode without FP16 range clamping (0 quantization error against BF16 KV).
   - **SM70 / SM75 (`--dtype half`)**: Upstream K/V activations are FP16 (10-bit mantissa); the packer rounds them to BF16 (7-bit mantissa via round-to-nearest-even `f32_to_bf16_rn`), matching BF16 precision rather than preserving FP16's extra 3 mantissa bits.
-  - **Per-block self-reclaiming escape pool**: Each `(physical_block, kv_head)` owns a fixed escape slice (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `32` entries/block, >20× headroom over the measured 0.015% escape rate) whose cursor automatically resets whenever vLLM reuses a block (`slot % block_size == 0`) — eliminating monotonic saturation on long-running servers. Drop counters are still monitored periodically and on prefill chunks; any per-block overflow logs a warning to `stderr` (and raises `RuntimeError` if `YUZURI_1CAT_P12_KV_STRICT=1`).
+  - **Per-block self-reclaiming escape pool, CUDAGraph & MTP**: Each `(physical_block, kv_head)` owns a fixed escape slice (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `32` entries/block, >20× headroom over the measured 0.015% escape rate) whose cursor automatically resets whenever vLLM reuses a block (`slot % block_size == 0`) — eliminating monotonic saturation on long-running servers. Under full CUDAGraph decode replay, `_choose_splits` is fixed at capture time and `_check_ring_overflow` runs on eager/prefill steps; under MTP speculative decoding, overwritten rejected draft slots on non-zero offsets hold their per-block escape entries until that block is reused. Any per-block overflow logs a warning to `stderr` (and raises `RuntimeError` if `YUZURI_1CAT_P12_KV_STRICT=1`).
+- **Verification scope**: Runtime benchmarks and GPU bit-exact tests (`32/32`) are verified on **SM70 (4× Tesla V100-SXM2-16GB)**. On **`sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`**, all 4 CUDA kernels are verified to compile cleanly in GitHub Actions CI (`compile-cuda-multiarch`), while physical SM80+ runtime benchmarking has not yet been performed. GitHub Actions CPU CI also verifies the `p12` linear, `p12` MoE, and `p12-KV` bit-level pack→decode reference roundtrips (0 bit mismatches).
 - **Non-packed tensors & activations**: Follow `--dtype` (`bfloat16` on SM80+, `half` on SM70/SM75).
 
 ---
@@ -70,7 +72,7 @@ All CUDA kernels use portable standard CUDA primitives (verified to compile clea
 ## Requirements
 
 - **GPUs**: Any NVIDIA GPU (`sm_70` Volta, `sm_75` Turing, `sm_80`/`sm_86` Ampere, `sm_89` Ada, `sm_90` Hopper, `sm_120` Blackwell). `setup.sh` auto-detects `CUDA_ARCH`.
-- **Runtime**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) or compatible vLLM + CUDA Toolkit (`nvcc`).
+- **Runtime**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (tested runtime; hooks use seam/signature guards for optional upstream vLLM compatibility) + CUDA Toolkit (`nvcc`).
 - **Model**: Any unmodified Hugging Face BF16 `safetensors` checkpoint.
 
 ## Quickstart

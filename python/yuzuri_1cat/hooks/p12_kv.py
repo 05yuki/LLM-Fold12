@@ -11,6 +11,7 @@ Zero quantization error (bit-exact BF16), ~22-23.5% KV VRAM reduction (+28-31% p
 and ~2x faster SM70 FlashDecoding via GQA cooperative shared-memory decode.
 """
 import ctypes
+import inspect
 import os
 import sys
 
@@ -29,10 +30,58 @@ _LIB = None
 _DECODE_SCRATCH: dict[tuple, tuple] = {}
 _PREFILL_SCRATCH: dict[tuple, tuple] = {}
 _LOGGED = False
+_OVERFLOW_WARNED = False
+_TRITON_HOOKED = False
+
+
+def _cpu_overflow_active() -> bool:
+    for var in ("YUZURI_1CAT_CPU_OVERFLOW_GIB", "YUZURI_1CAT_CPU_OVERFLOW_KV_GB"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                if float(raw) > 0.0:
+                    return True
+            except ValueError:
+                pass
+    return False
 
 
 def _enabled() -> bool:
-    return os.environ.get("YUZURI_1CAT_P12_KV", "0") == "1"
+    global _OVERFLOW_WARNED
+    if os.environ.get("YUZURI_1CAT_P12_KV", "0") != "1":
+        return False
+    if _cpu_overflow_active():
+        if not _OVERFLOW_WARNED:
+            _OVERFLOW_WARNED = True
+            print(
+                "[yuzuri-1cat] WARNING: p12-kv is mutually exclusive with CPU overflow KV "
+                "(YUZURI_1CAT_CPU_OVERFLOW_GIB > 0); disabling p12-kv.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
+    return True
+
+
+def _explicit_attention_backend() -> str:
+    env_b = os.environ.get("VLLM_ATTENTION_BACKEND", "").strip().upper()
+    if env_b:
+        return env_b
+    argv = sys.argv
+    for i, arg in enumerate(argv):
+        if arg == "--attention-backend" and i + 1 < len(argv):
+            return argv[i + 1].strip().upper()
+        if arg.startswith("--attention-backend="):
+            return arg.split("=", 1)[1].strip().upper()
+    return ""
+
+
+def _triton_backend_allowed() -> bool:
+    """Return True only when TRITON_ATTN is selected (never shrink page_size for FA2/FA3/FlashInfer)."""
+    backend = _explicit_attention_backend()
+    if backend:
+        return backend == "TRITON_ATTN"
+    return _TRITON_HOOKED
 
 
 def packed_bytes(head_size: int) -> int:
@@ -243,7 +292,10 @@ def _hook_kv_spec(m) -> None:
         def _make_prop(orig):
             def _p12_real_page_size_bytes(self) -> int:
                 if (
-                    self.head_size in SUPPORTED_HEAD_DIMS
+                    _enabled()
+                    and _triton_backend_allowed()
+                    and _find_lib_path() is not None
+                    and self.head_size in SUPPORTED_HEAD_DIMS
                     and self.dtype in (torch.float16, torch.bfloat16)
                     and not getattr(self.kv_quant_mode, "is_nvfp4", False)
                     and not getattr(self.kv_quant_mode, "is_per_token_head", False)
@@ -257,6 +309,7 @@ def _hook_kv_spec(m) -> None:
 
 
 def _hook_triton_attn(m) -> None:
+    global _TRITON_HOOKED
     if not _enabled():
         return
     lib = _get_lib()
@@ -269,6 +322,11 @@ def _hook_triton_attn(m) -> None:
     impl_cls = getattr(m, "TritonAttentionImpl", None)
     if backend_cls is None or impl_cls is None:
         return
+    _TRITON_HOOKED = True
+    try:
+        ua_params = set(inspect.signature(m.unified_attention).parameters.keys())
+    except Exception:
+        ua_params = None
 
     # 1. Hook get_kv_cache_shape
     orig_shape = backend_cls.get_kv_cache_shape
@@ -446,7 +504,7 @@ def _hook_triton_attn(m) -> None:
             )
             remapped_bt = inv_bt.to(torch.int32).contiguous()
             descale_shape = (cu_seqlens_q.shape[0] - 1, num_kv_heads)
-            m.unified_attention(
+            ua_kwargs = dict(
                 q=query[:num_actual_tokens],
                 k=k_tmp,
                 v=v_tmp,
@@ -458,27 +516,30 @@ def _hook_triton_attn(m) -> None:
                 softmax_scale=self.scale,
                 causal=True,
                 alibi_slopes=self.alibi_slopes,
-                use_alibi_sqrt=self.use_alibi_sqrt,
+                use_alibi_sqrt=getattr(self, "use_alibi_sqrt", False),
                 window_size=self.sliding_window,
                 block_table=remapped_bt,
                 softcap=self.logits_soft_cap,
                 q_descale=None,
                 k_descale=layer._k_scale.expand(descale_shape),
                 v_descale=layer._v_scale.expand(descale_shape),
-                seq_threshold_3D=attn_metadata.seq_threshold_3D,
-                num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
-                softmax_segm_output=attn_metadata.softmax_segm_output,
-                softmax_segm_max=attn_metadata.softmax_segm_max,
-                softmax_segm_expsum=attn_metadata.softmax_segm_expsum,
-                sinks=self.sinks,
+                seq_threshold_3D=getattr(attn_metadata, "seq_threshold_3D", None),
+                num_par_softmax_segments=getattr(attn_metadata, "num_par_softmax_segments", None),
+                softmax_segm_output=getattr(attn_metadata, "softmax_segm_output", None),
+                softmax_segm_max=getattr(attn_metadata, "softmax_segm_max", None),
+                softmax_segm_expsum=getattr(attn_metadata, "softmax_segm_expsum", None),
+                sinks=getattr(self, "sinks", None),
                 output_scale=output_scale,
-                mm_prefix_range=attn_metadata.mm_prefix_range_tensor,
-                kv_quant_mode=self._kv_quant_mode,
+                mm_prefix_range=getattr(attn_metadata, "mm_prefix_range_tensor", None),
+                kv_quant_mode=getattr(self, "_kv_quant_mode", None),
                 k_scale_cache=None,
                 v_scale_cache=None,
-                chunk_lookback=self.chunk_lookback,
-                use_td=self.use_td,
+                chunk_lookback=getattr(self, "chunk_lookback", None),
+                use_td=getattr(self, "use_td", False),
             )
+            if ua_params is not None:
+                ua_kwargs = {k: v for k, v in ua_kwargs.items() if k in ua_params}
+            m.unified_attention(**ua_kwargs)
             return output
 
         return forward

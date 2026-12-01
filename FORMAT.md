@@ -90,9 +90,9 @@ D + D/2          16          meta (uint4, 16-byte aligned):
   - Each `(physical_block, kv_head)` owns a fixed slice of `esc_per_block` entries (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `32` entries = 128 B per 16-token block, ~1% KV overhead, >20× headroom over the ~0.015% real escape rate).
   - Each entry packs `(dim << 16) | raw_bf16_u16`, and `meta.y` stores the absolute offset `bh_idx * esc_per_block + local_cur` inside `esc_pool`.
   - **Automatic reclamation on block reuse**: Before packing, `p12_kv_reset_reused_blocks_kernel` resets `esc_blk_cur[pblk * num_kv_heads + h] = 0` for any token landing on slot 0 of a physical block (`flat_slot % block_size == 0`) on the same CUDA stream, so reused KV blocks reclaim their escape slice automatically with zero race during prefill and no monotonic saturation over long-running servers.
-  - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_pool`.
-  - If a single `(block, kv_head)` slice ever exceeds `esc_per_block`, dropped escapes increment `esc_drop[0]`; Python monitors `esc_drop[0]` periodically and on prefill chunks, logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
-- **Precision note**: Bit-exact for BF16 KV (`--dtype bfloat16` on SM80+); on SM70/SM75 (`--dtype half`), upstream FP16 K/V (10-bit mantissa) is rounded to BF16 (7-bit mantissa via `f32_to_bf16_rn`).
+  - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_pool` (enforced in unpack, single-query decode, and multi-query decode).
+  - If a single `(block, kv_head)` slice ever exceeds `esc_per_block`, dropped escapes increment `esc_drop[0]`; Python monitors `esc_drop[0]` periodically on eager/prefill steps (not during CUDAGraph replay), logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
+- **Precision note**: Bit-exact for BF16 KV (`--dtype bfloat16` on SM80+, staging `uint16_t` BF16 in shared memory during decode without FP16 clamping); on SM70/SM75 (`--dtype half`), upstream FP16 K/V (10-bit mantissa) is rounded to BF16 (7-bit mantissa via `f32_to_bf16_rn`). Mutually exclusive with `cpu_overflow_kv` (`OVERFLOW_KV_GB > 0`).
 
 ---
 

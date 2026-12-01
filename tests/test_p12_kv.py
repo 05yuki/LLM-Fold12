@@ -135,6 +135,149 @@ class TestP12KvLayoutCPU(unittest.TestCase):
             else:
                 os.environ["YUZURI_1CAT_P12_FUSED_ACT"] = prev_act
 
+    def test_p12_kv_disabled_when_cpu_overflow_active(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from yuzuri_1cat.hooks import p12_kv
+
+        prev_kv = os.environ.get("YUZURI_1CAT_P12_KV")
+        prev_ov = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        p12_kv._OVERFLOW_WARNED = False
+        try:
+            os.environ["YUZURI_1CAT_P12_KV"] = "1"
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "2.2"
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                self.assertFalse(p12_kv._enabled())
+            self.assertIn("mutually exclusive", buf.getvalue())
+
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "0"
+            self.assertTrue(p12_kv._enabled())
+        finally:
+            if prev_kv is None:
+                os.environ.pop("YUZURI_1CAT_P12_KV", None)
+            else:
+                os.environ["YUZURI_1CAT_P12_KV"] = prev_kv
+            if prev_ov is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = prev_ov
+
+    def test_kv_spec_skips_non_triton_backend(self):
+        import os
+        from yuzuri_1cat.hooks import p12_kv
+
+        prev_b = os.environ.get("VLLM_ATTENTION_BACKEND")
+        try:
+            os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
+            self.assertFalse(p12_kv._triton_backend_allowed())
+            os.environ["VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
+            self.assertFalse(p12_kv._triton_backend_allowed())
+            os.environ["VLLM_ATTENTION_BACKEND"] = "TRITON_ATTN"
+            self.assertTrue(p12_kv._triton_backend_allowed())
+        finally:
+            if prev_b is None:
+                os.environ.pop("VLLM_ATTENTION_BACKEND", None)
+            else:
+                os.environ["VLLM_ATTENTION_BACKEND"] = prev_b
+
+    def test_cpu_reference_p12_kv_pack_unpack_and_reclamation_bit_exact(self):
+        """Pure-CPU reference verification of p12-KV bit layout, magic guard, and per-block reclamation (CI-verified)."""
+        import struct
+
+        P12_KV_MAGIC = 0x5031324B
+        D = 128
+        B = 16
+        esc_per_block = 8
+
+        def f32_to_bf16_u16(x: float) -> int:
+            u = struct.unpack("<I", struct.pack("<f", x))[0]
+            u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFFFFFF
+            return (u >> 16) & 0xFFFF
+
+        def pack_vec(u16_vec, blk_cur, esc_pool, blk_base_off):
+            hist = [0] * 256
+            for u in u16_vec:
+                if u not in (0, 0x8000):
+                    hist[(u >> 7) & 0xFF] += 1
+            best_cov, best_base = -1, 112
+            for b in range(242):
+                cov = sum(hist[b : b + 15])
+                if cov > best_cov:
+                    best_cov, best_base = cov, b
+            sm = bytearray(D)
+            ex = bytearray(D // 2)
+            escapes = []
+            for i in range(0, D, 2):
+                u0, u1 = u16_vec[i], u16_vec[i + 1]
+                nz0, nz1 = u0 not in (0, 0x8000), u1 not in (0, 0x8000)
+                e0, e1 = (u0 >> 7) & 0xFF, (u1 >> 7) & 0xFF
+                c0 = (e0 - best_base) if (nz0 and best_base <= e0 <= best_base + 14) else 15
+                c1 = (e1 - best_base) if (nz1 and best_base <= e1 <= best_base + 14) else 15
+                sm[i] = 0 if c0 == 15 else (((u0 >> 8) & 0x80) | (u0 & 0x7F))
+                sm[i + 1] = 0 if c1 == 15 else (((u1 >> 8) & 0x80) | (u1 & 0x7F))
+                ex[i >> 1] = c0 | (c1 << 4)
+                if nz0 and c0 == 15:
+                    escapes.append((i << 16) | u0)
+                if nz1 and c1 == 15:
+                    escapes.append(((i + 1) << 16) | u1)
+            esc_off = 0
+            esc_cnt = 0
+            if escapes:
+                if blk_cur[0] + len(escapes) <= esc_per_block:
+                    esc_off = blk_base_off + blk_cur[0]
+                    for j, entry in enumerate(escapes):
+                        esc_pool[esc_off + j] = entry
+                    blk_cur[0] += len(escapes)
+                    esc_cnt = len(escapes)
+                else:
+                    raise AssertionError("unexpected per-block escape overflow")
+            return (bytes(sm), bytes(ex), (best_base, esc_off, esc_cnt, P12_KV_MAGIC))
+
+        def unpack_vec(rec, esc_pool):
+            sm, ex, (base, esc_off, esc_cnt, magic) = rec
+            if magic != P12_KV_MAGIC:
+                return [0] * D
+            out = [0] * D
+            for i in range(0, D, 2):
+                eb = ex[i >> 1]
+                for k, c in ((0, eb & 0xF), (1, (eb >> 4) & 0xF)):
+                    if c != 15:
+                        b = sm[i + k]
+                        out[i + k] = ((b & 0x80) << 8) | ((base + c) << 7) | (b & 0x7F)
+            for j in range(esc_cnt):
+                entry = esc_pool[esc_off + j]
+                out[entry >> 16] = entry & 0xFFFF
+            return out
+
+        # Verify 0xFF unwritten garbage decodes to 0.0 via P12_KV_MAGIC guard
+        self.assertEqual(unpack_vec((bytes([0xFF] * D), bytes([0xFF] * (D // 2)), (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)), []), [0] * D)
+
+        # Verify 50 consecutive block reuses with outliers reclaim per-block slice with 0 bit mismatches
+        esc_pool = [0] * esc_per_block
+        blk_cur = [0]
+        records = [None] * B
+        last_vecs = None
+        for it in range(50):
+            vecs = [[f32_to_bf16_u16(1.0 + 0.01 * ((s + d) % 17)) for d in range(D)] for s in range(B)]
+            vecs[0][0] = 0x8000  # -0.0 -> +0.0
+            vecs[0][1] = f32_to_bf16_u16(1e-20)
+            vecs[3][7] = f32_to_bf16_u16(-1e4)
+            vecs[15][127] = f32_to_bf16_u16(1e8 + it * 1e6)
+            for slot in range(B):
+                if slot % B == 0:
+                    blk_cur[0] = 0
+                records[slot] = pack_vec(vecs[slot], blk_cur, esc_pool, 0)
+            last_vecs = vecs
+
+        mismatches = 0
+        for slot in range(B):
+            got = unpack_vec(records[slot], esc_pool)
+            exp = [0 if u == 0x8000 else u for u in last_vecs[slot]]
+            mismatches += sum(1 for a, b in zip(got, exp) if a != b)
+        self.assertEqual(mismatches, 0)
+
 
 _CUDA_OK, _CUDA_REASON = _cuda_ready()
 
@@ -401,6 +544,66 @@ class TestP12KvProductionCUDA(unittest.TestCase):
         orig_i32 = last_k.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
         got_i32 = k_unp.reshape(B, H_kv, D).cpu().view(torch.int16).to(torch.int32) & 0xFFFF
         self.assertEqual(int((orig_i32 != got_i32).sum().item()), 0)
+
+    def test_bf16_decode_preserves_out_of_fp16_range_and_mq_magic_guard(self):
+        """IO_BF16=1 decode stages BF16 in smem without FP16 clamping (1e5 / 1e-12 survive), and q_len=4 guards 0xFF slots."""
+        torch = self.torch
+        p12_kv = self.p12_kv
+        dev = self.dev
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+        D, B, H_q, H_kv, q_len = 128, 16, 4, 1, 4
+        pe = p12_kv.packed_elems(D)
+        kv_cache = torch.full((2, 2, B, H_kv, pe * 2), 0xFF, dtype=torch.uint8, device=dev).view(torch.float16)
+        k_cache, v_cache = kv_cache.unbind(1)
+        elem_b = k_cache.element_size()
+        esc_per_block = 32
+        cap = 2 * H_kv * esc_per_block
+        k_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+        k_cur = torch.zeros(2 * H_kv, dtype=torch.int32, device=dev)
+        k_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+        v_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+        v_cur = torch.zeros(2 * H_kv, dtype=torch.int32, device=dev)
+        v_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        # Pack only block 0 (16 tokens) with V containing 1e5 (exceeds FP16 max 65504!)
+        K_bf = torch.zeros((B, H_kv, D), dtype=torch.bfloat16, device=dev)
+        V_bf = torch.zeros((B, H_kv, D), dtype=torch.bfloat16, device=dev)
+        K_bf[:, 0, 0] = 1.0
+        V_bf[:, 0, 0] = 100000.0  # > FP16 max 65504; must NOT overflow to inf in IO_BF16=1 smem!
+        V_bf[:, 0, 1] = 1e-12     # < FP16 min subnormal; must NOT flush to 0.0!
+        slots = torch.arange(B, dtype=torch.int64, device=dev)
+        self.lib.p12_kv_pack_inline(
+            K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slots.data_ptr(),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), k_cur.data_ptr(), k_drop.data_ptr(), esc_per_block, B, B, H_kv, D, 1, stream,
+        )
+        self.lib.p12_kv_pack_inline(
+            V_bf.data_ptr(), V_bf.stride(0), V_bf.stride(1), slots.data_ptr(),
+            v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b,
+            v_pool.data_ptr(), v_cur.data_ptr(), v_drop.data_ptr(), esc_per_block, B, B, H_kv, D, 1, stream,
+        )
+
+        # Include unwritten 0xFF block 1 in block_table for q_len=4 multi-query decode
+        Q = torch.zeros((q_len, H_q, D), dtype=torch.bfloat16, device=dev)
+        Q[:, :, 0] = 1.0
+        out = torch.empty_like(Q)
+        bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+        sl = torch.tensor([B + 4], dtype=torch.int32, device=dev)
+        splits = 2
+        po, pm, ps = p12_kv._get_decode_scratch(dev, q_len, H_q, splits, D)
+        self.lib.p12_kv_decode_coop_inline_launch(
+            Q.data_ptr(), Q.stride(0), Q.stride(1),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b, k_pool.data_ptr(),
+            v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b, v_pool.data_ptr(), cap,
+            bt.data_ptr(), sl.data_ptr(), po.data_ptr(), pm.data_ptr(), ps.data_ptr(),
+            out.data_ptr(), out.stride(0), out.stride(1),
+            1, q_len, H_q, H_kv, D, B, bt.stride(0), splits, 0, 1.0 / math.sqrt(D), 0.0, 1, stream,
+        )
+        torch.cuda.synchronize(dev)
+        self.assertTrue(torch.isfinite(out).all().item())
+        self.assertGreater(float(out[0, 0, 0].float().item()), 70000.0)
+        self.assertGreater(float(out[0, 0, 1].float().item()), 1e-13)
 
 
 if __name__ == "__main__":
