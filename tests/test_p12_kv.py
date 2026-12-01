@@ -367,6 +367,9 @@ class TestP12KvLayoutCPU(unittest.TestCase):
             # Must be the exact same underlying k_pool/v_pool tensors (not a fresh uninitialized allocation!)
             self.assertIs(donor_rings[0], shared_rings[0])
             self.assertIs(donor_rings[3], shared_rings[3])
+            # Mid-run resize on the same backing kv_cache must raise instead of silently invalidating live metas
+            with self.assertRaises(RuntimeError):
+                p12_kv._ensure_layer_rings(donor_impl, kv.device, B * 2, Hkv, cache_key=key)
         finally:
             p12_kv._KV_CACHE_POOLS.pop(key, None)
 

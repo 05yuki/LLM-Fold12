@@ -492,6 +492,7 @@ __global__ void p12_kv_decode_coop_inline_stage1_kernel(
                 #pragma unroll
                 for (int i = 0; i < EPT; ++i) sk_out[i] = (uint16_t)0;
             } else if (km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
+                __syncwarp();
                 for (uint32_t ei = lane; ei < km.z; ei += 32) {
                     uint32_t entry = __ldg(k_esc_ring + km.y + ei);
                     uint32_t dim = entry >> 16;
@@ -542,6 +543,7 @@ __global__ void p12_kv_decode_coop_inline_stage1_kernel(
                 #pragma unroll
                 for (int i = 0; i < EPT; ++i) sv_out[i] = (uint16_t)0;
             } else if (vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
+                __syncwarp();
                 for (uint32_t ei = lane; ei < vm.z; ei += 32) {
                     uint32_t entry = __ldg(v_esc_ring + vm.y + ei);
                     uint32_t dim = entry >> 16;
@@ -802,6 +804,7 @@ __global__ void p12_kv_decode_mq_stage1_kernel(
                     #pragma unroll
                     for (int i = 0; i < EPT; ++i) sk_out[i] = (uint16_t)0;
                 } else if (km.z > 0u && km.y <= ring_cap && km.z <= ring_cap - km.y) {
+                    __syncwarp();
                     for (uint32_t ei = lane; ei < km.z; ei += 32) {
                         uint32_t entry = __ldg(k_esc_ring + km.y + ei);
                         uint32_t dim = entry >> 16;
@@ -853,6 +856,7 @@ __global__ void p12_kv_decode_mq_stage1_kernel(
                     #pragma unroll
                     for (int i = 0; i < EPT; ++i) sv_out[i] = (uint16_t)0;
                 } else if (vm.z > 0u && vm.y <= ring_cap && vm.z <= ring_cap - vm.y) {
+                    __syncwarp();
                     for (uint32_t ei = lane; ei < vm.z; ei += 32) {
                         uint32_t entry = __ldg(v_esc_ring + vm.y + ei);
                         uint32_t dim = entry >> 16;

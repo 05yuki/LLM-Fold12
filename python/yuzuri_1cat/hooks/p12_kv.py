@@ -202,7 +202,14 @@ def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int, cache_
     total_bh = max(1, int(num_blocks) * int(num_kv_heads))
     pool_cap = total_bh * esc_per_block
     rings = _KV_CACHE_POOLS.get(cache_key) if cache_key is not None else getattr(impl, "_p12_kv_rings", None)
-    if rings is not None and rings[6] >= pool_cap and rings[7] == esc_per_block:
+    if rings is not None:
+        if rings[6] < pool_cap or rings[7] != esc_per_block:
+            raise RuntimeError(
+                f"[yuzuri-1cat] p12-kv escape pool cannot be resized mid-run "
+                f"(existing cap={rings[6]}, esc_per_block={rings[7]}; "
+                f"requested cap={pool_cap}, esc_per_block={esc_per_block}) "
+                f"because live KV blocks hold escape offsets into the existing pool."
+            )
         impl._p12_kv_rings = rings
         return rings
     k_pool = torch.empty(pool_cap, dtype=torch.int32, device=device)
