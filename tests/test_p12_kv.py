@@ -28,6 +28,57 @@ class TestP12KvLayoutCPU(unittest.TestCase):
             self.assertEqual(pe * 2, pb)
             self.assertLess(pb, D * 2)
 
+    def test_escape_ring_overflow_warns_and_strict_raises(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from yuzuri_1cat.hooks import p12_kv
+
+        class _FakeCur:
+            def __init__(self, used, dropped):
+                self._v = [used, dropped]
+
+            def __getitem__(self, idx):
+                v = self._v[idx]
+                return type("_Scalar", (), {"item": lambda self: v})()
+
+            def tolist(self):
+                return list(self._v)
+
+        impl = type("_Impl", (), {})()
+        k_cur = _FakeCur(65536, 3)
+        v_cur = _FakeCur(120, 0)
+        impl._p12_kv_rings = (None, k_cur, None, v_cur, 65536)
+        stats = p12_kv.get_escape_ring_stats(impl)
+        self.assertEqual(stats["k_dropped"], 3)
+
+        buf = io.StringIO()
+        prev = os.environ.get("YUZURI_1CAT_P12_KV_STRICT")
+        try:
+            os.environ["YUZURI_1CAT_P12_KV_STRICT"] = "0"
+            with redirect_stderr(buf):
+                p12_kv._check_ring_overflow(impl, k_cur, v_cur, 65536, num_tokens=128)
+            self.assertIn("WARNING: p12-kv escape ring overflowed", buf.getvalue())
+
+            os.environ["YUZURI_1CAT_P12_KV_STRICT"] = "1"
+            k_cur._v[1] = 5
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    p12_kv._check_ring_overflow(impl, k_cur, v_cur, 65536, num_tokens=128)
+        finally:
+            if prev is None:
+                os.environ.pop("YUZURI_1CAT_P12_KV_STRICT", None)
+            else:
+                os.environ["YUZURI_1CAT_P12_KV_STRICT"] = prev
+
+    def test_swiglu_hook_checks_bias_guard(self):
+        import inspect
+        from yuzuri_1cat.hooks import p12_linear
+
+        src = inspect.getsource(p12_linear._make_swiglu_mlp_hook)
+        self.assertIn('getattr(gup, "bias", None) is None', src)
+        self.assertFalse(hasattr(p12_linear, "_hook_qwen_mlp"))
+
 
 _CUDA_OK, _CUDA_REASON = _cuda_ready()
 

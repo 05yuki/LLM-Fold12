@@ -7,7 +7,7 @@ Point `MODEL=` at **any unmodified Hugging Face BF16 `safetensors` checkpoint** 
 - **SM80+ (Ampere / Ada / Hopper / Blackwell — A100, RTX 30/40/50, L40S, H100)**: Runs natively in **`--dtype bfloat16`** with BF16 I/O decode (`gemv_p12_bf16`, `gemv_p12_bf16_act_m`, `p12_moe_fwd_bf16`) and bit-exact BF16 unpack (`unpack_bf16_u16`, `p12_moe_unpack_range_bf16`) into BF16 Tensor Core cuBLAS — **zero FP16 conversion on both decode and prefill**, alongside vLLM's default FlashAttention-2/3.
 - **SM70 / SM75 (Volta / Turing — V100, T4, RTX 20)**: Runs in **`--dtype half`** with exact BF16 → FP32 decode GEMV/MoE kernels plus native SM70 FlashDecoding (`float16` & `fp8_e5m2`), blocked cuBLAS FP16 GEMM prefill, and dynamic SM-count split-K scaling.
 
-Even models that **physically exceed total GPU VRAM in raw BF16** (such as **Qwen3.5-35B-A3B at 67.0 GB BF16 on 64 GB 4× V100-16GB**) fit cleanly with >120K pure-GPU `float16` KV cache and run at **139.5 tok/s** decode / **1,305 tok/s** cold prefill.
+Even models that **physically exceed total GPU VRAM in raw BF16** (such as **Qwen3.5-35B-A3B at 67.0 GB BF16 on 64 GB 4× V100-16GB**) fit cleanly with **209K** pure-GPU `p12-KV` cache and run at **125–139 tok/s** decode / **1,394 tok/s** cold prefill.
 
 ---
 
@@ -43,7 +43,11 @@ For multi-token verification (`q_len > 1`, such as MTP3 or speculative decoding)
 - **Decode path (`M <= 12` linear, `M <= 16` MoE, all GPUs)**: `decode_p12` reconstructs every packed BF16 weight bit identically into FP32 in registers and accumulates in FP32. Supports both FP16 (`--dtype half`) and native BF16 (`--dtype bfloat16`) I/O.
 - **Prefill path (`M > 12` linear, `M > 16` MoE)**:
   - **SM80+ (`--dtype bfloat16`)**: Unpacks bit-exact BF16 weights (`unpack_bf16_u16` / `p12_moe_unpack_range_bf16`) directly into BF16 scratch for BF16 Tensor Core cuBLAS — **zero FP16 conversion on prefill as well**.
-  - **SM70 / SM75 (`--dtype half`)**: Unpacks into FP16 scratch (≤ 24 MB for MoE via `p12_moe_unpack_range_h16` + `torch.bmm`) for FP16 Tensor Core cuBLAS (values outside FP16 normal/subnormal range flush/clamp during prefill).
+  - **SM70 / SM75 (`--dtype half`)**: Unpacks into FP16 scratch (≤ 24 MB for MoE via `p12_moe_unpack_range_h16` + `torch.bmm`) for FP16 Tensor Core cuBLAS (values outside FP16 normal/subnormal range flush to `0.0` or overflow to `±inf` via `__float2half`).
+- **`p12-KV` cache (`YUZURI_1CAT_P12_KV=1`)**:
+  - **SM80+ (`--dtype bfloat16`)**: Stores BF16 K/V activations bit-for-bit in 12-bit `p12` exponent+mantissa planes + per-layer CSR escape ring (0 quantization error against BF16 KV).
+  - **SM70 / SM75 (`--dtype half`)**: Upstream K/V activations are FP16 (10-bit mantissa); the packer rounds them to BF16 (7-bit mantissa via round-to-nearest-even `f32_to_bf16_rn`), matching BF16 precision rather than preserving FP16's extra 3 mantissa bits.
+  - **Escape ring capacity**: Each layer allocates a per-layer escape ring (`YUZURI_1CAT_P12_KV_RING_CAP`, default `65536` entries ≈ 1.7M tokens/layer at the measured 0.015% escape rate). Drop counters are checked periodically and on prefill chunks; any overflow logs a warning to `stderr` (and raises `RuntimeError` if `YUZURI_1CAT_P12_KV_STRICT=1`).
 - **Non-packed tensors & activations**: Follow `--dtype` (`bfloat16` on SM80+, `half` on SM70/SM75).
 
 ---

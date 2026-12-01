@@ -12,6 +12,7 @@ and ~2x faster SM70 FlashDecoding via GQA cooperative shared-memory decode.
 """
 import ctypes
 import os
+import sys
 
 from yuzuri_1cat import _features, _finder, _seam
 
@@ -139,7 +140,50 @@ def _ensure_layer_rings(impl, device):
     v_cur = torch.zeros(2, dtype=torch.int32, device=device)
     rings = (k_ring, k_cur, v_ring, v_cur, cap)
     impl._p12_kv_rings = rings
+    impl._p12_kv_pack_calls = 0
+    impl._p12_kv_last_dropped = 0
     return rings
+
+
+def get_escape_ring_stats(impl) -> dict[str, int]:
+    """Return (k_used, k_dropped, v_used, v_dropped, cap) for a layer's p12-KV escape rings."""
+    rings = getattr(impl, "_p12_kv_rings", None)
+    if rings is None:
+        return {"k_used": 0, "k_dropped": 0, "v_used": 0, "v_dropped": 0, "cap": 0}
+    _, k_cur, _, v_cur, cap = rings
+    kc = k_cur.tolist()
+    vc = v_cur.tolist()
+    return {
+        "k_used": int(kc[0]),
+        "k_dropped": int(kc[1]),
+        "v_used": int(vc[0]),
+        "v_dropped": int(vc[1]),
+        "cap": int(cap),
+    }
+
+
+def _check_ring_overflow(impl, k_cur, v_cur, cap: int, num_tokens: int) -> None:
+    """Check GPU drop counters periodically (or on prefill chunks) so ring overflow is never silent."""
+    calls = getattr(impl, "_p12_kv_pack_calls", 0) + 1
+    impl._p12_kv_pack_calls = calls
+    if num_tokens < 64 and (calls & 255) != 0:
+        return
+    k_drop = int(k_cur[1].item())
+    v_drop = int(v_cur[1].item())
+    total_drop = k_drop + v_drop
+    if total_drop <= 0:
+        return
+    prev = getattr(impl, "_p12_kv_last_dropped", 0)
+    if total_drop > prev:
+        impl._p12_kv_last_dropped = total_drop
+        msg = (
+            f"[yuzuri-1cat] WARNING: p12-kv escape ring overflowed "
+            f"(k_dropped={k_drop}, v_dropped={v_drop}, cap={cap}). "
+            f"Dropped outlier dims read as 0.0; increase YUZURI_1CAT_P12_KV_RING_CAP."
+        )
+        print(msg, file=sys.stderr, flush=True)
+        if os.environ.get("YUZURI_1CAT_P12_KV_STRICT", "0") == "1":
+            raise RuntimeError(msg)
 
 
 def _get_decode_scratch(device, num_q_rows: int, num_q_heads: int, num_splits: int, head_dim: int):
@@ -276,6 +320,7 @@ def _hook_triton_attn(m) -> None:
                     v_ring.data_ptr(), v_cur.data_ptr(), cap,
                     num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
                 )
+                _check_ring_overflow(self, k_cur, v_cur, cap, int(num_tokens))
                 return
             return orig(self, layer, key, value, kv_cache, slot_mapping)
 

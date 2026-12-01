@@ -963,48 +963,6 @@ def _hook_lm_head(m) -> None:
     _seam.wrap(cls, "apply", ["self", "layer", "x", "..."], _make_apply)
 
 
-def _hook_qwen_mlp(m) -> None:
-    cls = getattr(m, "Qwen2MoeMLP", None)
-    if cls is None:
-        return
-    if not _enabled() or os.environ.get("YUZURI_1CAT_P12_FUSED_ACT", "1") != "1":
-        _seam.check(cls, "forward", ["self", "x"])
-        return
-
-    import torch
-
-    _ensure_custom_op()
-
-    def _make_forward(orig):
-        def forward(self, x):
-            gup = self.gate_up_proj
-            if (
-                getattr(self, "expert_gate", None) is None
-                and hasattr(gup, "_p12_lut_lo")
-                and getattr(gup, "bias", None) is None
-                and type(self.act_fn).__name__ == "SiluAndMul"
-            ):
-                x = torch.ops.p12.gate_up_act(
-                    x,
-                    gup.p12_sm,
-                    gup.p12_ex,
-                    gup.p12_rowptr,
-                    gup.p12_ecol,
-                    gup.p12_ev,
-                    gup._p12_rows,
-                    gup._p12_lut_lo,
-                    gup._p12_lut_hi,
-                    1,
-                )
-                x, _ = self.down_proj(x)
-                return x
-            return orig(self, x)
-
-        return forward
-
-    _seam.wrap(cls, "forward", ["self", "x"], _make_forward)
-
-
 def _make_swiglu_mlp_hook(cls_name: str):
     def _hook_mlp(m) -> None:
         cls = getattr(m, cls_name, None)
@@ -1025,6 +983,7 @@ def _make_swiglu_mlp_hook(cls_name: str):
                     gup is not None
                     and getattr(self, "expert_gate", None) is None
                     and hasattr(gup, "_p12_lut_lo")
+                    and getattr(gup, "bias", None) is None
                     and (gup._p12_rows & 1) == 0
                     and type(getattr(self, "act_fn", None)).__name__ == "SiluAndMul"
                 ):
@@ -1037,7 +996,7 @@ def _make_swiglu_mlp_hook(cls_name: str):
                         gup.p12_ev,
                         gup._p12_rows,
                         gup._p12_lut_lo,
-                    gup._p12_lut_hi,
+                        gup._p12_lut_hi,
                         1,
                     )
                     x, _ = self.down_proj(x)

@@ -1,4 +1,4 @@
-"""Built-in runtime hooks for v100-p12-bf16 (model-agnostic SM70 BF16 runtime)."""
+"""Built-in runtime hooks for LLM-Fold12 (model-agnostic & GPU-agnostic p12 runtime)."""
 from yuzuri_1cat.hooks import (  # noqa: F401
     cpu_overflow_kv,
     gemma4_config_compat,

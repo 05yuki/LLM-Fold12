@@ -1,0 +1,22 @@
+name: CPU Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Run unit tests
+        run: PYTHONPATH=python python3 -m unittest discover -s tests -v
+      - name: Check shell script syntax
+        run: bash -n setup.sh && bash -n serve.sh
