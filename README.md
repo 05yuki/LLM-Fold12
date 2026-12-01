@@ -1,8 +1,8 @@
 # LLM-Fold12
 
-**Bit-exact 12-bit BF16 (`p12`) linear & MoE weights + 12-bit BF16-precision KV cache (`p12-KV`) for unmodified Hugging Face BF16 checkpoints.**
+**12-bit BF16 (`p12`) linear & MoE weights + 12-bit BF16-precision KV cache (`p12-KV`) for unmodified Hugging Face BF16 checkpoints.**
 
-Point `MODEL=` at any unmodified Hugging Face BF16 `safetensors` checkpoint (Dense, Hybrid, or MoE) to cut weight VRAM by ~25% with **0 weight bit mismatches** and zero offline conversion.
+Point `MODEL=` at any unmodified Hugging Face BF16 `safetensors` checkpoint (Dense, Hybrid, or MoE) to cut weight VRAM by ~25% with zero offline conversion. Weight storage (all GPUs), decode (`M <= 12` linear / `M <= 16` MoE), and SM80+ prefill are **bit-exact BF16 (`0` weight bit mismatches)**; on SM70/SM75 (`--dtype half`), prefill (`M > 12` / `M > 16`) unpacks weights to FP16 for cuBLAS Tensor Cores.
 
 - **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM).
 - **Kernel & seam unit-tested (end-to-end serving not yet run)**: **RTX 5070 Ti (`sm_120` Blackwell, CUDA 13.1, `37/37 PASS`)** and **upstream `vllm` `main` (`55298a8`)** via seam & 4D KV layout unit tests; `sm_75`–`sm_90` compile-verified in CI.
@@ -37,20 +37,24 @@ python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --lengt
 | Model | Architecture | Raw BF16 | Stock 1Cat-vLLM (FP16, same 4× V100) | LLM-Fold12 Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---|---:|---:|---:|---|
 | **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | **67.0 GB** *(>64 GB)* | **OOM** *(exceeds 64 GB VRAM)* | **12.45 GiB** | **209K** `p12-KV` (100% GPU) | **125–139 tok/s** (no MTP) | 13K: `1,394` / `127.0` PASS · 42K: `1,350` / `108.0` PASS · 97.5K: `1,181` / `87.9` PASS |
-| **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` *(BF16→FP16 overflow, PPL `498,795`)* | **9.92 GiB** | **469K–472K** `p12-KV` (100% GPU) | **155.8 tok/s** (no MTP) | 12K: `2,635` / `140.5` PASS · 40K: `2,504` / `142.3` PASS · 93.7K: `2,119` / `147.5` PASS |
+| **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` *(default `torch.compile` collapses; `--enforce-eager` works, PPL `15.12`)* | **9.92 GiB** | **469K–472K** `p12-KV` (100% GPU) | **155.8 tok/s** (no MTP) | 12K: `2,635` / `140.5` PASS · 40K: `2,504` / `142.3` PASS · 93.7K: `2,119` / `147.5` PASS |
 | **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | **OOM** *(62.1 GB raw > usable VRAM)* | **11.76 GiB** | **114K–125K** `p12-KV` (100% GPU) | **42.1–51.8 tok/s** (no MTP) | 12K: `1,372` / `39.5` PASS · 40K: `1,436` / `37.2` PASS · 79.3K: `1,131` / `34.9` PASS |
 | **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | **OOM** *(loads `14.51 GiB/GPU`, CUDA OOM at profile)* | **11.05 GiB** | **202K** `p12-KV` (100% GPU) | **72.6 tok/s** (built-in MTP3) | 13K: `2,537` / `97.9` PASS · 42K: `1,912` / `89.5` PASS · 82.5K: `1,415` / `67.4` PASS |
 
 ### Why Bit-Exact BF16 Weights Instead of 4-Bit Quantization?
 
-On 4× V100, 4-bit quantized paths such as NVFP4 + DFlash2 in 1Cat-vLLM reach ~260 tok/s on Qwen3.8-27B by cutting weight bandwidth 4×, at the cost of offline quantization/calibration, reduced weight precision, and maintaining a matched draft model. **LLM-Fold12 targets the opposite point on the Pareto frontier**: serving **exact, unmodified Hugging Face BF16 weights** (`0` weight bit mismatches) directly from `safetensors` on day 0 with zero offline conversion and zero calibration data — for workloads sensitive to weight quantization and for BF16 models that physically exceed 64 GB raw VRAM.
+On 4× V100, 4-bit quantized paths such as NVFP4 + DFlash2 in 1Cat-vLLM reach ~260 tok/s on Qwen3.8-27B by cutting weight bandwidth 4×, at the cost of offline quantization/calibration, reduced weight precision, and maintaining a matched draft model. **LLM-Fold12 targets the opposite point on the Pareto frontier**: serving **unmodified Hugging Face BF16 weights** (`0` weight bit mismatches in storage, decode, and SM80+ prefill; SM70/SM75 prefill unpacks to FP16 for cuBLAS) directly from `safetensors` on day 0 with zero offline conversion and zero calibration data — for workloads sensitive to weight quantization and for BF16 models that physically exceed 64 GB raw VRAM.
 
-### Quality Check (`Gemma 4 26B-A4B-it`, 228-Token Technical Prompt)
+### Quality Check (`Gemma 4 26B-A4B-it`, Chat-Templated 214-Token Technical Response)
 
-- **HF Transformers BF16 CPU reference** (`dual-epyc`, no vLLM/FP16/`p12`): **`PPL = 100.24`** (`nll = 4.6076`; raw non-chat-templated prompt on an `-it` model).
-- **Stock 1Cat-vLLM raw FP16 (`--dtype half`, 4× V100)**: **`PPL = 498,795`** (output collapsed due to BF16→FP16 weight overflow).
-- **LLM-Fold12 `p12` weights + FP16 KV (`P12_KV=0`, 4× V100)**: **`PPL = 96.97`** (`370K` KV, `94.0 tok/s` 3-run median) — closely tracks the BF16 CPU reference.
-- **LLM-Fold12 `p12` weights + `p12-KV` (`P12_KV=1`, 4× V100)**: **`PPL = 61.81`** (`472K` KV at `UTIL=0.92`, `101.2 tok/s` 3-run median). On SM70 `--dtype half`, `p12-KV` rounds 10-bit FP16 K/V to 7-bit BF16, which causes measurable logprob drift vs FP16 KV; set `P12_KV=0` on V100 if you require strict FP16 KV parity.
+Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|thought>\n<thought|>...`) across HF Transformers BF16 CPU reference and 4× V100 (`--dtype half`):
+
+- **HF Transformers BF16 CPU reference** (`dual-epyc`, no vLLM/FP16/`p12`): **`PPL = 15.12`** (`nll = 2.7157`).
+- **Stock 1Cat-vLLM FP16 (`--enforce-eager`, 4× V100)**: **`PPL = 15.12`** (`nll = 2.7160`) — FP16 weights do not collapse in eager mode. With stock default `torch.compile` enabled on SM70 (no `LLM-Fold12`), output collapses (`PPL = 21.7M` on this prompt / `525K` on raw text).
+- **LLM-Fold12 `p12` weights + FP16 KV (`P12_KV=0`, eager, 4× V100)**: **`PPL = 15.00`** (`nll = 2.7078`).
+- **LLM-Fold12 `p12` weights + `p12-KV` (`P12_KV=1`, eager, 4× V100)**: **`PPL = 14.90`** (`nll = 2.7015`; per-token logprob diff vs `P12_KV=0`: `mean = +0.0063`, `mean_abs = 0.0696`, `max_abs = 0.6542`). In-serving KV round-trip across all 30 layers measured `max_abs(unpacked - bf16_rounded) = 0.0` and `drops = 0`.
+- **LLM-Fold12 default `serve.sh` config (`P12_KV=1`, `torch.compile` ON, `131K` ctx, `UTIL=0.92` — same config as the `155.8 tok/s` / `469K–472K` KV table row)**: **`PPL = 14.63`** (`nll = 2.6829`).
+- *Note on raw non-templated prompts on `-it` models*: feeding raw text without `<|turn>user` pushes token logprobs into the `-20..-31` OOD tail where the 128-expert MoE router is chaotically bimodal (`~60` vs `~100`, reproducible even by 1-line `key.bfloat16().half(), value.bfloat16().half()` with `P12_KV=0`). Set `P12_KV=0` on V100 if you require strict 10-bit FP16 KV parity instead of 7-bit BF16 KV.
 
 ### Kernel Benchmarks: V100 (`sm_70`) & RTX 5070 Ti (`sm_120`, Kernel-Only)
 
