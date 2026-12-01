@@ -1,4 +1,4 @@
-name: CPU Unit Tests
+name: CI
 
 on:
   push:
@@ -16,7 +16,26 @@ jobs:
           python-version: "3.12"
       - name: Install CPU PyTorch
         run: pip install --index-url https://download.pytorch.org/whl/cpu torch
-      - name: Run unit tests
+      - name: Run CPU unit tests
         run: PYTHONPATH=python python3 -m unittest discover -s tests -v
       - name: Check shell script syntax
         run: bash -n setup.sh && bash -n serve.sh
+
+  compile-cuda-multiarch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA Toolkit (nvcc)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.8.0"
+          sub-packages: '["nvcc", "cudart"]'
+      - name: Compile all 4 CUDA kernels across sm_70..sm_120
+        run: |
+          set -euo pipefail
+          for arch in sm_70 sm_75 sm_80 sm_89 sm_90 sm_120; do
+            echo "=== Compiling for ${arch} ==="
+            for src in csrc/p12_v2.cu csrc/p12_moe.cu csrc/p12_kv.cu csrc/sm70_fp8_decode.cu; do
+              nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC "$src" -o "/tmp/$(basename "$src" .cu)_${arch}.so"
+            done
+          done

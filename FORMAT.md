@@ -1,0 +1,105 @@
+# LLM-Fold12 (`p12` / `p12-KV`) Bit-Level Format Specification
+
+This document specifies the exact bit layouts implemented by `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_kv.cu`, and `csrc/sm70_fp8_decode.cu`.
+
+---
+
+## 1. BF16 Bit Layout Recap
+
+Every IEEE-754 `bfloat16` value occupies 16 bits (`uint16_t b`):
+
+```text
+Bit:    15   14 13 12 11 10  9  8    7  6  5  4  3  2  1  0
+      +----+-----------------------+------------------------+
+      |  S |     E (8-bit exp)     |    M (7-bit mantissa)  |
+      +----+-----------------------+------------------------+
+```
+
+In trained LLM BF16 weights and KV activations, the 8-bit exponent `E` has ~2.6 bits of entropy: 99.97–99.985% of all elements fall within just **15 distinct non-zero exponent values**, while `S` and `M` are nearly uniform and incompressible.
+
+---
+
+## 2. `p12` Weight Format (Top-15 Exponent LUT + CSR Escapes)
+
+Used by `p12_linear` (`csrc/p12_v2.cu`) and `p12_moe` (`csrc/p12_moe.cu`).
+
+### Per-Tensor Planes (`[rows, cols]`, `cols % 16 == 0`)
+
+1. **`sm` (`uint8_t[rows, cols]`)** — 1 byte per element:
+   ```text
+   Bit:    7    6  5  4  3  2  1  0
+         +----+---------------------+
+         |  S |   M (7-bit mant.)   |
+         +----+---------------------+
+   sm = ((b >> 8) & 0x80) | (b & 0x7F)
+   ```
+2. **`ex` (`uint8_t[rows, cols / 2]`)** — 4 bits per element (two elements packed per byte):
+   ```text
+   Bit:    7  6  5  4    3  2  1  0
+         +------------+------------+
+         |  c_{2i+1}  |   c_{2i}   |   (each 4-bit code in 0..15)
+         +------------+------------+
+   ```
+   - `code in 0..14`: index into the per-tensor (or per-expert) 16-byte exponent lookup table `exp_lut[16]`.
+   - `code == 15`: **zero (`+0.0`) or CSR escape**.
+3. **`exp_lut[16]` (`uint8_t[16]`, passed as two `uint64_t` registers `lut_lo, lut_hi`)**:
+   - Entries `0..14` store the 15 most frequent non-zero BF16 exponents (`1..254`) in the tensor/expert.
+   - Entry `15` is always `0x00` (so `code == 15` decodes directly to `0.0f` in the dense main loop).
+   - Non-contiguous LUT slots absorb bimodal distributions (such as dead rows at BF16 `exp = 3` in Qwen3.5-35B-A3B) in a single slot without inflating escapes.
+4. **CSR Escape Table (`rowptr[rows + 1]`, `ecol[nnz]`, `ev[nnz]`)**:
+   - Stores exact raw `uint16_t` BF16 bits for any non-zero element whose exponent is not in `exp_lut[0..14]` (typically 0.01–0.03% of elements).
+   - `-0.0` (`0x8000`) is normalized to `+0.0` (`0x0000`) during packing.
+
+### 3-Instruction Register Decode (per element)
+
+```c
+uint32_t e = (code < 8) ? ((lut_lo >> (code * 8)) & 0xFFu)
+                        : ((lut_hi >> ((code - 8) * 8)) & 0xFFu);
+uint32_t f32_bits = (code == 15u) ? 0u
+                  : (((sm & 0x80u) << 24) | (e << 23) | ((sm & 0x7Fu) << 16));
+float val = __uint_as_float(f32_bits);
+```
+
+After the dense main loop accumulates `sm` + `ex`, any CSR escapes for row `r` (`rowptr[r] .. rowptr[r+1]`) add `bf16_to_f32(ev[k]) * x[ecol[k]]` in FP32. Total storage is **12 bits/weight + ~0.02% CSR overhead** (~24.9% VRAM reduction vs BF16, 0 bit mismatches).
+
+---
+
+## 3. `p12-KV` Inline Paged KV Format
+
+Used by `p12_kv` (`csrc/p12_kv.cu`) inside vLLM's paged `kv_cache[num_blocks, 2, block_size, num_kv_heads, packed_elems]`.
+
+Each `(block, slot, kv_head)` vector of dimension `D` (`D in {128, 256, 512}`) is packed inline into a **16-byte-aligned** record of `packed_bytes(D) = align16(D + D/2 + 16)` bytes:
+
+```text
+Offset (bytes)   Size        Field
+--------------------------------------------------------------------------
+0                D           sm[D]      (uint8: S | M[6:0])
+D                D / 2       ex[D / 2]  (uint8: two 4-bit exp offsets 0..14, 15=zero/esc)
+D + D/2          16          meta (uint4, 16-byte aligned):
+                               meta.x = base_exp (uint32: contiguous 15-exp window start)
+                               meta.y = esc_off  (uint32: start index in per-layer esc_ring)
+                               meta.z = esc_cnt  (uint32: number of escapes for this vector)
+                               meta.w = 0x5031324B ("P12K" magic guard)
+```
+
+- **Storage per vector**:
+  - `D = 128`: `208 B` vs `256 B` (**18.8% saved**)
+  - `D = 256`: `400 B` vs `512 B` (**21.9% saved**)
+  - `D = 512`: `784 B` vs `1024 B` (**23.4% saved**)
+- **Escape Ring (`esc_ring[ring_cap]`, `uint32_t`)**:
+  - Each entry packs `(dim << 16) | raw_bf16_u16`.
+  - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_ring`.
+  - If `esc_ring` saturates, dropped escapes increment `cursor[1]`; Python monitors `cursor[1]` periodically and on prefill chunks, logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
+- **Precision note**: Bit-exact for BF16 KV (`--dtype bfloat16` on SM80+); on SM70/SM75 (`--dtype half`), upstream FP16 K/V (10-bit mantissa) is rounded to BF16 (7-bit mantissa via `f32_to_bf16_rn`).
+
+---
+
+## 4. `fp8_e5m2` → `fp16` Bit Identity (`csrc/sm70_fp8_decode.cu`)
+
+IEEE-754 `fp8_e5m2` (`1` sign, `5` exponent with bias 15, `2` mantissa) shares the exact sign, exponent width, and exponent bias of IEEE-754 `float16` (`1` sign, `5` exponent with bias 15, `10` mantissa). Therefore, for all 256 byte values (normals, subnormals, zeros, `±inf`, and `NaN`):
+
+```text
+fp16_bits = (uint16_t)fp8_e5m2_byte << 8
+```
+
+Implemented in one instruction on SM70/SM75 via `__byte_perm` into `half2`.

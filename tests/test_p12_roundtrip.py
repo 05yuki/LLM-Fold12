@@ -18,7 +18,11 @@ def _bf16_to_u16(val: float) -> int:
 
 
 def _pack_p12_ref(u16_rows: list[list[int]]):
-    """Reference CPU specification of p12 packing."""
+    """Reference CPU specification of the contiguous-window special case of p12 packing.
+
+    Production GPU packing (`p12_linear.pack_gpu`, tested in `TestP12ProductionCUDA`)
+    generalizes this window to a non-contiguous Top-15 Exponent LUT (`uint8 exp_lut[16]`).
+    """
     hist = [0] * 256
     for row in u16_rows:
         for u in row:
@@ -215,6 +219,24 @@ class TestP12ProductionCUDA(unittest.TestCase):
             ref = (x.float() @ w_f32.T).to(torch.float16)
             max_err = (y.float() - ref.float()).abs().max().item()
             self.assertLess(max_err, 5e-3, f"gemv_p12_h16 M={M} max_err={max_err}")
+
+    def test_gpu_gemv_f16_vec8_m_lm_head(self):
+        """FP16 lm_head GEMV fast path (gemv_f16_vec8_m) matches exact FP32 reference."""
+        torch = self.torch
+        if not hasattr(self.lib, "gemv_f16_vec8_m"):
+            self.skipTest("gemv_f16_vec8_m not exported")
+        R, C = 1024, 2048
+        torch.manual_seed(31)
+        w = (torch.randn((R, C), device=self.dev, dtype=torch.float16) * 0.2).contiguous()
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        for M in (1, 4):
+            x = (torch.randn((M, C), device=self.dev, dtype=torch.float16) * 0.5).contiguous()
+            y = torch.empty((M, R), device=self.dev, dtype=torch.float16)
+            self.lib.gemv_f16_vec8_m(w.data_ptr(), x.data_ptr(), y.data_ptr(), M, R, C, stream)
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w.float().T).to(torch.float16)
+            max_err = (y.float() - ref.float()).abs().max().item()
+            self.assertLess(max_err, 5e-3, f"gemv_f16_vec8_m M={M} max_err={max_err}")
 
     def test_gpu_gemv_p12_h16_act_matches_bf16_fp32_ref(self):
         """Fused gate_up + GeGLU/SwiGLU (M=1 and M=4) matches exact BF16->FP32 reference."""

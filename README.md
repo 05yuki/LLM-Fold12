@@ -2,6 +2,8 @@
 
 **Model-agnostic & GPU-agnostic 12-bit exact BF16 (`p12`) linear, MoE & KV-cache (`p12-KV`) runtime for NVIDIA GPUs (SM70 Volta through SM120 Blackwell), with cooperative register-decoded FlashDecoding & 2-tier KV overflow.**
 
+> **Naming & Spec**: The repository is **LLM-Fold12**; its Python package is `yuzuri_1cat` and runtime environment variables use the `YUZURI_1CAT_*` prefix (shared with the companion 1Cat-vLLM hook suite). See [FORMAT.md](FORMAT.md) for the exact bit-level `p12` / `p12-KV` specification.
+
 Point `MODEL=` at **any unmodified Hugging Face BF16 `safetensors` checkpoint** — Dense, Hybrid (GDN/Mamba + Attention), or Mixture-of-Experts (3D fused or 2D per-expert) — and serve it with ~25% weight VRAM reduction, zero offline conversion, and automatic per-architecture dispatch:
 
 - **SM80+ (Ampere / Ada / Hopper / Blackwell — A100, RTX 30/40/50, L40S, H100)**: Runs natively in **`--dtype bfloat16`** with BF16 I/O decode (`gemv_p12_bf16`, `gemv_p12_bf16_act_m`, `p12_moe_fwd_bf16`) and bit-exact BF16 unpack (`unpack_bf16_u16`, `p12_moe_unpack_range_bf16`) into BF16 Tensor Core cuBLAS — **zero FP16 conversion on both decode and prefill**, alongside vLLM's default FlashAttention-2/3.
