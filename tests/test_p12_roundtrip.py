@@ -232,6 +232,10 @@ class TestP12ProductionCUDA(unittest.TestCase):
         for M in (1, 4):
             x = (torch.randn((M, C), device=self.dev, dtype=torch.float16) * 0.5).contiguous()
             y = torch.empty((M, R), device=self.dev, dtype=torch.float16)
+            self.lib.gemv_f16_vec8_m.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
             self.lib.gemv_f16_vec8_m(w.data_ptr(), x.data_ptr(), y.data_ptr(), M, R, C, stream)
             torch.cuda.synchronize(self.dev)
             ref = (x.float() @ w.float().T).to(torch.float16)
