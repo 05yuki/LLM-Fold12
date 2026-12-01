@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-fold12"
+version = "0.3.0"
+description = "12-bit BF16 linear & MoE weights (p12) and 12-bit BF16-precision KV cache (p12-KV) plugin for vLLM / 1Cat-vLLM"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/05yuki/LLM-Fold12"
+Repository = "https://github.com/05yuki/LLM-Fold12"
+
+[project.entry-points."vllm.general_plugins"]
+llm_fold12 = "yuzuri_1cat.plugin:register"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["yuzuri_1cat*"]
+
+[tool.setuptools.package-data]
+yuzuri_1cat = ["_libs/*.so"]

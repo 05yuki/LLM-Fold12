@@ -36,6 +36,27 @@ echo "Building CUDA kernels for ${CUDA_ARCH} with ${NVCC}..."
 echo "Built:"
 ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so"
 
+mkdir -p "$ROOT/python/yuzuri_1cat/_libs"
+cp -f "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" \
+      "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so" \
+      "$ROOT/python/yuzuri_1cat/_libs/"
+
+if [[ "${INSTALL_PLUGIN:-0}" == "1" ]]; then
+  echo ""
+  echo "Installing LLM-Fold12 as a vLLM plugin (vllm.general_plugins: llm_fold12)..."
+  if "${PYTHON:-python3}" -m pip --version >/dev/null 2>&1; then
+    "${PYTHON:-python3}" -m pip install --no-build-isolation --no-deps -e "$ROOT"
+  elif command -v uv >/dev/null 2>&1; then
+    uv pip install --python "${PYTHON:-python3}" --no-build-isolation --no-deps -e "$ROOT"
+  else
+    echo "ERROR: neither pip nor uv found for ${PYTHON:-python3}." >&2
+    exit 1
+  fi
+fi
+
 echo ""
 echo "Running unit tests (CPU + GPU bit-exact when CUDA is available)..."
 PYTHONPATH="$ROOT/python" "${PYTHON:-python3}" -m unittest discover -s "$ROOT/tests" -v
+echo ""
+echo "Tip: install as a vLLM plugin (no PYTHONPATH needed) with:"
+echo "  pip install --no-build-isolation --no-deps -e $ROOT"

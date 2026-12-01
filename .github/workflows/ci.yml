@@ -14,10 +14,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install CPU PyTorch
-        run: pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Install CPU PyTorch & plugin (editable)
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --no-build-isolation --no-deps -e .
+      - name: Verify vllm.general_plugins entry point discovery
+        run: |
+          python3 -c '
+          from importlib.metadata import entry_points
+          eps = {ep.name: ep.value for ep in entry_points(group="vllm.general_plugins")}
+          assert eps.get("llm_fold12") == "yuzuri_1cat.plugin:register", eps
+          print("Verified vllm.general_plugins:", eps)
+          '
       - name: Run CPU unit tests
-        run: PYTHONPATH=python python3 -m unittest discover -s tests -v
+        run: python3 -m unittest discover -s tests -v
       - name: Check shell script syntax
         run: bash -n setup.sh && bash -n serve.sh
 

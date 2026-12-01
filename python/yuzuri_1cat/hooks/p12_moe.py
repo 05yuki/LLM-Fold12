@@ -11,7 +11,7 @@ Opt-in via YUZURI_1CAT_P12_MOE=1 (or automatically active when YUZURI_1CAT_P12_L
 import ctypes
 import os
 
-from yuzuri_1cat import _features, _finder, _seam
+from yuzuri_1cat import _features, _finder, _libs, _seam
 
 HOOK = "p12_moe"
 _features.register(
@@ -38,15 +38,10 @@ def _enabled() -> bool:
 
 
 def _find_lib_path() -> str:
-    env_path = os.environ.get("YUZURI_1CAT_P12_MOE_LIB")
-    if env_path and os.path.exists(env_path):
-        return env_path
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
-    cand = os.path.join(root, "csrc", "libp12_moe.so")
-    if os.path.exists(cand):
-        return cand
-    raise FileNotFoundError("yuzuri-1cat: libp12_moe.so not found (set YUZURI_1CAT_P12_MOE_LIB)")
+    path = _libs.find_lib("libp12_moe.so", ("YUZURI_1CAT_P12_MOE_LIB",))
+    if path is not None:
+        return path
+    raise FileNotFoundError("yuzuri-1cat: libp12_moe.so not found (run ./setup.sh or set YUZURI_1CAT_P12_MOE_LIB)")
 
 
 def _lib():

@@ -7,7 +7,7 @@ Point `MODEL=` at any unmodified Hugging Face BF16 `safetensors` checkpoint (Den
 - **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM).
 - **Kernel & seam unit-tested (end-to-end serving not yet run)**: **RTX 5070 Ti (`sm_120` Blackwell, CUDA 13.1, `44/44 PASS`)** and **upstream `vllm` `main` (`55298a8`)** via seam & 4D KV layout unit tests; `sm_75`–`sm_90` compile-verified in CI.
 
-> **Naming & Spec**: Repository: **LLM-Fold12** · Python package: `yuzuri_1cat` · Env prefix: `YUZURI_1CAT_*` (legacy `P12_*` aliases kept for compatibility). See [FORMAT.md](FORMAT.md) for the exact bit-level specification.
+> **Naming, Plugin & Spec**: Repository / distribution: **LLM-Fold12** (`llm-fold12`) · Python package: `yuzuri_1cat` · vLLM plugin entry point: `vllm.general_plugins` (`llm_fold12 = yuzuri_1cat.plugin:register`) · Env prefix: `YUZURI_1CAT_*` (legacy `P12_*` aliases kept for compatibility). See [FORMAT.md](FORMAT.md) for the exact bit-level specification.
 
 ---
 
@@ -20,7 +20,13 @@ cd LLM-Fold12
 # 1. Build all 4 CUDA libraries for your GPU arch and run all CPU + GPU tests
 ./setup.sh
 
-# 2. Serve an unmodified HF BF16 checkpoint (auto-detects GPU arch, MoE/VL/Hybrid, TP)
+# 2. (Optional) Install as a standard vLLM plugin — no PYTHONPATH or sitecustomize needed
+pip install --no-build-isolation --no-deps -e .
+# vLLM / 1Cat-vLLM auto-loads `llm_fold12` in all processes (set YUZURI_1CAT=0 to disable):
+YUZURI_1CAT_P12_LINEAR=1 YUZURI_1CAT_P12_MOE=1 YUZURI_1CAT_P12_KV=1 \
+  vllm serve /path/to/gemma-4-26B-A4B-it --dtype half --kv-cache-dtype float16 --attention-backend TRITON_ATTN --tensor-parallel-size 4
+
+# Or use the all-in-one launcher (auto-detects GPU arch, MoE/VL/Hybrid, TP; works with or without pip install):
 MODEL=/path/to/Qwen3.5-35B-A3B CTX=114688 CHUNK=512 ./serve.sh
 MODEL=/path/to/gemma-4-26B-A4B-it CTX=131072 ./serve.sh
 MODEL=/path/to/gemma-4-31B-it KVD=fp8_e5m2 CTX=262144 OVERFLOW_KV_GB=1.0 ./serve.sh

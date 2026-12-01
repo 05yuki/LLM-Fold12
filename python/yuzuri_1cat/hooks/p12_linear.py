@@ -10,7 +10,7 @@ Opt-in via YUZURI_1CAT_P12_LINEAR=1 (or legacy P12_LINEAR=1).
 import ctypes
 import os
 
-from yuzuri_1cat import _features, _finder, _seam
+from yuzuri_1cat import _features, _finder, _libs, _seam
 
 HOOK = "p12_linear"
 _features.register(
@@ -34,14 +34,9 @@ def _enabled() -> bool:
 
 
 def _find_lib_path() -> str:
-    env_path = os.environ.get("YUZURI_1CAT_P12_LIB") or os.environ.get("P12_LIB")
-    if env_path and os.path.exists(env_path):
-        return env_path
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
-    cand = os.path.join(root, "csrc", "libp12_v2.so")
-    if os.path.exists(cand):
-        return cand
+    path = _libs.find_lib("libp12_v2.so", ("YUZURI_1CAT_P12_LIB", "P12_LIB"))
+    if path is not None:
+        return path
     raise FileNotFoundError("yuzuri-1cat: libp12_v2.so not found (run ./setup.sh or set YUZURI_1CAT_P12_LIB)")
 
 

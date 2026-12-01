@@ -11,7 +11,7 @@ YUZURI_1CAT_SM70_FP8_DECODE=0).
 import ctypes
 import os
 
-from yuzuri_1cat import _features, _finder, _seam
+from yuzuri_1cat import _features, _finder, _libs, _seam
 
 HOOK = "sm70_fp8_decode"
 _features.register(
@@ -32,15 +32,7 @@ def _enabled() -> bool:
 
 
 def _find_lib_path() -> str | None:
-    env_p = os.environ.get("YUZURI_1CAT_SM70_FP8_DECODE_LIB", "").strip()
-    if env_p and os.path.exists(env_p):
-        return env_p
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.abspath(os.path.join(here, "..", "..", ".."))
-    cand = os.path.join(root, "csrc", "libsm70_fp8_decode.so")
-    if os.path.exists(cand):
-        return cand
-    return None
+    return _libs.find_lib("libsm70_fp8_decode.so", ("YUZURI_1CAT_SM70_FP8_DECODE_LIB",))
 
 
 def _get_lib():
