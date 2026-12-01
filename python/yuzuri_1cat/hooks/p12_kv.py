@@ -1,14 +1,15 @@
-"""Exact lossless 12-bit BF16 KV cache (p12-KV) + cooperative-decode FlashDecoding for TRITON_ATTN.
+"""12-bit BF16-precision KV cache (p12-KV) + cooperative-decode FlashDecoding for TRITON_ATTN.
 
 Opt-in via YUZURI_1CAT_P12_KV=1.
-Inline per-vector layout inside vLLM's kv_cache [num_blocks, 2, block_size, num_kv_heads, packed_elems]:
+Inline per-vector layout inside vLLM's kv_cache (5D [B, 2, BS, Hkv, pe] or upstream 4D [B, Hkv, BS, 2*pe]):
   packed_bytes(D) = D + D // 2 + 16  (packed_elems = packed_bytes // 2 for 16-bit dtype view)
     - sm[D]      (uint8): sign + 7-bit mantissa
     - ex[D // 2] (uint8): 4-bit exponent offset 0..14, 15 = 0.0 or CSR escape
-    - meta[16B]  (uint4): {base_u32, esc_off, esc_cnt, 0}
+    - meta[16B]  (uint4): {base_u32, esc_off, esc_cnt, P12_KV_MAGIC}
 
-Zero quantization error (bit-exact BF16), ~22-23.5% KV VRAM reduction (+28-31% pure-GPU KV tokens),
-and ~2x faster SM70 FlashDecoding via GQA cooperative shared-memory decode.
+Bit-exact for BF16 KV (SM80+ --dtype bfloat16); on SM70/SM75 (--dtype half), FP16 K/V (10-bit
+mantissa) is rounded to BF16 (7-bit mantissa). Net KV VRAM reduction including the per-block
+escape pool (default 32 entries/block = 8 B/tok): 15.6% (D=128), 20.3% (D=256), 22.7% (D=512).
 """
 import ctypes
 import inspect
@@ -22,11 +23,12 @@ _features.register(
     HOOK,
     optional=_features.OPT,
     group="kv_cache",
-    what="exact lossless 12-bit BF16 KV cache (p12-KV) + cooperative-decode FlashDecoding",
+    what="12-bit BF16-precision KV cache (p12-KV) + cooperative-decode FlashDecoding",
 )
 
 SUPPORTED_HEAD_DIMS = (128, 256, 512)
 _LIB = None
+_KV_CACHE_POOLS: dict[tuple, tuple] = {}
 _DECODE_SCRATCH: dict[tuple, tuple] = {}
 _PREFILL_SCRATCH: dict[tuple, tuple] = {}
 _LOGGED = False
@@ -113,12 +115,9 @@ def _find_lib_path() -> str | None:
         return env_p
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.abspath(os.path.join(here, "..", "..", ".."))
-    for cand in (
-        os.path.join(root, "csrc", "libp12_kv.so"),
-        os.path.join(os.path.expanduser("~"), "yuzuri-1cat", "csrc", "libp12_kv.so"),
-    ):
-        if os.path.exists(cand):
-            return cand
+    cand = os.path.join(root, "csrc", "libp12_kv.so")
+    if os.path.exists(cand):
+        return cand
     return None
 
 
@@ -192,13 +191,19 @@ def _choose_splits(
     return min(splits, 160)
 
 
-def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int):
+def _kv_cache_pool_key(key_cache, value_cache) -> tuple:
+    """Key escape pools by physical kv_cache backing storage so KV-sharing layers read the donor's pool."""
+    return (int(key_cache.data_ptr()), int(value_cache.data_ptr()), tuple(key_cache.shape), key_cache.device)
+
+
+def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int, cache_key: tuple | None = None):
     import torch
     esc_per_block = int(os.environ.get("YUZURI_1CAT_P12_KV_ESC_PER_BLOCK", "32"))
     total_bh = max(1, int(num_blocks) * int(num_kv_heads))
     pool_cap = total_bh * esc_per_block
-    rings = getattr(impl, "_p12_kv_rings", None)
+    rings = _KV_CACHE_POOLS.get(cache_key) if cache_key is not None else getattr(impl, "_p12_kv_rings", None)
     if rings is not None and rings[6] >= pool_cap and rings[7] == esc_per_block:
+        impl._p12_kv_rings = rings
         return rings
     k_pool = torch.empty(pool_cap, dtype=torch.int32, device=device)
     k_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=device)
@@ -207,6 +212,8 @@ def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int):
     v_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=device)
     v_drop = torch.zeros(1, dtype=torch.int32, device=device)
     rings = (k_pool, k_blk_cur, k_drop, v_pool, v_blk_cur, v_drop, pool_cap, esc_per_block)
+    if cache_key is not None:
+        _KV_CACHE_POOLS[cache_key] = rings
     impl._p12_kv_rings = rings
     impl._p12_kv_pack_calls = 0
     impl._p12_kv_last_dropped = 0
@@ -406,7 +413,8 @@ def _hook_triton_attn(m) -> None:
                 block_size = key_cache.shape[1]
                 num_kv_heads = key_cache.shape[2]
                 k_pool, k_blk_cur, k_drop, v_pool, v_blk_cur, v_drop, _, esc_per_block = _ensure_layer_rings(
-                    self, kv_cache.device, num_blocks, num_kv_heads
+                    self, kv_cache.device, num_blocks, num_kv_heads,
+                    cache_key=_kv_cache_pool_key(key_cache, value_cache),
                 )
                 stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
                 elem_b = key_cache.element_size()
@@ -476,7 +484,8 @@ def _hook_triton_attn(m) -> None:
             block_size = key_cache.shape[1]
             num_kv_heads = key_cache.shape[2]
             k_ring, _, _, v_ring, _, _, ring_cap, _ = _ensure_layer_rings(
-                self, kv_cache.device, num_blocks, num_kv_heads
+                self, kv_cache.device, num_blocks, num_kv_heads,
+                cache_key=_kv_cache_pool_key(key_cache, value_cache),
             )
             elem_b = key_cache.element_size()
             stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)

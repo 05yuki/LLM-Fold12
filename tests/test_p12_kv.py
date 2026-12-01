@@ -344,6 +344,32 @@ class TestP12KvLayoutCPU(unittest.TestCase):
         self.assertEqual(res["global"].spec.block_size, 32)
         self.assertEqual(res["global"].spec.page_size_bytes, 33280)
 
+    def test_kv_shared_layer_reuses_donor_escape_pool(self):
+        """Two distinct TritonAttentionImpl instances sharing one kv_cache tensor must share the exact same escape pool."""
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        from yuzuri_1cat.hooks import p12_kv
+
+        D, B, BS, Hkv = 256, 4, 16, 2
+        pe = p12_kv.packed_elems(D)
+        kv = torch.empty((B, 2, BS, Hkv, pe), dtype=torch.float16)
+        k_cache, v_cache = kv.unbind(1)
+        key = p12_kv._kv_cache_pool_key(k_cache, v_cache)
+
+        donor_impl = type("_DonorImpl", (), {})()
+        shared_impl = type("_SharedImpl", (), {})()
+        p12_kv._KV_CACHE_POOLS.pop(key, None)
+        try:
+            donor_rings = p12_kv._ensure_layer_rings(donor_impl, kv.device, B, Hkv, cache_key=key)
+            shared_rings = p12_kv._ensure_layer_rings(shared_impl, kv.device, B, Hkv, cache_key=key)
+            # Must be the exact same underlying k_pool/v_pool tensors (not a fresh uninitialized allocation!)
+            self.assertIs(donor_rings[0], shared_rings[0])
+            self.assertIs(donor_rings[3], shared_rings[3])
+        finally:
+            p12_kv._KV_CACHE_POOLS.pop(key, None)
+
 
 _CUDA_OK, _CUDA_REASON = _cuda_ready()
 

@@ -1,5 +1,5 @@
-// p12_kv.cu: Inline-layout exact lossless 12-bit BF16 KV cache (p12-KV) +
-//            zero-sync GPU packer + block gather-unpacker +
+// p12_kv.cu: Inline-layout 12-bit BF16-precision KV cache (p12-KV; bit-exact for BF16 KV on SM80+,
+//            BF16 7-bit mantissa on SM70/SM75 FP16) + zero-sync GPU packer + block gather-unpacker +
 //            Shared-KV Multi-Query Cooperative FlashDecoding.
 //
 // Inline vector layout inside vLLM's kv_cache [num_blocks, 2, block_size, num_kv_heads, packed_elems]:
@@ -18,6 +18,14 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+
+#define P12_KV_CHECK_LAUNCH(tag) do { \
+    cudaError_t _e = cudaGetLastError(); \
+    if (_e != cudaSuccess) { \
+        fprintf(stderr, "[LLM-Fold12] CUDA launch error in %s: %s\n", (tag), cudaGetErrorString(_e)); \
+    } \
+} while (0)
 
 constexpr uint32_t P12_KV_MAGIC = 0x5031324Bu;
 
@@ -1039,6 +1047,7 @@ void p12_kv_pack_inline(
         else if (head_dim == 512) LAUNCH_PACK(512, false);
     }
 #undef LAUNCH_PACK
+    P12_KV_CHECK_LAUNCH("p12_kv_pack_inline");
 }
 
 void p12_kv_unpack_blocks_inline(
@@ -1062,6 +1071,7 @@ void p12_kv_unpack_blocks_inline(
         else if (head_dim == 512) LAUNCH_UNPACK(512, false);
     }
 #undef LAUNCH_UNPACK
+    P12_KV_CHECK_LAUNCH("p12_kv_unpack_blocks_inline");
 }
 
 void p12_kv_decode_coop_inline_launch(
@@ -1109,6 +1119,7 @@ void p12_kv_decode_coop_inline_launch(
             else LAUNCH_Q1(512, false);
         }
 #undef LAUNCH_Q1
+        P12_KV_CHECK_LAUNCH("p12_kv_decode_q1");
         return;
     }
 
@@ -1161,6 +1172,7 @@ void p12_kv_decode_coop_inline_launch(
         }
     }
 #undef LAUNCH_MQ
+    P12_KV_CHECK_LAUNCH("p12_kv_decode_mq");
 }
 
 } // extern "C"
