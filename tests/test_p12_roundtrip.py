@@ -345,6 +345,63 @@ class TestP12ProductionCUDA(unittest.TestCase):
         got_i32 = out_u16.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
         self.assertEqual(int((got_i32 != orig_i32).sum().item()), 0)
 
+    def test_gpu_bf16_zero_escape_null_rowptr(self):
+        """Zero-escape BF16 tensors pass NULL rowptr to BF16 GEMV / act / unpack without illegal memory access."""
+        torch = self.torch
+        half_R, C = 128, 512
+        g = torch.Generator(device="cpu").manual_seed(77)
+        # Synthesize BF16 bits whose exponents all lie inside a 15-exponent window [120..134] -> 0 escapes.
+        sign = torch.randint(0, 2, (2 * half_R, C), generator=g, dtype=torch.int32)
+        exp = torch.randint(120, 127, (2 * half_R, C), generator=g, dtype=torch.int32)
+        mant = torch.randint(0, 128, (2 * half_R, C), generator=g, dtype=torch.int32)
+        bits = ((sign << 15) | (exp << 7) | mant).to(torch.int16)
+        w_cpu = bits.view(torch.bfloat16)
+        p = self.p12_linear.pack_gpu(w_cpu, self.dev)
+        self.assertEqual(p["n_esc"], 0)
+        self.assertEqual(p["ecol"].numel(), 0)
+
+        w_f32 = w_cpu.to(device=self.dev, dtype=torch.float32)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+
+        # 1. unpack_bf16_u16 with NULL rowptr/ecol/ev
+        out_u16 = torch.empty((2 * half_R, C), dtype=torch.uint16, device=self.dev)
+        self.lib.unpack_bf16_u16(
+            p["sm"].data_ptr(), p["ex"].data_ptr(), 0, 0, 0,
+            out_u16.data_ptr(), 2 * half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
+        )
+        torch.cuda.synchronize(self.dev)
+        orig_i32 = w_cpu.view(torch.int16).to(self.dev, dtype=torch.int32) & 0xFFFF
+        got_i32 = out_u16.view(torch.int16).to(torch.int32) & 0xFFFF
+        self.assertEqual(int((got_i32 != orig_i32).sum().item()), 0)
+
+        # 2. gemv_p12_bf16 & gemv_p12_bf16_act_m with NULL rowptr/ecol/ev (mirrors p12_linear.py when ecol.numel()==0)
+        for M in (1, 4):
+            x = (torch.randn((M, C), device=self.dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            y = torch.empty((M, 2 * half_R), device=self.dev, dtype=torch.bfloat16)
+            self.lib.gemv_p12_bf16(
+                p["sm"].data_ptr(), p["ex"].data_ptr(), 0, 0, 0,
+                x.data_ptr(), y.data_ptr(), M, 2 * half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), stream,
+            )
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w_f32.T).to(torch.bfloat16)
+            self.assertLess((y.float() - ref.float()).abs().max().item(), 2e-2)
+
+            for act_type in (0, 1):
+                ya = torch.empty((M, half_R), device=self.dev, dtype=torch.bfloat16)
+                self.lib.gemv_p12_bf16_act_m(
+                    p["sm"].data_ptr(), p["ex"].data_ptr(), 0, 0, 0,
+                    x.data_ptr(), ya.data_ptr(), M, half_R, C, int(p["lut_lo"]), int(p["lut_hi"]), act_type, stream,
+                )
+                torch.cuda.synchronize(self.dev)
+                gu = x.float() @ w_f32.T
+                g_t, u_t = gu[:, :half_R], gu[:, half_R:]
+                ref_a = (
+                    (torch.nn.functional.gelu(g_t, approximate="tanh") * u_t)
+                    if act_type == 0
+                    else (torch.nn.functional.silu(g_t) * u_t)
+                ).to(torch.bfloat16)
+                self.assertLess((ya.float() - ref_a.float()).abs().max().item(), 2e-2)
+
     def test_pack_gpu_rejects_non_bf16(self):
         """pack_gpu rejects non-BF16 weights instead of silently truncating FP16."""
         w_fp16 = self.torch.randn((64, 64), dtype=self.torch.float16)
