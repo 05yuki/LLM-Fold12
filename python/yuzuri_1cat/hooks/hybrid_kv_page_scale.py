@@ -26,7 +26,25 @@ _features.register(
 )
 
 
+def _scale_spec(spec, max_page_size: int, attn_spec_cls):
+    if (
+        isinstance(spec, attn_spec_cls)
+        and spec.page_size_bytes < max_page_size
+        and max_page_size % spec.page_size_bytes != 0
+    ):
+        ratio = max_page_size // spec.page_size_bytes
+        scale = 1 << (ratio.bit_length() - 1)
+        if scale > 1:
+            cand = spec.copy_with_new_block_size(spec.block_size * scale)
+            if cand.page_size_bytes <= max_page_size:
+                return replace(cand, page_size_padded=max_page_size)
+    return spec
+
+
 def _hook(m) -> None:
+    if not hasattr(m, "unify_kv_cache_spec_page_size"):
+        return
+
     def _make_wrap(orig):
         def unify_kv_cache_spec_page_size(kv_cache_spec, vllm_config=None):
             compact = getattr(m, "_compact_sm70_hybrid_sliding_window_pages", None)
@@ -36,20 +54,10 @@ def _hook(m) -> None:
             if len(page_sizes) <= 1:
                 return kv_cache_spec
             max_page_size = max(page_sizes)
-            pre = {}
-            for name, spec in kv_cache_spec.items():
-                if (
-                    isinstance(spec, m.AttentionSpec)
-                    and spec.page_size_bytes < max_page_size
-                    and max_page_size % spec.page_size_bytes != 0
-                ):
-                    ratio = max_page_size // spec.page_size_bytes
-                    scale = 1 << (ratio.bit_length() - 1)
-                    if scale > 1:
-                        cand = spec.copy_with_new_block_size(spec.block_size * scale)
-                        if cand.page_size_bytes <= max_page_size:
-                            spec = replace(cand, page_size_padded=max_page_size)
-                pre[name] = spec
+            pre = {
+                name: _scale_spec(spec, max_page_size, m.AttentionSpec)
+                for name, spec in kv_cache_spec.items()
+            }
             return orig(pre, vllm_config)
 
         return unify_kv_cache_spec_page_size
@@ -62,4 +70,32 @@ def _hook(m) -> None:
     )
 
 
+def _hook_planning(m) -> None:
+    """Upstream vLLM main: unify_kv_cache_spec_page_size(layer_configs) in kv_cache_planning."""
+    if not hasattr(m, "unify_kv_cache_spec_page_size"):
+        return
+
+    def _make_wrap(orig):
+        def unify_kv_cache_spec_page_size(layer_configs):
+            page_sizes = {lc.spec.page_size_bytes for lc in layer_configs.values()}
+            if len(page_sizes) <= 1:
+                return layer_configs
+            max_page_size = max(page_sizes)
+            pre = {
+                name: replace(lc, spec=_scale_spec(lc.spec, max_page_size, m.AttentionSpec))
+                for name, lc in layer_configs.items()
+            }
+            return orig(pre)
+
+        return unify_kv_cache_spec_page_size
+
+    _seam.wrap(
+        m,
+        "unify_kv_cache_spec_page_size",
+        ["layer_configs"],
+        _make_wrap,
+    )
+
+
 _finder.after_import("vllm.v1.core.kv_cache_utils", _hook, hook_name=HOOK)
+_finder.after_import("vllm.v1.core.kv_cache_planning", _hook_planning, hook_name=HOOK)

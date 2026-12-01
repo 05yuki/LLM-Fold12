@@ -125,6 +125,45 @@ class TestCpuOverflowKV(unittest.TestCase):
             else:
                 os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = old_env
 
+    def test_upstream_vllm_main_kv_cache_planning_hook(self):
+        """Verify cpu_overflow_kv hooks upstream vLLM main kv_cache_planning.get_kv_cache_configs."""
+        import os
+        from yuzuri_1cat.hooks import cpu_overflow_kv
+
+        seen = {}
+        gib = 1 << 30
+
+        class _FakeTensor:
+            def __init__(self, size):
+                self.size = size
+
+        class _FakeCfg:
+            def __init__(self, num_blocks, total_bytes):
+                self.num_blocks = num_blocks
+                self.kv_cache_tensors = [_FakeTensor(total_bytes)]
+
+        def get_kv_cache_configs(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+            seen["mem"] = list(available_memory)
+            return [_FakeCfg(num_blocks=1000, total_bytes=10 * gib)]
+
+        fake_mod = type("_FakePlan", (), {"get_kv_cache_configs": staticmethod(get_kv_cache_configs)})()
+        prev = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        prev_ngpu, prev_ncpu = cpu_overflow_kv._STATE["n_gpu"], cpu_overflow_kv._STATE["n_cpu"]
+        try:
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "2.0"
+            cpu_overflow_kv._hook_kv_planning(fake_mod)
+            fake_mod.get_kv_cache_configs(None, [], [8 * gib], [])
+            self.assertEqual(seen["mem"], [10 * gib])
+            self.assertEqual(cpu_overflow_kv._STATE["n_gpu"], 800)
+            self.assertEqual(cpu_overflow_kv._STATE["n_cpu"], 200)
+        finally:
+            cpu_overflow_kv._STATE["n_gpu"] = prev_ngpu
+            cpu_overflow_kv._STATE["n_cpu"] = prev_ncpu
+            if prev is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

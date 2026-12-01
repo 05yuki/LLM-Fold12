@@ -278,6 +278,72 @@ class TestP12KvLayoutCPU(unittest.TestCase):
             mismatches += sum(1 for a, b in zip(got, exp) if a != b)
         self.assertEqual(mismatches, 0)
 
+    def test_upstream_vllm_main_4d_split_and_hybrid_planning(self):
+        """Verify upstream vLLM main 4D KV split helper and kv_cache_planning unify hook."""
+        from dataclasses import dataclass, replace
+        from yuzuri_1cat.hooks import hybrid_kv_page_scale, p12_kv
+
+        try:
+            import torch
+        except ImportError:
+            torch = None
+
+        if torch is not None:
+            D, B, BS, Hkv = 256, 4, 16, 2
+            pe = p12_kv.packed_elems(D)
+            # 5D (1Cat-vLLM) layout: [B, 2, BS, Hkv, pe]
+            kv5 = torch.empty((B, 2, BS, Hkv, pe), dtype=torch.float16)
+            k5, v5 = p12_kv._split_p12_kv_cache(kv5, D)
+            self.assertEqual(tuple(k5.shape), (B, BS, Hkv, pe))
+            self.assertEqual(tuple(v5.shape), (B, BS, Hkv, pe))
+            # 4D (upstream vLLM main) layout: [B, Hkv, BS, 2*pe]
+            kv4 = torch.empty((B, Hkv, BS, 2 * pe), dtype=torch.float16)
+            k4, v4 = p12_kv._split_p12_kv_cache(kv4, D)
+            self.assertEqual(tuple(k4.shape), (B, BS, Hkv, pe))
+            self.assertEqual(tuple(v4.shape), (B, BS, Hkv, pe))
+            # Unpacked tensor returns None
+            self.assertIsNone(p12_kv._split_p12_kv_cache(torch.empty((B, Hkv, BS, 2 * D), dtype=torch.float16), D))
+
+        @dataclass(frozen=True)
+        class FakeAttnSpec:
+            block_size: int
+            unit_bytes: int
+            page_size_padded: int | None = None
+
+            @property
+            def page_size_bytes(self) -> int:
+                return self.page_size_padded if self.page_size_padded is not None else self.block_size * self.unit_bytes
+
+            def copy_with_new_block_size(self, bs: int):
+                return replace(self, block_size=bs)
+
+        @dataclass(frozen=True)
+        class FakeLayerConfig:
+            spec: FakeAttnSpec
+
+        captured = {}
+
+        def unify_kv_cache_spec_page_size(layer_configs):
+            captured["out"] = layer_configs
+            return layer_configs
+
+        fake_mod = type(
+            "_FakePlanning",
+            (),
+            {
+                "AttentionSpec": FakeAttnSpec,
+                "unify_kv_cache_spec_page_size": staticmethod(unify_kv_cache_spec_page_size),
+            },
+        )()
+        hybrid_kv_page_scale._hook_planning(fake_mod)
+        lcs = {
+            "swa": FakeLayerConfig(FakeAttnSpec(block_size=16, unit_bytes=2080)),     # 33280 B
+            "global": FakeLayerConfig(FakeAttnSpec(block_size=16, unit_bytes=1032)),  # 16512 B
+        }
+        res = fake_mod.unify_kv_cache_spec_page_size(lcs)
+        self.assertEqual(res["global"].spec.block_size, 32)
+        self.assertEqual(res["global"].spec.page_size_bytes, 33280)
+
 
 _CUDA_OK, _CUDA_REASON = _cuda_ready()
 
@@ -647,6 +713,95 @@ class TestP12KvProductionCUDA(unittest.TestCase):
         self.assertGreater(v_pos, 1.5)
         self.assertLess(v_neg, -1.5)
         self.assertAlmostEqual(v_pos, -v_neg, places=4)
+
+    def test_upstream_vllm_main_4d_packed_kv_pack_unpack_and_decode(self):
+        """Verify p12-KV CUDA pack, unpack (0 bit mismatches), and q_len=4 decode on upstream vLLM main 4D KV layout."""
+        torch = self.torch
+        p12_kv = self.p12_kv
+        dev = self.dev
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+        D, B, num_blocks, H_q, H_kv = 256, 16, 16, 8, 2
+        T = 128
+        pe = p12_kv.packed_elems(D)
+        # Upstream vLLM main 4D layout: [num_blocks, num_kv_heads, block_size, 2 * packed_elems]
+        kv4 = torch.empty((num_blocks, H_kv, B, 2 * pe), dtype=torch.float16, device=dev)
+        k_cache, v_cache = p12_kv._split_p12_kv_cache(kv4, D)
+        elem_b = k_cache.element_size()
+
+        g = torch.Generator(device=dev).manual_seed(2026)
+        K_bf = (torch.randn((T, H_kv, D), generator=g, device=dev) * 0.5).to(torch.bfloat16)
+        V_bf = (torch.randn((T, H_kv, D), generator=g, device=dev) * 0.5).to(torch.bfloat16)
+        K_bf[0, 0, 1] = 1e-20
+        K_bf[5, 1, 9] = -1e4
+        blks = torch.arange(T // B, dtype=torch.int32, device=dev)
+        slots = torch.arange(T, dtype=torch.int64, device=dev)
+
+        esc_per_block = 32
+        total_bh = num_blocks * H_kv
+        cap = total_bh * esc_per_block
+        k_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+        k_cur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+        k_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+        v_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+        v_cur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+        v_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        self.lib.p12_kv_pack_inline(
+            K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slots.data_ptr(),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), k_cur.data_ptr(), k_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
+        )
+        self.lib.p12_kv_pack_inline(
+            V_bf.data_ptr(), V_bf.stride(0), V_bf.stride(1), slots.data_ptr(),
+            v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b,
+            v_pool.data_ptr(), v_cur.data_ptr(), v_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
+        )
+        k_unp = torch.empty((T // B, B, H_kv, D), dtype=torch.bfloat16, device=dev)
+        self.lib.p12_kv_unpack_blocks_inline(
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), cap, blks.data_ptr(), k_unp.data_ptr(), T // B, B, H_kv, D, 1, stream,
+        )
+        torch.cuda.synchronize(dev)
+        orig_i32 = K_bf.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
+        orig_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
+        got_i32 = k_unp.reshape(T, H_kv, D).cpu().view(torch.int16).to(torch.int32) & 0xFFFF
+        self.assertEqual(int((orig_i32 != got_i32).sum().item()), 0)
+        self.assertEqual(int(k_drop[0].item()), 0)
+
+        # Also verify q_len=4 cooperative decode on the 4D strided views
+        K_bf[5, 1, 9] = 0.5
+        self.lib.p12_kv_pack_inline(
+            K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slots.data_ptr(),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), k_cur.data_ptr(), k_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
+        )
+        q_len = 4
+        Q = torch.randn((q_len, H_q, D), dtype=torch.bfloat16, device=dev) * 0.5
+        out = torch.empty_like(Q)
+        bt = blks.unsqueeze(0).contiguous()
+        sl = torch.tensor([T], dtype=torch.int32, device=dev)
+        splits = 8
+        po, pm, ps = p12_kv._get_decode_scratch(dev, q_len, H_q, splits, D)
+        scale = 1.0 / math.sqrt(D)
+        self.lib.p12_kv_decode_coop_inline_launch(
+            Q.data_ptr(), Q.stride(0), Q.stride(1),
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b, k_pool.data_ptr(),
+            v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b, v_pool.data_ptr(), cap,
+            bt.data_ptr(), sl.data_ptr(), po.data_ptr(), pm.data_ptr(), ps.data_ptr(),
+            out.data_ptr(), out.stride(0), out.stride(1),
+            1, q_len, H_q, H_kv, D, B, bt.stride(0), splits, 0, scale, 0.0, 1, stream,
+        )
+        torch.cuda.synchronize(dev)
+        gqa = H_q // H_kv
+        Ke = K_bf.float().transpose(0, 1).repeat_interleave(gqa, dim=0)
+        Ve = V_bf.float().transpose(0, 1).repeat_interleave(gqa, dim=0)
+        for qi in range(q_len):
+            eff_t = T - (q_len - 1 - qi)
+            logits = torch.einsum("hd,htd->ht", Q[qi].float(), Ke[:, :eff_t]) * scale
+            ref = torch.einsum("ht,htd->hd", torch.softmax(logits, dim=-1), Ve[:, :eff_t])
+            rel = float((out[qi].float() - ref).norm() / ref.norm())
+            self.assertLess(rel, 1e-2)
 
 
 if __name__ == "__main__":

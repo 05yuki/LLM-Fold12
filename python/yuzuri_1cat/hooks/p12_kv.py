@@ -92,6 +92,21 @@ def packed_elems(head_size: int) -> int:
     return packed_bytes(head_size) // 2
 
 
+def _split_p12_kv_cache(kv_cache, head_size: int):
+    """Return (key_cache, value_cache) views of shape [num_blocks, block_size, num_kv_heads, packed_elems],
+    supporting both 5D [B, 2, BS, Hkv, pe] (1Cat-vLLM / vLLM <=0.11) and 4D [B, Hkv, BS, 2*pe] (upstream vLLM main).
+    Returns None if kv_cache is not a p12-KV packed tensor.
+    """
+    if kv_cache is None:
+        return None
+    pe = packed_elems(head_size)
+    if kv_cache.ndim == 5 and kv_cache.shape[-1] == pe:
+        return kv_cache.unbind(1)
+    if kv_cache.ndim == 4 and kv_cache.shape[-1] == 2 * pe:
+        return kv_cache[..., :pe].transpose(1, 2), kv_cache[..., pe:].transpose(1, 2)
+    return None
+
+
 def _find_lib_path() -> str | None:
     env_p = os.environ.get("YUZURI_1CAT_P12_KV_LIB", "").strip()
     if env_p and os.path.exists(env_p):
@@ -295,6 +310,7 @@ def _hook_kv_spec(m) -> None:
                     _enabled()
                     and _triton_backend_allowed()
                     and _find_lib_path() is not None
+                    and getattr(self, "state_content_bytes", None) is None
                     and self.head_size in SUPPORTED_HEAD_DIMS
                     and self.dtype in (torch.float16, torch.bfloat16)
                     and not getattr(self.kv_quant_mode, "is_nvfp4", False)
@@ -328,39 +344,64 @@ def _hook_triton_attn(m) -> None:
     except Exception:
         ua_params = None
 
-    # 1. Hook get_kv_cache_shape
-    orig_shape = backend_cls.get_kv_cache_shape
+    # 1a. Hook get_kv_cache_shape (1Cat-vLLM / vLLM <=0.11 5D layout)
+    orig_shape = getattr(backend_cls, "get_kv_cache_shape", None)
+    if orig_shape is not None:
+        @staticmethod
+        def _p12_get_kv_cache_shape(
+            num_blocks: int,
+            block_size: int,
+            num_kv_heads: int,
+            head_size: int,
+            cache_dtype_str: str = "auto",
+        ) -> tuple[int, ...]:
+            if (
+                head_size in SUPPORTED_HEAD_DIMS
+                and cache_dtype_str in ("auto", "half", "float16", "bfloat16")
+            ):
+                if block_size % 16 != 0:
+                    raise ValueError("Block size must be a multiple of 16.")
+                return (num_blocks, 2, block_size, num_kv_heads, packed_elems(head_size))
+            return orig_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str)
 
-    @staticmethod
-    def _p12_get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        if (
-            head_size in SUPPORTED_HEAD_DIMS
-            and cache_dtype_str in ("auto", "half", "float16", "bfloat16")
-        ):
-            if block_size % 16 != 0:
-                raise ValueError("Block size must be a multiple of 16.")
-            return (num_blocks, 2, block_size, num_kv_heads, packed_elems(head_size))
-        return orig_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str)
+        backend_cls.get_kv_cache_shape = _p12_get_kv_cache_shape
 
-    backend_cls.get_kv_cache_shape = _p12_get_kv_cache_shape
+    # 1b. Hook customize_spec (upstream vLLM main 4D packed layout via state_content_bytes)
+    orig_customize = getattr(backend_cls, "customize_spec", None)
+    if orig_customize is not None:
+        from dataclasses import replace as _dc_replace
+
+        @classmethod
+        def _p12_customize_spec(cls, spec):
+            spec = orig_customize(spec)
+            if (
+                _enabled()
+                and getattr(spec, "state_content_bytes", None) is None
+                and getattr(spec, "head_size", None) in SUPPORTED_HEAD_DIMS
+                and getattr(spec, "head_size_v", getattr(spec, "head_size", None)) == getattr(spec, "head_size", None)
+                and getattr(spec, "dtype", None) in (torch.float16, torch.bfloat16)
+                and not getattr(getattr(spec, "kv_quant_mode", None), "is_nvfp4", False)
+                and not getattr(getattr(spec, "kv_quant_mode", None), "is_per_token_head", False)
+                and not getattr(getattr(spec, "kv_quant_mode", None), "is_fp8", False)
+            ):
+                return _dc_replace(spec, state_content_bytes=2 * packed_bytes(spec.head_size))
+            return spec
+
+        backend_cls.customize_spec = _p12_customize_spec
 
     # 2. Hook do_kv_cache_update
     def _make_update(orig):
         def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
-            if (
-                self.head_size in SUPPORTED_HEAD_DIMS
-                and kv_cache is not None
-                and kv_cache.ndim == 5
-                and kv_cache.shape[-1] == packed_elems(self.head_size)
-                and self.attn_type not in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
-            ):
-                key_cache, value_cache = kv_cache.unbind(1)
+            split_kv = (
+                _split_p12_kv_cache(kv_cache, self.head_size)
+                if (
+                    self.head_size in SUPPORTED_HEAD_DIMS
+                    and self.attn_type not in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
+                )
+                else None
+            )
+            if split_kv is not None:
+                key_cache, value_cache = split_kv
                 num_blocks = key_cache.shape[0]
                 block_size = key_cache.shape[1]
                 num_kv_heads = key_cache.shape[2]
@@ -409,14 +450,16 @@ def _hook_triton_attn(m) -> None:
             output_block_scale=None,
         ):
             global _LOGGED
-            if (
-                attn_metadata is None
-                or kv_cache is None
-                or kv_cache.ndim != 5
-                or self.head_size not in SUPPORTED_HEAD_DIMS
-                or kv_cache.shape[-1] != packed_elems(self.head_size)
-                or self.attn_type in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
-            ):
+            split_kv = (
+                _split_p12_kv_cache(kv_cache, self.head_size)
+                if (
+                    attn_metadata is not None
+                    and self.head_size in SUPPORTED_HEAD_DIMS
+                    and self.attn_type not in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
+                )
+                else None
+            )
+            if split_kv is None:
                 return orig(self, layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale)
 
             if not _LOGGED:
@@ -428,7 +471,7 @@ def _hook_triton_attn(m) -> None:
                 )
 
             num_actual_tokens = attn_metadata.num_actual_tokens
-            key_cache, value_cache = kv_cache.unbind(1)
+            key_cache, value_cache = split_kv
             num_blocks = key_cache.shape[0]
             block_size = key_cache.shape[1]
             num_kv_heads = key_cache.shape[2]

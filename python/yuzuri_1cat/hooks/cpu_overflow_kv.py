@@ -191,8 +191,10 @@ def overflow_attention_req(
 
 def _hook_kv_utils(m) -> None:
     q_cls = getattr(m, "FreeKVCacheBlockQueue", None)
+    has_cfg = hasattr(m, "get_kv_cache_configs")
     if _overflow_bytes() <= 0:
-        _seam.check(m, "get_kv_cache_configs", ["vllm_config", "kv_cache_specs", "available_memory"])
+        if has_cfg:
+            _seam.check(m, "get_kv_cache_configs", ["vllm_config", "kv_cache_specs", "available_memory"])
         if q_cls is not None:
             _seam.check(q_cls, "__init__", ["self", "blocks"])
             _seam.check(q_cls, "popleft", ["self"])
@@ -204,26 +206,27 @@ def _hook_kv_utils(m) -> None:
             _seam.check(q_cls, "get_all_free_blocks", ["self"])
         return
 
-    def _make(orig):
-        def get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
-            ob = _overflow_bytes()
-            expanded = [mem + ob for mem in available_memory]
-            cfgs = orig(vllm_config, kv_cache_specs, expanded)
-            if cfgs:
-                total_bytes = sum(t.size for t in cfgs[0].kv_cache_tensors)
-                n_gpu, n_cpu = compute_split(cfgs[0].num_blocks, total_bytes, ob)
-                _STATE["n_gpu"] = n_gpu
-                _STATE["n_cpu"] = n_cpu
-                print(
-                    f"[yuzuri-1cat] cpu_overflow_kv: total={cfgs[0].num_blocks} blocks "
-                    f"(GPU={n_gpu}, CPU_overflow={n_cpu}, +{ob / (1 << 30):.2f} GiB/GPU pinned RAM)",
-                    flush=True,
-                )
-            return cfgs
+    if has_cfg:
+        def _make(orig):
+            def get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
+                ob = _overflow_bytes()
+                expanded = [mem + ob for mem in available_memory]
+                cfgs = orig(vllm_config, kv_cache_specs, expanded)
+                if cfgs:
+                    total_bytes = sum(t.size for t in cfgs[0].kv_cache_tensors)
+                    n_gpu, n_cpu = compute_split(cfgs[0].num_blocks, total_bytes, ob)
+                    _STATE["n_gpu"] = n_gpu
+                    _STATE["n_cpu"] = n_cpu
+                    print(
+                        f"[yuzuri-1cat] cpu_overflow_kv: total={cfgs[0].num_blocks} blocks "
+                        f"(GPU={n_gpu}, CPU_overflow={n_cpu}, +{ob / (1 << 30):.2f} GiB/GPU pinned RAM)",
+                        flush=True,
+                    )
+                return cfgs
 
-        return get_kv_cache_configs
+            return get_kv_cache_configs
 
-    _seam.wrap(m, "get_kv_cache_configs", ["vllm_config", "kv_cache_specs", "available_memory"], _make)
+        _seam.wrap(m, "get_kv_cache_configs", ["vllm_config", "kv_cache_specs", "available_memory"], _make)
 
     if q_cls is None:
         return
@@ -806,7 +809,47 @@ def _hook_attn_utils_v2(m) -> None:
     _seam.wrap(m, "build_attn_metadata", ["attn_groups", "num_reqs", "num_tokens", "..."], _make_build_meta)
 
 
+def _hook_kv_planning(m) -> None:
+    """Upstream vLLM main: get_kv_cache_configs(vllm_config, layer_configs, available_memory, global_kv_cache_groups)."""
+    if not hasattr(m, "get_kv_cache_configs"):
+        return
+    if _overflow_bytes() <= 0:
+        _seam.check(
+            m,
+            "get_kv_cache_configs",
+            ["vllm_config", "layer_configs", "available_memory", "global_kv_cache_groups"],
+        )
+        return
+
+    def _make(orig):
+        def get_kv_cache_configs(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+            ob = _overflow_bytes()
+            expanded = [mem + ob for mem in available_memory]
+            cfgs = orig(vllm_config, layer_configs, expanded, global_kv_cache_groups)
+            if cfgs:
+                total_bytes = sum(t.size for t in cfgs[0].kv_cache_tensors)
+                n_gpu, n_cpu = compute_split(cfgs[0].num_blocks, total_bytes, ob)
+                _STATE["n_gpu"] = n_gpu
+                _STATE["n_cpu"] = n_cpu
+                print(
+                    f"[yuzuri-1cat] cpu_overflow_kv (upstream): total={cfgs[0].num_blocks} blocks "
+                    f"(GPU={n_gpu}, CPU_overflow={n_cpu}, +{ob / (1 << 30):.2f} GiB/GPU pinned RAM)",
+                    flush=True,
+                )
+            return cfgs
+
+        return get_kv_cache_configs
+
+    _seam.wrap(
+        m,
+        "get_kv_cache_configs",
+        ["vllm_config", "layer_configs", "available_memory", "global_kv_cache_groups"],
+        _make,
+    )
+
+
 _finder.after_import("vllm.v1.core.kv_cache_utils", _hook_kv_utils, hook_name=HOOK)
+_finder.after_import("vllm.v1.core.kv_cache_planning", _hook_kv_planning, hook_name=HOOK)
 _finder.after_import("vllm.v1.core.block_pool", _hook_block_pool, hook_name=HOOK)
 _finder.after_import("vllm.v1.worker.gpu_model_runner", _hook_runner, hook_name=HOOK)
 _finder.after_import("vllm.v1.worker.gpu.attn_utils", _hook_attn_utils_v2, hook_name=HOOK)

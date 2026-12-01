@@ -538,6 +538,9 @@ def _hook(m) -> None:
 
         return forward
 
+    if getattr(cls, "_yuzuri_p12_moe_hooked", False):
+        return
+    cls._yuzuri_p12_moe_hooked = True
     _seam.wrap(cls, "create_weights", ["self", "layer", "..."], _make_create)
     _seam.wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_after)
     _seam.wrap(cls, "forward_cuda", ["self", "layer", "x", "..."], _make_fwd)
@@ -546,6 +549,11 @@ def _hook(m) -> None:
 
 _finder.after_import(
     "vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method",
+    _hook,
+    hook_name=HOOK,
+)
+_finder.after_import(
+    "vllm.model_executor.layers.fused_moe.layer",
     _hook,
     hook_name=HOOK,
 )
