@@ -47,9 +47,9 @@ For multi-token verification (`q_len > 1`, such as MTP3 or speculative decoding)
   - **SM80+ (`--dtype bfloat16`)**: Unpacks bit-exact BF16 weights (`unpack_bf16_u16` / `p12_moe_unpack_range_bf16`) directly into BF16 scratch for BF16 Tensor Core cuBLAS — **zero FP16 conversion on prefill as well**.
   - **SM70 / SM75 (`--dtype half`)**: Unpacks into FP16 scratch (≤ 24 MB for MoE via `p12_moe_unpack_range_h16` + `torch.bmm`) for FP16 Tensor Core cuBLAS (values outside FP16 normal/subnormal range flush to `0.0` or overflow to `±inf` via `__float2half`).
 - **`p12-KV` cache (`YUZURI_1CAT_P12_KV=1`)**:
-  - **SM80+ (`--dtype bfloat16`)**: Stores BF16 K/V activations bit-for-bit in 12-bit `p12` exponent+mantissa planes + per-layer CSR escape ring (0 quantization error against BF16 KV).
+  - **SM80+ (`--dtype bfloat16`)**: Stores BF16 K/V activations bit-for-bit in 12-bit `p12` exponent+mantissa planes + per-block self-reclaiming CSR escape pool (0 quantization error against BF16 KV).
   - **SM70 / SM75 (`--dtype half`)**: Upstream K/V activations are FP16 (10-bit mantissa); the packer rounds them to BF16 (7-bit mantissa via round-to-nearest-even `f32_to_bf16_rn`), matching BF16 precision rather than preserving FP16's extra 3 mantissa bits.
-  - **Escape ring capacity**: Each layer allocates a per-layer escape ring (`YUZURI_1CAT_P12_KV_RING_CAP`, default `65536` entries ≈ 1.7M tokens/layer at the measured 0.015% escape rate). Drop counters are checked periodically and on prefill chunks; any overflow logs a warning to `stderr` (and raises `RuntimeError` if `YUZURI_1CAT_P12_KV_STRICT=1`).
+  - **Per-block self-reclaiming escape pool**: Each `(physical_block, kv_head)` owns a fixed escape slice (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `32` entries/block, >20× headroom over the measured 0.015% escape rate) whose cursor automatically resets whenever vLLM reuses a block (`slot % block_size == 0`) — eliminating monotonic saturation on long-running servers. Drop counters are still monitored periodically and on prefill chunks; any per-block overflow logs a warning to `stderr` (and raises `RuntimeError` if `YUZURI_1CAT_P12_KV_STRICT=1`).
 - **Non-packed tensors & activations**: Follow `--dtype` (`bfloat16` on SM80+, `half` on SM70/SM75).
 
 ---

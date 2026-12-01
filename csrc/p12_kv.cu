@@ -53,6 +53,34 @@ __device__ __forceinline__ float warp_sum(float v) {
 // ---------------------------------------------------------------------------
 // 1. Inline GPU Packer
 // ---------------------------------------------------------------------------
+// 1a. Per-block escape cursor reset on block reuse (slot % block_size == 0).
+//     Runs immediately before p12_kv_pack_inline_kernel on the same stream so
+//     even a prefill writing slots 0..block_size-1 simultaneously is race-free
+//     and reclaims 100% of a reused block's escape slice automatically.
+// ---------------------------------------------------------------------------
+__global__ void p12_kv_reset_reused_blocks_kernel(
+    const int64_t* __restrict__ slot_mapping,
+    uint32_t* __restrict__ esc_blk_cur,
+    int num_tokens,
+    int block_size,
+    int num_kv_heads
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_tokens) return;
+    int64_t flat_slot = slot_mapping[idx];
+    if (flat_slot < 0) return;
+    if ((flat_slot % block_size) == 0) {
+        size_t pblk = (size_t)(flat_slot / block_size);
+        for (int h = 0; h < num_kv_heads; ++h) {
+            esc_blk_cur[pblk * (size_t)num_kv_heads + (size_t)h] = 0u;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Inline Packer: pack [num_tokens, num_kv_heads, D] -> kv_cache
+//     Uses a per-(block, kv_head) escape pool that self-reclaims on block reuse.
+// ---------------------------------------------------------------------------
 template <int HEAD_DIM, bool SRC_BF16>
 __global__ void p12_kv_pack_inline_kernel(
     const void* __restrict__ src_raw,
@@ -60,9 +88,10 @@ __global__ void p12_kv_pack_inline_kernel(
     const int64_t* __restrict__ slot_mapping,
     uint8_t* __restrict__ dst_cache,
     int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
-    uint32_t* __restrict__ esc_ring,
-    uint32_t* __restrict__ esc_cursor,
-    uint32_t ring_cap,
+    uint32_t* __restrict__ esc_pool,
+    uint32_t* __restrict__ esc_blk_cur,
+    uint32_t* __restrict__ esc_drop,
+    uint32_t esc_per_block,
     int block_size,
     int num_kv_heads
 ) {
@@ -161,12 +190,14 @@ __global__ void p12_kv_pack_inline_kernel(
     if (lane == 0) {
         uint4* meta_ptr = reinterpret_cast<uint4*>(vec_ptr + HEAD_DIM + (HEAD_DIM >> 1));
         if (total_esc > 0) {
-            uint32_t cur = atomicAdd(&esc_cursor[0], (uint32_t)total_esc);
-            if (cur + (uint32_t)total_esc <= ring_cap) {
-                ring_base = cur;
-                *meta_ptr = make_uint4(base, cur, (uint32_t)total_esc, P12_KV_MAGIC);
+            size_t bh_idx = (size_t)blk * (size_t)num_kv_heads + (size_t)h;
+            uint32_t local_cur = atomicAdd(&esc_blk_cur[bh_idx], (uint32_t)total_esc);
+            if (local_cur + (uint32_t)total_esc <= esc_per_block) {
+                uint32_t abs_off = (uint32_t)(bh_idx * (size_t)esc_per_block) + local_cur;
+                ring_base = abs_off;
+                *meta_ptr = make_uint4(base, abs_off, (uint32_t)total_esc, P12_KV_MAGIC);
             } else {
-                atomicAdd(&esc_cursor[1], (uint32_t)total_esc);
+                atomicAdd(&esc_drop[0], (uint32_t)total_esc);
                 *meta_ptr = make_uint4(base, 0u, 0u, P12_KV_MAGIC);
                 ring_base = 0xFFFFFFFFu;
             }
@@ -177,7 +208,7 @@ __global__ void p12_kv_pack_inline_kernel(
     ring_base = __shfl_sync(0xffffffffu, ring_base, 0);
     if (total_esc > 0 && ring_base != 0xFFFFFFFFu) {
         for (int i = 0; i < lane_esc; ++i) {
-            esc_ring[ring_base + my_off + i] = lane_esc_buf[i];
+            esc_pool[ring_base + my_off + i] = lane_esc_buf[i];
         }
     }
 }
@@ -875,16 +906,21 @@ void p12_kv_pack_inline(
     const void* src, int64_t src_s0, int64_t src_s1,
     const void* slot_mapping,
     void* dst_cache, int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
-    void* esc_ring, void* esc_cursor, uint32_t ring_cap,
+    void* esc_pool, void* esc_blk_cur, void* esc_drop, uint32_t esc_per_block,
     int num_tokens, int block_size, int num_kv_heads, int head_dim, int src_is_bf16, void* stream
 ) {
     int total_vecs = num_tokens * num_kv_heads;
     if (total_vecs <= 0) return;
     cudaStream_t st = (cudaStream_t)stream;
+    int reset_blocks = (num_tokens + 255) / 256;
+    p12_kv_reset_reused_blocks_kernel<<<reset_blocks, 256, 0, st>>>(
+        (const int64_t*)slot_mapping, (uint32_t*)esc_blk_cur,
+        num_tokens, block_size, num_kv_heads);
 #define LAUNCH_PACK(D, BF) p12_kv_pack_inline_kernel<D, BF><<<total_vecs, 32, 0, st>>>( \
     src, src_s0, src_s1, (const int64_t*)slot_mapping, (uint8_t*)dst_cache, \
-    dst_blk_bytes, dst_slot_bytes, dst_head_bytes, (uint32_t*)esc_ring, (uint32_t*)esc_cursor, \
-    ring_cap, block_size, num_kv_heads)
+    dst_blk_bytes, dst_slot_bytes, dst_head_bytes, \
+    (uint32_t*)esc_pool, (uint32_t*)esc_blk_cur, (uint32_t*)esc_drop, \
+    esc_per_block, block_size, num_kv_heads)
     if (src_is_bf16) {
         if (head_dim == 128) LAUNCH_PACK(128, true);
         else if (head_dim == 256) LAUNCH_PACK(256, true);

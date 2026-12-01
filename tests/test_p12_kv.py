@@ -34,50 +34,106 @@ class TestP12KvLayoutCPU(unittest.TestCase):
         from contextlib import redirect_stderr
         from yuzuri_1cat.hooks import p12_kv
 
-        class _FakeCur:
-            def __init__(self, used, dropped):
-                self._v = [used, dropped]
+        class _FakeTensor1:
+            def __init__(self, vals):
+                self._v = list(vals)
 
             def __getitem__(self, idx):
                 v = self._v[idx]
                 return type("_Scalar", (), {"item": lambda self: v})()
 
-            def tolist(self):
-                return list(self._v)
+            def sum(self):
+                s = sum(self._v)
+                return type("_Scalar", (), {"item": lambda self: s})()
 
         impl = type("_Impl", (), {})()
-        k_cur = _FakeCur(65536, 3)
-        v_cur = _FakeCur(120, 0)
-        impl._p12_kv_rings = (None, k_cur, None, v_cur, 65536)
+        k_blk_cur = _FakeTensor1([4, 8, 32])
+        k_drop = _FakeTensor1([3])
+        v_blk_cur = _FakeTensor1([1, 2, 0])
+        v_drop = _FakeTensor1([0])
+        impl._p12_kv_rings = (None, k_blk_cur, k_drop, None, v_blk_cur, v_drop, 96, 32)
         stats = p12_kv.get_escape_ring_stats(impl)
+        self.assertEqual(stats["k_active"], 44)
         self.assertEqual(stats["k_dropped"], 3)
+        self.assertEqual(stats["esc_per_block"], 32)
 
         buf = io.StringIO()
         prev = os.environ.get("YUZURI_1CAT_P12_KV_STRICT")
         try:
             os.environ["YUZURI_1CAT_P12_KV_STRICT"] = "0"
             with redirect_stderr(buf):
-                p12_kv._check_ring_overflow(impl, k_cur, v_cur, 65536, num_tokens=128)
-            self.assertIn("WARNING: p12-kv escape ring overflowed", buf.getvalue())
+                p12_kv._check_ring_overflow(impl, k_drop, v_drop, 32, num_tokens=128)
+            self.assertIn("WARNING: p12-kv per-block escape pool overflowed", buf.getvalue())
 
             os.environ["YUZURI_1CAT_P12_KV_STRICT"] = "1"
-            k_cur._v[1] = 5
+            k_drop._v[0] = 5
             with redirect_stderr(io.StringIO()):
                 with self.assertRaises(RuntimeError):
-                    p12_kv._check_ring_overflow(impl, k_cur, v_cur, 65536, num_tokens=128)
+                    p12_kv._check_ring_overflow(impl, k_drop, v_drop, 32, num_tokens=128)
         finally:
             if prev is None:
                 os.environ.pop("YUZURI_1CAT_P12_KV_STRICT", None)
             else:
                 os.environ["YUZURI_1CAT_P12_KV_STRICT"] = prev
 
-    def test_swiglu_hook_checks_bias_guard(self):
-        import inspect
+    def test_swiglu_hook_falls_back_when_bias_present(self):
+        import os
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed")
         from yuzuri_1cat.hooks import p12_linear
 
-        src = inspect.getsource(p12_linear._make_swiglu_mlp_hook)
-        self.assertIn('getattr(gup, "bias", None) is None', src)
         self.assertFalse(hasattr(p12_linear, "_hook_qwen_mlp"))
+
+        class SiluAndMul:
+            pass
+
+        class FakeGateUpProj:
+            def __init__(self, bias):
+                self._p12_lut_lo = 0
+                self._p12_lut_hi = 0
+                self._p12_rows = 16
+                self.bias = bias
+
+        class FakeLlamaMLP:
+            def __init__(self, bias):
+                self.gate_up_proj = FakeGateUpProj(bias)
+                self.act_fn = SiluAndMul()
+                self.orig_calls = 0
+
+            def forward(self, x):
+                self.orig_calls += 1
+                return ("orig", x)
+
+        fake_mod = type("_FakeMod", (), {"FakeLlamaMLP": FakeLlamaMLP})()
+        prev_lin = os.environ.get("YUZURI_1CAT_P12_LINEAR")
+        prev_act = os.environ.get("YUZURI_1CAT_P12_FUSED_ACT")
+        try:
+            os.environ["YUZURI_1CAT_P12_LINEAR"] = "1"
+            os.environ["YUZURI_1CAT_P12_FUSED_ACT"] = "1"
+            p12_linear._make_swiglu_mlp_hook("FakeLlamaMLP")(fake_mod)
+
+            # With bias present: MUST fall back to original forward, never fused gate_up_act.
+            mlp_with_bias = FakeLlamaMLP(bias=object())
+            out = mlp_with_bias.forward("inp")
+            self.assertEqual(out, ("orig", "inp"))
+            self.assertEqual(mlp_with_bias.orig_calls, 1)
+
+            # Without bias: wrapper enters fused branch (fails on missing p12_sm instead of calling orig).
+            mlp_no_bias = FakeLlamaMLP(bias=None)
+            with self.assertRaises(AttributeError):
+                mlp_no_bias.forward("inp")
+            self.assertEqual(mlp_no_bias.orig_calls, 0)
+        finally:
+            if prev_lin is None:
+                os.environ.pop("YUZURI_1CAT_P12_LINEAR", None)
+            else:
+                os.environ["YUZURI_1CAT_P12_LINEAR"] = prev_lin
+            if prev_act is None:
+                os.environ.pop("YUZURI_1CAT_P12_FUSED_ACT", None)
+            else:
+                os.environ["YUZURI_1CAT_P12_FUSED_ACT"] = prev_act
 
 
 _CUDA_OK, _CUDA_REASON = _cuda_ready()
@@ -117,43 +173,46 @@ class TestP12KvProductionCUDA(unittest.TestCase):
             K_bf[2, 1, 7] = -1e4
             perm_blks = torch.randperm(num_blocks, device=dev)[: T // B].to(torch.int32)
             slot_map = (perm_blks.to(torch.int64).unsqueeze(1) * B + torch.arange(B, device=dev).unsqueeze(0)).reshape(-1)
-            cap = 65536
-            k_ring = torch.empty(cap, dtype=torch.int32, device=dev)
-            k_cur = torch.zeros(2, dtype=torch.int32, device=dev)
-            v_ring = torch.empty(cap, dtype=torch.int32, device=dev)
-            v_cur = torch.zeros(2, dtype=torch.int32, device=dev)
+            esc_per_block = 32
+            total_bh = num_blocks * H_kv
+            cap = total_bh * esc_per_block
+            k_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+            k_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+            k_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+            v_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+            v_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+            v_drop = torch.zeros(1, dtype=torch.int32, device=dev)
 
             self.lib.p12_kv_pack_inline(
                 K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slot_map.data_ptr(),
                 k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
-                k_ring.data_ptr(), k_cur.data_ptr(), cap, T, B, H_kv, D, 1, stream,
+                k_pool.data_ptr(), k_blk_cur.data_ptr(), k_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
             )
             self.lib.p12_kv_pack_inline(
                 V_bf.data_ptr(), V_bf.stride(0), V_bf.stride(1), slot_map.data_ptr(),
                 v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b,
-                v_ring.data_ptr(), v_cur.data_ptr(), cap, T, B, H_kv, D, 1, stream,
+                v_pool.data_ptr(), v_blk_cur.data_ptr(), v_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
             )
 
             # Bit-exact gather-unpack
             k_unp = torch.empty((T // B, B, H_kv, D), dtype=torch.bfloat16, device=dev)
             self.lib.p12_kv_unpack_blocks_inline(
                 k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
-                k_ring.data_ptr(), cap, perm_blks.data_ptr(), k_unp.data_ptr(), T // B, B, H_kv, D, 1, stream,
+                k_pool.data_ptr(), cap, perm_blks.data_ptr(), k_unp.data_ptr(), T // B, B, H_kv, D, 1, stream,
             )
             torch.cuda.synchronize(dev)
             orig_i32 = K_bf.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
             orig_i32 = torch.where(orig_i32 == 0x8000, torch.zeros_like(orig_i32), orig_i32)
             got_i32 = k_unp.reshape(T, H_kv, D).cpu().view(torch.int16).to(torch.int32) & 0xFFFF
             self.assertEqual(int((orig_i32 != got_i32).sum().item()), 0)
-            self.assertEqual(int(k_cur[1].item()), 0)
+            self.assertEqual(int(k_drop[0].item()), 0)
 
             # Cooperative multi-query (q_len=4) FlashDecoding accuracy
             K_bf[2, 1, 7] = 0.5
-            k_cur.zero_()
             self.lib.p12_kv_pack_inline(
                 K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slot_map.data_ptr(),
                 k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
-                k_ring.data_ptr(), k_cur.data_ptr(), cap, T, B, H_kv, D, 1, stream,
+                k_pool.data_ptr(), k_blk_cur.data_ptr(), k_drop.data_ptr(), esc_per_block, T, B, H_kv, D, 1, stream,
             )
             q_len = 4
             Q = torch.randn((q_len, H_q, D), dtype=torch.float16, device=dev) * 0.5
@@ -165,8 +224,8 @@ class TestP12KvProductionCUDA(unittest.TestCase):
             scale = 1.0 / math.sqrt(D)
             self.lib.p12_kv_decode_coop_inline_launch(
                 Q.data_ptr(), Q.stride(0), Q.stride(1),
-                k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b, k_ring.data_ptr(),
-                v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b, v_ring.data_ptr(), cap,
+                k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b, k_pool.data_ptr(),
+                v_cache.data_ptr(), v_cache.stride(0) * elem_b, v_cache.stride(1) * elem_b, v_cache.stride(2) * elem_b, v_pool.data_ptr(), cap,
                 bt.data_ptr(), sl.data_ptr(), po.data_ptr(), pm.data_ptr(), ps.data_ptr(),
                 out.data_ptr(), out.stride(0), out.stride(1),
                 1, q_len, H_q, H_kv, D, B, bt.stride(0), splits, 0, scale, 0.0, 0, stream,
@@ -228,11 +287,18 @@ class TestP12KvProductionCUDA(unittest.TestCase):
             max_blks = (max_T + block_size - 1) // block_size
             pe = packed_elems(D)
             dt = torch.bfloat16 if use_bf16 else torch.float16
-            kc = torch.zeros((B * max_blks + 1, block_size, Hkv, pe), dtype=torch.float16, device=dev)
+            num_blks_alloc = B * max_blks + 1
+            kc = torch.zeros((num_blks_alloc, block_size, Hkv, pe), dtype=torch.float16, device=dev)
             vc = torch.zeros_like(kc)
-            ring_cap = 65536
-            kr, kcur = torch.empty(ring_cap, dtype=torch.int32, device=dev), torch.zeros(2, dtype=torch.int32, device=dev)
-            vr, vcur = torch.empty(ring_cap, dtype=torch.int32, device=dev), torch.zeros(2, dtype=torch.int32, device=dev)
+            esc_per_block = 32
+            total_bh = num_blks_alloc * Hkv
+            ring_cap = total_bh * esc_per_block
+            kr = torch.empty(ring_cap, dtype=torch.int32, device=dev)
+            kcur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+            kdrop = torch.zeros(1, dtype=torch.int32, device=dev)
+            vr = torch.empty(ring_cap, dtype=torch.int32, device=dev)
+            vcur = torch.zeros(total_bh, dtype=torch.int32, device=dev)
+            vdrop = torch.zeros(1, dtype=torch.int32, device=dev)
             k_ref = torch.randn((B, max_T, Hkv, D), dtype=dt, device=dev) * 0.5
             v_ref = torch.randn((B, max_T, Hkv, D), dtype=dt, device=dev) * 0.5
             bt = torch.zeros((B, max_blks), dtype=torch.int32, device=dev)
@@ -250,11 +316,11 @@ class TestP12KvProductionCUDA(unittest.TestCase):
             lib.p12_kv_pack_inline(
                 k_in.data_ptr(), k_in.stride(0), k_in.stride(1), slots_t.data_ptr(),
                 kc.data_ptr(), kc.stride(0)*2, kc.stride(1)*2, kc.stride(2)*2,
-                kr.data_ptr(), kcur.data_ptr(), ring_cap, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
+                kr.data_ptr(), kcur.data_ptr(), kdrop.data_ptr(), esc_per_block, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
             lib.p12_kv_pack_inline(
                 v_in.data_ptr(), v_in.stride(0), v_in.stride(1), slots_t.data_ptr(),
                 vc.data_ptr(), vc.stride(0)*2, vc.stride(1)*2, vc.stride(2)*2,
-                vr.data_ptr(), vcur.data_ptr(), ring_cap, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
+                vr.data_ptr(), vcur.data_ptr(), vdrop.data_ptr(), esc_per_block, len(slots), block_size, Hkv, D, 1 if use_bf16 else 0, stream)
             q = torch.randn((B * q_len, Hq, D), dtype=dt, device=dev) * 0.5
             o = torch.empty_like(q)
             sl_t = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
@@ -286,6 +352,55 @@ class TestP12KvProductionCUDA(unittest.TestCase):
                         ref[b * q_len + qi, hq] = torch.softmax(s, dim=0) @ v_ref[b, t_start:t_end, hkv].float()
             diff = (o.float() - ref).abs().max().item()
             self.assertLess(diff, 0.02 if use_bf16 else 0.004)
+
+    def test_per_block_escape_reclamation_on_reuse(self):
+        """Reusing a KV block 50 times with outliers must reclaim its per-block escape slice with 0 drops and 0 bit errors."""
+        torch = self.torch
+        p12_kv = self.p12_kv
+        dev = self.dev
+        stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+        D, B, H_kv = 256, 16, 2
+        esc_per_block = 8  # tiny per-block slice; 50 reuses x 4 escapes/block = 200 escapes >> 8
+        pe = p12_kv.packed_elems(D)
+        kv_cache = torch.empty((1, 2, B, H_kv, pe), dtype=torch.float16, device=dev)
+        k_cache, _ = kv_cache.unbind(1)
+        elem_b = k_cache.element_size()
+        cap = 1 * H_kv * esc_per_block
+        k_pool = torch.empty(cap, dtype=torch.int32, device=dev)
+        k_blk_cur = torch.zeros(H_kv, dtype=torch.int32, device=dev)
+        k_drop = torch.zeros(1, dtype=torch.int32, device=dev)
+        slot_map = torch.arange(B, dtype=torch.int64, device=dev)
+        blks = torch.tensor([0], dtype=torch.int32, device=dev)
+
+        last_k = None
+        for it in range(50):
+            K_bf = torch.full((B, H_kv, D), 1.0, dtype=torch.bfloat16, device=dev)
+            # Inject 4 extreme outliers per head per block (200 total across 50 reuses into an 8-entry slice)
+            K_bf[0, 0, 1] = 1e-20
+            K_bf[3, 0, 7] = -1e4
+            K_bf[7, 0, 19] = 1e-18
+            K_bf[15, 0, 250] = float(1000.0 + it * 16.0)
+            K_bf[0, 1, 2] = 1e-22
+            K_bf[12, 1, 88] = -2e4
+            self.lib.p12_kv_pack_inline(
+                K_bf.data_ptr(), K_bf.stride(0), K_bf.stride(1), slot_map.data_ptr(),
+                k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+                k_pool.data_ptr(), k_blk_cur.data_ptr(), k_drop.data_ptr(), esc_per_block,
+                B, B, H_kv, D, 1, stream,
+            )
+            last_k = K_bf
+
+        k_unp = torch.empty((1, B, H_kv, D), dtype=torch.bfloat16, device=dev)
+        self.lib.p12_kv_unpack_blocks_inline(
+            k_cache.data_ptr(), k_cache.stride(0) * elem_b, k_cache.stride(1) * elem_b, k_cache.stride(2) * elem_b,
+            k_pool.data_ptr(), cap, blks.data_ptr(), k_unp.data_ptr(), 1, B, H_kv, D, 1, stream,
+        )
+        torch.cuda.synchronize(dev)
+        self.assertEqual(int(k_drop[0].item()), 0)
+        orig_i32 = last_k.cpu().view(torch.int16).to(torch.int32) & 0xFFFF
+        got_i32 = k_unp.reshape(B, H_kv, D).cpu().view(torch.int16).to(torch.int32) & 0xFFFF
+        self.assertEqual(int((orig_i32 != got_i32).sum().item()), 0)
 
 
 if __name__ == "__main__":

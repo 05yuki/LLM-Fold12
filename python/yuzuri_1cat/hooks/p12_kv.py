@@ -71,7 +71,7 @@ def _get_lib():
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.p12_kv_unpack_blocks_inline.restype = None
@@ -128,17 +128,21 @@ def _choose_splits(
     return min(splits, 160)
 
 
-def _ensure_layer_rings(impl, device):
+def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int):
     import torch
+    esc_per_block = int(os.environ.get("YUZURI_1CAT_P12_KV_ESC_PER_BLOCK", "32"))
+    total_bh = max(1, int(num_blocks) * int(num_kv_heads))
+    pool_cap = total_bh * esc_per_block
     rings = getattr(impl, "_p12_kv_rings", None)
-    if rings is not None:
+    if rings is not None and rings[6] >= pool_cap and rings[7] == esc_per_block:
         return rings
-    cap = int(os.environ.get("YUZURI_1CAT_P12_KV_RING_CAP", "65536"))
-    k_ring = torch.empty(cap, dtype=torch.int32, device=device)
-    k_cur = torch.zeros(2, dtype=torch.int32, device=device)
-    v_ring = torch.empty(cap, dtype=torch.int32, device=device)
-    v_cur = torch.zeros(2, dtype=torch.int32, device=device)
-    rings = (k_ring, k_cur, v_ring, v_cur, cap)
+    k_pool = torch.empty(pool_cap, dtype=torch.int32, device=device)
+    k_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=device)
+    k_drop = torch.zeros(1, dtype=torch.int32, device=device)
+    v_pool = torch.empty(pool_cap, dtype=torch.int32, device=device)
+    v_blk_cur = torch.zeros(total_bh, dtype=torch.int32, device=device)
+    v_drop = torch.zeros(1, dtype=torch.int32, device=device)
+    rings = (k_pool, k_blk_cur, k_drop, v_pool, v_blk_cur, v_drop, pool_cap, esc_per_block)
     impl._p12_kv_rings = rings
     impl._p12_kv_pack_calls = 0
     impl._p12_kv_last_dropped = 0
@@ -146,40 +150,43 @@ def _ensure_layer_rings(impl, device):
 
 
 def get_escape_ring_stats(impl) -> dict[str, int]:
-    """Return (k_used, k_dropped, v_used, v_dropped, cap) for a layer's p12-KV escape rings."""
+    """Return active/dropped escape counts and pool sizing for a layer's p12-KV per-block escape pool."""
     rings = getattr(impl, "_p12_kv_rings", None)
     if rings is None:
-        return {"k_used": 0, "k_dropped": 0, "v_used": 0, "v_dropped": 0, "cap": 0}
-    _, k_cur, _, v_cur, cap = rings
-    kc = k_cur.tolist()
-    vc = v_cur.tolist()
+        return {
+            "k_active": 0, "k_dropped": 0,
+            "v_active": 0, "v_dropped": 0,
+            "pool_cap": 0, "esc_per_block": 0,
+        }
+    _, k_blk_cur, k_drop, _, v_blk_cur, v_drop, pool_cap, esc_per_block = rings
     return {
-        "k_used": int(kc[0]),
-        "k_dropped": int(kc[1]),
-        "v_used": int(vc[0]),
-        "v_dropped": int(vc[1]),
-        "cap": int(cap),
+        "k_active": int(k_blk_cur.sum().item()),
+        "k_dropped": int(k_drop[0].item()),
+        "v_active": int(v_blk_cur.sum().item()),
+        "v_dropped": int(v_drop[0].item()),
+        "pool_cap": int(pool_cap),
+        "esc_per_block": int(esc_per_block),
     }
 
 
-def _check_ring_overflow(impl, k_cur, v_cur, cap: int, num_tokens: int) -> None:
-    """Check GPU drop counters periodically (or on prefill chunks) so ring overflow is never silent."""
+def _check_ring_overflow(impl, k_drop, v_drop, esc_per_block: int, num_tokens: int) -> None:
+    """Check GPU drop counters periodically (or on prefill chunks) so per-block overflow is never silent."""
     calls = getattr(impl, "_p12_kv_pack_calls", 0) + 1
     impl._p12_kv_pack_calls = calls
     if num_tokens < 64 and (calls & 255) != 0:
         return
-    k_drop = int(k_cur[1].item())
-    v_drop = int(v_cur[1].item())
-    total_drop = k_drop + v_drop
+    kd = int(k_drop[0].item())
+    vd = int(v_drop[0].item())
+    total_drop = kd + vd
     if total_drop <= 0:
         return
     prev = getattr(impl, "_p12_kv_last_dropped", 0)
     if total_drop > prev:
         impl._p12_kv_last_dropped = total_drop
         msg = (
-            f"[yuzuri-1cat] WARNING: p12-kv escape ring overflowed "
-            f"(k_dropped={k_drop}, v_dropped={v_drop}, cap={cap}). "
-            f"Dropped outlier dims read as 0.0; increase YUZURI_1CAT_P12_KV_RING_CAP."
+            f"[yuzuri-1cat] WARNING: p12-kv per-block escape pool overflowed "
+            f"(k_dropped={kd}, v_dropped={vd}, esc_per_block={esc_per_block}). "
+            f"Dropped outlier dims read as 0.0; increase YUZURI_1CAT_P12_KV_ESC_PER_BLOCK."
         )
         print(msg, file=sys.stderr, flush=True)
         if os.environ.get("YUZURI_1CAT_P12_KV_STRICT", "0") == "1":
@@ -296,20 +303,23 @@ def _hook_triton_attn(m) -> None:
                 and self.attn_type not in (m.AttentionType.ENCODER_ONLY, m.AttentionType.ENCODER)
             ):
                 key_cache, value_cache = kv_cache.unbind(1)
-                k_ring, k_cur, v_ring, v_cur, cap = _ensure_layer_rings(self, kv_cache.device)
+                num_blocks = key_cache.shape[0]
+                block_size = key_cache.shape[1]
+                num_kv_heads = key_cache.shape[2]
+                k_pool, k_blk_cur, k_drop, v_pool, v_blk_cur, v_drop, _, esc_per_block = _ensure_layer_rings(
+                    self, kv_cache.device, num_blocks, num_kv_heads
+                )
                 stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
                 elem_b = key_cache.element_size()
                 src_is_bf16 = 1 if key.dtype == torch.bfloat16 else 0
                 num_tokens = slot_mapping.shape[0]
-                block_size = key_cache.shape[1]
-                num_kv_heads = key_cache.shape[2]
                 sm_i64 = slot_mapping if slot_mapping.dtype == torch.int64 else slot_mapping.to(torch.int64)
                 lib.p12_kv_pack_inline(
                     key.data_ptr(), key.stride(0), key.stride(1),
                     sm_i64.data_ptr(),
                     key_cache.data_ptr(),
                     key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b,
-                    k_ring.data_ptr(), k_cur.data_ptr(), cap,
+                    k_pool.data_ptr(), k_blk_cur.data_ptr(), k_drop.data_ptr(), esc_per_block,
                     num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
                 )
                 lib.p12_kv_pack_inline(
@@ -317,10 +327,10 @@ def _hook_triton_attn(m) -> None:
                     sm_i64.data_ptr(),
                     value_cache.data_ptr(),
                     value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b,
-                    v_ring.data_ptr(), v_cur.data_ptr(), cap,
+                    v_pool.data_ptr(), v_blk_cur.data_ptr(), v_drop.data_ptr(), esc_per_block,
                     num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
                 )
-                _check_ring_overflow(self, k_cur, v_cur, cap, int(num_tokens))
+                _check_ring_overflow(self, k_drop, v_drop, esc_per_block, int(num_tokens))
                 return
             return orig(self, layer, key, value, kv_cache, slot_mapping)
 
@@ -361,10 +371,13 @@ def _hook_triton_attn(m) -> None:
 
             num_actual_tokens = attn_metadata.num_actual_tokens
             key_cache, value_cache = kv_cache.unbind(1)
-            k_ring, _, v_ring, _, ring_cap = _ensure_layer_rings(self, kv_cache.device)
-            elem_b = key_cache.element_size()
+            num_blocks = key_cache.shape[0]
             block_size = key_cache.shape[1]
             num_kv_heads = key_cache.shape[2]
+            k_ring, _, _, v_ring, _, _, ring_cap, _ = _ensure_layer_rings(
+                self, kv_cache.device, num_blocks, num_kv_heads
+            )
+            elem_b = key_cache.element_size()
             stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
 
             cu_seqlens_q = attn_metadata.query_start_loc

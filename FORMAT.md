@@ -23,7 +23,7 @@ In trained LLM BF16 weights and KV activations, the 8-bit exponent `E` has ~2.6 
 
 Used by `p12_linear` (`csrc/p12_v2.cu`) and `p12_moe` (`csrc/p12_moe.cu`).
 
-### Per-Tensor Planes (`[rows, cols]`, `cols % 16 == 0`)
+### Per-Tensor Planes (`[rows, cols]`, `cols % 4 == 0`; 128-bit `uint4` fast path at `cols % 16 == 0`, `vec4` fallback for `cols % 4 == 0`)
 
 1. **`sm` (`uint8_t[rows, cols]`)** — 1 byte per element:
    ```text
@@ -46,8 +46,8 @@ Used by `p12_linear` (`csrc/p12_v2.cu`) and `p12_moe` (`csrc/p12_moe.cu`).
    - Entries `0..14` store the 15 most frequent non-zero BF16 exponents (`1..254`) in the tensor/expert.
    - Entry `15` is always `0x00` (so `code == 15` decodes directly to `0.0f` in the dense main loop).
    - Non-contiguous LUT slots absorb bimodal distributions (such as dead rows at BF16 `exp = 3` in Qwen3.5-35B-A3B) in a single slot without inflating escapes.
-4. **CSR Escape Table (`rowptr[rows + 1]`, `ecol[nnz]`, `ev[nnz]`)**:
-   - Stores exact raw `uint16_t` BF16 bits for any non-zero element whose exponent is not in `exp_lut[0..14]` (typically 0.01–0.03% of elements).
+4. **CSR Escape Table (`rowptr[rows + 1]` `int32`, `ecol[nnz]` `int32`, `ev[nnz]` `float32`)**:
+   - Stores the exact BF16 value widened losslessly to `float32` (`ebits.view(torch.bfloat16).float()`, read as `const float* eval` in CUDA) for any non-zero element whose exponent is not in `exp_lut[0..14]` (typically 0.01–0.03% of elements).
    - `-0.0` (`0x8000`) is normalized to `+0.0` (`0x0000`) during packing.
 
 ### 3-Instruction Register Decode (per element)
@@ -60,7 +60,7 @@ uint32_t f32_bits = (code == 15u) ? 0u
 float val = __uint_as_float(f32_bits);
 ```
 
-After the dense main loop accumulates `sm` + `ex`, any CSR escapes for row `r` (`rowptr[r] .. rowptr[r+1]`) add `bf16_to_f32(ev[k]) * x[ecol[k]]` in FP32. Total storage is **12 bits/weight + ~0.02% CSR overhead** (~24.9% VRAM reduction vs BF16, 0 bit mismatches).
+After the dense main loop accumulates `sm` + `ex`, any CSR escapes for row `r` (`rowptr[r] .. rowptr[r+1]`) add `ev[k] * x[ecol[k]]` in FP32. Total storage is **12 bits/weight + ~0.02% CSR overhead** (~24.9% VRAM reduction vs BF16, 0 bit mismatches).
 
 ---
 
@@ -77,7 +77,7 @@ Offset (bytes)   Size        Field
 D                D / 2       ex[D / 2]  (uint8: two 4-bit exp offsets 0..14, 15=zero/esc)
 D + D/2          16          meta (uint4, 16-byte aligned):
                                meta.x = base_exp (uint32: contiguous 15-exp window start)
-                               meta.y = esc_off  (uint32: start index in per-layer esc_ring)
+                               meta.y = esc_off  (uint32: absolute index in per-block esc_pool)
                                meta.z = esc_cnt  (uint32: number of escapes for this vector)
                                meta.w = 0x5031324B ("P12K" magic guard)
 ```
@@ -86,10 +86,12 @@ D + D/2          16          meta (uint4, 16-byte aligned):
   - `D = 128`: `208 B` vs `256 B` (**18.8% saved**)
   - `D = 256`: `400 B` vs `512 B` (**21.9% saved**)
   - `D = 512`: `784 B` vs `1024 B` (**23.4% saved**)
-- **Escape Ring (`esc_ring[ring_cap]`, `uint32_t`)**:
-  - Each entry packs `(dim << 16) | raw_bf16_u16`.
-  - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_ring`.
-  - If `esc_ring` saturates, dropped escapes increment `cursor[1]`; Python monitors `cursor[1]` periodically and on prefill chunks, logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
+- **Per-Block Self-Reclaiming Escape Pool (`esc_pool[num_blocks * num_kv_heads * esc_per_block]`, `uint32_t`)**:
+  - Each `(physical_block, kv_head)` owns a fixed slice of `esc_per_block` entries (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `32` entries = 128 B per 16-token block, ~1% KV overhead, >20× headroom over the ~0.015% real escape rate).
+  - Each entry packs `(dim << 16) | raw_bf16_u16`, and `meta.y` stores the absolute offset `bh_idx * esc_per_block + local_cur` inside `esc_pool`.
+  - **Automatic reclamation on block reuse**: Before packing, `p12_kv_reset_reused_blocks_kernel` resets `esc_blk_cur[pblk * num_kv_heads + h] = 0` for any token landing on slot 0 of a physical block (`flat_slot % block_size == 0`) on the same CUDA stream, so reused KV blocks reclaim their escape slice automatically with zero race during prefill and no monotonic saturation over long-running servers.
+  - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_pool`.
+  - If a single `(block, kv_head)` slice ever exceeds `esc_per_block`, dropped escapes increment `esc_drop[0]`; Python monitors `esc_drop[0]` periodically and on prefill chunks, logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
 - **Precision note**: Bit-exact for BF16 KV (`--dtype bfloat16` on SM80+); on SM70/SM75 (`--dtype half`), upstream FP16 K/V (10-bit mantissa) is rounded to BF16 (7-bit mantissa via `f32_to_bf16_rn`).
 
 ---
