@@ -353,6 +353,40 @@ def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
     torch.cuda.empty_cache()
 
 
+def _dispatch_shared_experts(shared_experts, se_in, out, order_enum=None):
+    """Run shared experts across vLLM generations (vLLM 0.34+ nn.Module, 1Cat 1.5.x .apply, or plain callable)."""
+    if shared_experts is None:
+        return out
+    try:
+        import torch as _torch
+        is_module = isinstance(shared_experts, _torch.nn.Module)
+    except Exception:
+        is_module = False
+
+    if hasattr(shared_experts, "_determine_shared_experts_order"):
+        if order_enum is None:
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                SharedExpertsOrder,
+            )
+            order_enum = SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+        if is_module:
+            shared_experts(se_in, order_enum)
+        else:
+            shared_experts.apply(se_in, order_enum)
+        return out
+    if not is_module and hasattr(shared_experts, "apply"):
+        if order_enum is None:
+            from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+                SharedExpertsOrder,
+            )
+            order_enum = SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+        shared_experts.apply(se_in, order_enum)
+        return out
+    if callable(shared_experts):
+        return out + shared_experts(se_in)
+    return out
+
+
 def _hook(m) -> None:
     cls = getattr(m, "UnquantizedFusedMoEMethod", None)
     if cls is None:
@@ -516,13 +550,7 @@ def _hook(m) -> None:
         )
         if shared_experts is not None:
             se_in = shared_experts_input if shared_experts_input is not None else x
-            if hasattr(shared_experts, "apply"):
-                from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
-                    SharedExpertsOrder,
-                )
-                shared_experts.apply(se_in, SharedExpertsOrder.MK_INTERNAL_OVERLAPPED)
-            elif callable(shared_experts):
-                out = out + shared_experts(se_in)
+            out = _dispatch_shared_experts(shared_experts, se_in, out)
         return out
 
     def _make_fwd(orig):

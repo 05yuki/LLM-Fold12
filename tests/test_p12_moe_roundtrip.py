@@ -34,6 +34,55 @@ _HAS_GPU, _GPU_REASON = _gpu_and_moe_lib_available()
 class TestP12MoeFormatSpecCPU(unittest.TestCase):
     """Pure-CPU bit-exact verification of per-expert Top-15 LUT + CSR escape format (runs in CI without GPU)."""
 
+    def test_dispatch_shared_experts_across_vllm_generations(self):
+        """_dispatch_shared_experts handles vLLM 0.34+ nn.Module, 1Cat 1.5.x .apply, and plain callables."""
+        from yuzuri_1cat.hooks.p12_moe import _dispatch_shared_experts
+
+        # 1. Legacy 1Cat-vLLM / older vLLM non-Module SharedExperts with .apply(x, order)
+        calls = []
+
+        class LegacyShared:
+            def _determine_shared_experts_order(self, x):
+                return "MK_INTERNAL_OVERLAPPED"
+
+            def apply(self, x, order):
+                calls.append(("apply", x, order))
+
+        res = _dispatch_shared_experts(LegacyShared(), "inp", 10, order_enum="ORD")
+        self.assertEqual(res, 10)
+        self.assertEqual(calls, [("apply", "inp", "ORD")])
+
+        # 2. Plain callable (no .apply) adds output directly
+        res2 = _dispatch_shared_experts(lambda x: x * 2, 5, 10, order_enum="ORD")
+        self.assertEqual(res2, 20)
+
+        # 3. vLLM 0.34+ torch.nn.Module SharedExperts (has nn.Module.apply(fn), must call __call__(x, order))
+        try:
+            import torch
+        except ImportError:
+            return
+
+        mod_calls = []
+
+        class Vllm034Shared(torch.nn.Module):
+            def _determine_shared_experts_order(self, x):
+                return "MK_INTERNAL_OVERLAPPED"
+
+            def forward(self, x, order):
+                mod_calls.append(("forward", x, order))
+
+        res3 = _dispatch_shared_experts(Vllm034Shared(), "inp2", 10, order_enum="ORD2")
+        self.assertEqual(res3, 10)
+        self.assertEqual(mod_calls, [("forward", "inp2", "ORD2")])
+
+        # 4. Plain torch.nn.Module shared expert without _determine_shared_experts_order must not hit nn.Module.apply
+        class PlainModuleShared(torch.nn.Module):
+            def forward(self, x):
+                return x + 3
+
+        res4 = _dispatch_shared_experts(PlainModuleShared(), 7, 10, order_enum="ORD2")
+        self.assertEqual(res4, 20)
+
     def test_per_expert_bimodal_and_outlier_roundtrip_bit_exact(self):
         import struct
 
