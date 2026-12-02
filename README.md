@@ -66,14 +66,21 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 
 ## Measured Results on RTX 5070 Ti 16GB (`sm_120` Blackwell, Upstream `vllm 0.34.0`)
 
-Plugin auto-loaded (`pip install -e .`, no `PYTHONPATH`), native `--dtype bfloat16`, `--enforce-eager`, measured with `tools/bench.py` (`--chat` on instruction-tuned models):
+Plugin auto-loaded (`pip install -e .`, no `PYTHONPATH`), native `--dtype bfloat16`, `--enforce-eager`, measured with `tools/bench.py` (`--chat` on instruction-tuned models; 2-run median):
 
 | Model | Setup | Raw BF16 | Stock `vllm 0.34.0` (`YUZURI_1CAT=0`) | LLM-Fold12 Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---|---:|---:|---:|---|
 | **Qwen3.5-9B** | 1× 5070 Ti · `p12` linear (FA) | **18.00 GiB** *(>16 GB)* | **OOM** *(exceeds 16 GB VRAM)* | **13.51 GiB** (-25%) | **28.7K** | **45.92 tok/s** | 12K: `3,954` / `46.23` **PASS** (2/2) |
+| **Qwen3.5-9B** | 2× 5070 Ti (TP=2) · **OFF** (FA) | 18.00 GiB | `8.39 GiB/GPU` · `251.5K` KV · `40.91 tok/s` | *(baseline)* | 251.5K (`3.84x`) | 40.91 tok/s | 12K: `2,552` / `41.13` PASS · 40K: `2,414` / `41.20` PASS |
+| **Qwen3.5-9B** | 2× 5070 Ti (TP=2) · **ON** (`p12` linear, FA) | 18.00 GiB | *(same TP=2, `UTIL=0.90`)* | **6.80 GiB/GPU** (-19%) | **341.0K** (+35.6%) | 37.57 tok/s | 12K: `2,368` / `37.87` **PASS** · 40K: `2,253` / `37.90` **PASS** |
 | **Gemma 4 E4B** | 1× 5070 Ti · `p12` linear only (FA) | **14.92 GiB** | **OOM** *(CUDA OOM during load at 14.16 GiB)* | **12.59 GiB** | **37.7K** | **20.46 tok/s** | 12K: `5,445` / `20.43` **PASS** (2/2) |
-| **Gemma 4 E4B** | 1× 5070 Ti · `p12` linear + **`p12-KV`** | **14.92 GiB** | **OOM** *(same)* | **12.59 GiB** | **44.0K** (+16.6%) | **22.44 tok/s** | 12K: `3,662` / `22.54` **PASS** (2/2) · 42.2K: `3,586` / `22.88` **PASS** |
+| **Gemma 4 E4B** | 1× 5070 Ti · `p12` linear + **`p12-KV`** | **14.92 GiB** | **OOM** *(same)* | **12.59 GiB** | **44.0K** (+16.6%) | **22.44 tok/s** | 12K: `3,662` / `22.54` **PASS** · 42.2K: `3,586` / `22.88` **PASS** |
+| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **OFF** (FA) | 14.92 GiB | `7.29 GiB/GPU` · `620.4K` KV · `24.62 tok/s` | *(baseline)* | 620.4K (`9.47x`) | 24.62 tok/s | 12K: `3,103` / `24.87` PASS · 40K: `2,872` / `24.95` PASS |
+| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **ON** (`p12` linear, FA) | 14.92 GiB | *(same TP=2, `UTIL=0.90`)* | **6.50 GiB/GPU** (-11%) | **681.7K** (+9.9%) | 19.16 tok/s | 12K: `2,946` / `19.26` **PASS** · 40K: `2,755` / `19.34` **PASS** |
+| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **ON** (`p12` + **`p12-KV`**) | 14.92 GiB | *(same TP=2, `TRITON_ATTN`)* | **6.50 GiB/GPU** | **809.0K** (+30.4%) | 20.99 tok/s | 12K: `2,570` / `20.97` **PASS** · 40K: `2,609` / `21.06` **PASS** |
 | **Ling-mini-2.0** | 2× 5070 Ti (TP=2) · `p12` linear + MoE | **30.29 GiB** | — | **11.66 GiB/GPU** (-23%) | **81.9K** | **42.75 tok/s** | 12K: `2,218` / `42.55` FAIL *(model recall)* |
+
+*Note on SM120 TP=2 eager decode*: Under `--enforce-eager` on small per-GPU weights (`6.5–6.8 GiB/GPU`), Python/ctypes dispatch overhead makes TP=2 `p12` slightly slower than TP=2 stock cuBLAS (`37.6` vs `40.9 tok/s` on Qwen3.5-9B; `21.0` vs `24.6 tok/s` on Gemma 4 E4B) while expanding GPU KV pool by **+30%–36%**. When `p12` lets a model drop from TP=2 to **1 GPU** (Qwen3.5-9B), eliminating PCIe AllReduce makes 1× 5070 Ti `p12` (`45.9–46.2 tok/s`) **12% faster** than 2× 5070 Ti stock (`40.9–41.2 tok/s`).
 
 ### Why Bit-Exact BF16 Weights Instead of 4-Bit Quantization?
 
