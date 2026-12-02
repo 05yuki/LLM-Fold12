@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // p12_moe.cu: 12-bit exact lossless BF16 MoE kernels for SM70 (and SM80+).
 //
 // Per-expert 12-bit plane packing:

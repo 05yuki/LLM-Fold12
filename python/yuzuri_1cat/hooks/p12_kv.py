@@ -113,6 +113,11 @@ def _find_lib_path() -> str | None:
     return _libs.find_lib("libp12_kv.so", ("YUZURI_1CAT_P12_KV_LIB",))
 
 
+def _check_cuda(rc: int, op: str) -> None:
+    if rc != 0:
+        raise RuntimeError(f"[yuzuri-1cat] p12-kv CUDA launch error in {op} (cudaError_t={rc})")
+
+
 def _get_lib():
     global _LIB
     if _LIB is not None:
@@ -121,7 +126,7 @@ def _get_lib():
     if path is None:
         return None
     lib = ctypes.CDLL(path)
-    lib.p12_kv_pack_inline.restype = None
+    lib.p12_kv_pack_inline.restype = ctypes.c_int
     lib.p12_kv_pack_inline.argtypes = [
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_void_p,
@@ -129,13 +134,13 @@ def _get_lib():
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
-    lib.p12_kv_unpack_blocks_inline.restype = None
+    lib.p12_kv_unpack_blocks_inline.restype = ctypes.c_int
     lib.p12_kv_unpack_blocks_inline.argtypes = [
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
-    lib.p12_kv_decode_coop_inline_launch.restype = None
+    lib.p12_kv_decode_coop_inline_launch.restype = ctypes.c_int
     lib.p12_kv_decode_coop_inline_launch.argtypes = [
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
@@ -420,22 +425,22 @@ def _hook_triton_attn(m) -> None:
                 src_is_bf16 = 1 if key.dtype == torch.bfloat16 else 0
                 num_tokens = slot_mapping.shape[0]
                 sm_i64 = slot_mapping if slot_mapping.dtype == torch.int64 else slot_mapping.to(torch.int64)
-                lib.p12_kv_pack_inline(
+                _check_cuda(lib.p12_kv_pack_inline(
                     key.data_ptr(), key.stride(0), key.stride(1),
                     sm_i64.data_ptr(),
                     key_cache.data_ptr(),
                     key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b,
                     k_pool.data_ptr(), k_blk_cur.data_ptr(), k_drop.data_ptr(), esc_per_block,
                     num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
-                )
-                lib.p12_kv_pack_inline(
+                ), "p12_kv_pack_inline(K)")
+                _check_cuda(lib.p12_kv_pack_inline(
                     value.data_ptr(), value.stride(0), value.stride(1),
                     sm_i64.data_ptr(),
                     value_cache.data_ptr(),
                     value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b,
                     v_pool.data_ptr(), v_blk_cur.data_ptr(), v_drop.data_ptr(), esc_per_block,
                     num_tokens, block_size, num_kv_heads, self.head_size, src_is_bf16, stream,
-                )
+                ), "p12_kv_pack_inline(V)")
                 _check_ring_overflow(self, k_drop, v_drop, esc_per_block, int(num_tokens))
                 return
             return orig(self, layer, key, value, kv_cache, slot_mapping)
@@ -514,7 +519,7 @@ def _hook_triton_attn(m) -> None:
                 splits = _choose_splits(num_seqs, num_q_heads, num_kv_heads, self.head_size, max_seqlen_q, sw, int(max_seqlen_k))
                 po, pm, ps = _get_decode_scratch(kv_cache.device, num_actual_tokens, num_q_heads, splits, self.head_size)
                 io_bf16 = 1 if q_in.dtype == torch.bfloat16 else 0
-                lib.p12_kv_decode_coop_inline_launch(
+                _check_cuda(lib.p12_kv_decode_coop_inline_launch(
                     q_in.data_ptr(), q_in.stride(0), q_in.stride(1),
                     key_cache.data_ptr(), key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b, k_ring.data_ptr(),
                     value_cache.data_ptr(), value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b, v_ring.data_ptr(), ring_cap,
@@ -524,7 +529,7 @@ def _hook_triton_attn(m) -> None:
                     num_seqs, max_seqlen_q, num_q_heads, num_kv_heads, self.head_size,
                     block_size, block_table.stride(0), splits, sw,
                     float(self.scale), softcap, io_bf16, stream,
-                )
+                ), "p12_kv_decode_coop_inline_launch")
                 return output
 
             # Prefill / extend / mixed path: gather-unpack active blocks -> unified_attention
@@ -543,16 +548,16 @@ def _hook_triton_attn(m) -> None:
             n_u = int(uniq_i32.numel())
             k_tmp, v_tmp = _get_prefill_scratch(kv_cache.device, n_u, block_size, num_kv_heads, self.head_size, query.dtype)
             dst_is_bf16 = 1 if query.dtype == torch.bfloat16 else 0
-            lib.p12_kv_unpack_blocks_inline(
+            _check_cuda(lib.p12_kv_unpack_blocks_inline(
                 key_cache.data_ptr(), key_cache.stride(0) * elem_b, key_cache.stride(1) * elem_b, key_cache.stride(2) * elem_b,
                 k_ring.data_ptr(), ring_cap, uniq_i32.data_ptr(), k_tmp.data_ptr(),
                 n_u, block_size, num_kv_heads, self.head_size, dst_is_bf16, stream,
-            )
-            lib.p12_kv_unpack_blocks_inline(
+            ), "p12_kv_unpack_blocks_inline(K)")
+            _check_cuda(lib.p12_kv_unpack_blocks_inline(
                 value_cache.data_ptr(), value_cache.stride(0) * elem_b, value_cache.stride(1) * elem_b, value_cache.stride(2) * elem_b,
                 v_ring.data_ptr(), ring_cap, uniq_i32.data_ptr(), v_tmp.data_ptr(),
                 n_u, block_size, num_kv_heads, self.head_size, dst_is_bf16, stream,
-            )
+            ), "p12_kv_unpack_blocks_inline(V)")
             remapped_bt = inv_bt.to(torch.int32).contiguous()
             descale_shape = (cu_seqlens_q.shape[0] - 1, num_kv_heads)
             ua_kwargs = dict(

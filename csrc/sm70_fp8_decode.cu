@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // sm70_fp8_decode.cu: Native SM70 (Volta) FlashDecoding kernel for fp8_e5m2 KV cache.
 //
 // Exploits the exact IEEE/OCP bit layout identity between fp8_e5m2 (1s/5e/2m, bias 15)

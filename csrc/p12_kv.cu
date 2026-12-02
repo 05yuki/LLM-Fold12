@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // p12_kv.cu: Inline-layout 12-bit BF16-precision KV cache (p12-KV; bit-exact for BF16 KV on SM80+,
 //            BF16 7-bit mantissa on SM70/SM75 FP16) + zero-sync GPU packer + block gather-unpacker +
 //            Shared-KV Multi-Query Cooperative FlashDecoding.
@@ -20,12 +21,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define P12_KV_CHECK_LAUNCH(tag) do { \
-    cudaError_t _e = cudaGetLastError(); \
-    if (_e != cudaSuccess) { \
-        fprintf(stderr, "[LLM-Fold12] CUDA launch error in %s: %s\n", (tag), cudaGetErrorString(_e)); \
-    } \
-} while (0)
+static inline int p12_kv_check_launch(const char* tag) {
+    cudaError_t _e = cudaGetLastError();
+    if (_e != cudaSuccess) {
+        fprintf(stderr, "[LLM-Fold12] CUDA launch error in %s: %s (%d)\n",
+                tag, cudaGetErrorString(_e), (int)_e);
+    }
+    return (int)_e;
+}
 
 constexpr uint32_t P12_KV_MAGIC = 0x5031324Bu;
 
@@ -1022,7 +1025,7 @@ __global__ void p12_kv_decode_stage2_kernel(
 
 extern "C" {
 
-void p12_kv_pack_inline(
+int p12_kv_pack_inline(
     const void* src, int64_t src_s0, int64_t src_s1,
     const void* slot_mapping,
     void* dst_cache, int64_t dst_blk_bytes, int64_t dst_slot_bytes, int64_t dst_head_bytes,
@@ -1030,7 +1033,7 @@ void p12_kv_pack_inline(
     int num_tokens, int block_size, int num_kv_heads, int head_dim, int src_is_bf16, void* stream
 ) {
     int total_vecs = num_tokens * num_kv_heads;
-    if (total_vecs <= 0) return;
+    if (total_vecs <= 0) return 0;
     cudaStream_t st = (cudaStream_t)stream;
     int reset_blocks = (num_tokens + 255) / 256;
     p12_kv_reset_reused_blocks_kernel<<<reset_blocks, 256, 0, st>>>(
@@ -1051,16 +1054,16 @@ void p12_kv_pack_inline(
         else if (head_dim == 512) LAUNCH_PACK(512, false);
     }
 #undef LAUNCH_PACK
-    P12_KV_CHECK_LAUNCH("p12_kv_pack_inline");
+    return p12_kv_check_launch("p12_kv_pack_inline");
 }
 
-void p12_kv_unpack_blocks_inline(
+int p12_kv_unpack_blocks_inline(
     const void* src_cache, int64_t src_blk_bytes, int64_t src_slot_bytes, int64_t src_head_bytes,
     const void* esc_ring, uint32_t ring_cap, const void* block_ids, void* dst,
     int num_blocks, int block_size, int num_kv_heads, int head_dim, int dst_is_bf16, void* stream
 ) {
     int total_vecs = num_blocks * block_size * num_kv_heads;
-    if (total_vecs <= 0) return;
+    if (total_vecs <= 0) return 0;
     cudaStream_t st = (cudaStream_t)stream;
 #define LAUNCH_UNPACK(D, BF) p12_kv_unpack_blocks_inline_kernel<D, BF><<<total_vecs, 32, 0, st>>>( \
     (const uint8_t*)src_cache, src_blk_bytes, src_slot_bytes, src_head_bytes, \
@@ -1075,10 +1078,10 @@ void p12_kv_unpack_blocks_inline(
         else if (head_dim == 512) LAUNCH_UNPACK(512, false);
     }
 #undef LAUNCH_UNPACK
-    P12_KV_CHECK_LAUNCH("p12_kv_unpack_blocks_inline");
+    return p12_kv_check_launch("p12_kv_unpack_blocks_inline");
 }
 
-void p12_kv_decode_coop_inline_launch(
+int p12_kv_decode_coop_inline_launch(
     const void* q, int64_t q_s0, int64_t q_s1,
     const void* k_cache, int64_t k_blk_bytes, int64_t k_slot_bytes, int64_t k_head_bytes, const void* k_esc_ring,
     const void* v_cache, int64_t v_blk_bytes, int64_t v_slot_bytes, int64_t v_head_bytes, const void* v_esc_ring, uint32_t ring_cap,
@@ -1123,8 +1126,7 @@ void p12_kv_decode_coop_inline_launch(
             else LAUNCH_Q1(512, false);
         }
 #undef LAUNCH_Q1
-        P12_KV_CHECK_LAUNCH("p12_kv_decode_q1");
-        return;
+        return p12_kv_check_launch("p12_kv_decode_q1");
     }
 
     const int max_warps_q1 = (head_dim == 512) ? 16 : 24;
@@ -1176,7 +1178,7 @@ void p12_kv_decode_coop_inline_launch(
         }
     }
 #undef LAUNCH_MQ
-    P12_KV_CHECK_LAUNCH("p12_kv_decode_mq");
+    return p12_kv_check_launch("p12_kv_decode_mq");
 }
 
 } // extern "C"

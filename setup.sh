@@ -41,22 +41,35 @@ cp -f "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" \
       "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so" \
       "$ROOT/python/yuzuri_1cat/_libs/"
 
+if [[ -z "${PYTHON:-}" ]]; then
+  if [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
+    PYTHON="$VIRTUAL_ENV/bin/python"
+  else
+    PYTHON="python3"
+  fi
+fi
+
 if [[ "${INSTALL_PLUGIN:-0}" == "1" ]]; then
   echo ""
   echo "Installing LLM-Fold12 as a vLLM plugin (vllm.general_plugins: llm_fold12)..."
-  if "${PYTHON:-python3}" -m pip --version >/dev/null 2>&1; then
-    "${PYTHON:-python3}" -m pip install --no-build-isolation --no-deps -e "$ROOT"
+  if "$PYTHON" -m pip --version >/dev/null 2>&1; then
+    "$PYTHON" -m pip install --no-build-isolation --no-deps -e "$ROOT"
   elif command -v uv >/dev/null 2>&1; then
-    uv pip install --python "${PYTHON:-python3}" --no-build-isolation --no-deps -e "$ROOT"
+    uv pip install --python "$PYTHON" --no-build-isolation --no-deps -e "$ROOT"
   else
-    echo "ERROR: neither pip nor uv found for ${PYTHON:-python3}." >&2
+    echo "ERROR: neither pip nor uv found for $PYTHON." >&2
     exit 1
   fi
 fi
 
 echo ""
-echo "Running unit tests (CPU + GPU bit-exact when CUDA is available)..."
-PYTHONPATH="$ROOT/python" "${PYTHON:-python3}" -m unittest discover -s "$ROOT/tests" -v
+echo "Using Python: $PYTHON"
+if ! "$PYTHON" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+  echo "WARNING: $PYTHON does not have CUDA-enabled PyTorch; GPU kernel tests will be SKIPPED!" >&2
+  echo "         Set PYTHON=/path/to/venv/bin/python to run the full CUDA bit-exact test suite." >&2
+fi
+echo "Running unit tests..."
+PYTHONPATH="$ROOT/python" "$PYTHON" -m unittest discover -s "$ROOT/tests" -v
 echo ""
 echo "Tip: install as a vLLM plugin (no PYTHONPATH needed) with:"
 echo "  pip install --no-build-isolation --no-deps -e $ROOT"

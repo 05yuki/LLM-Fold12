@@ -833,5 +833,11 @@ class TestP12KvProductionCUDA(unittest.TestCase):
             self.assertLess(rel, 1e-2)
 
 
+    def test_check_cuda_raises_on_nonzero_error(self):
+        self.p12_kv._check_cuda(0, "ok_op")
+        with self.assertRaises(RuntimeError):
+            self.p12_kv._check_cuda(9, "bad_launch")
+
+
 if __name__ == "__main__":
     unittest.main()

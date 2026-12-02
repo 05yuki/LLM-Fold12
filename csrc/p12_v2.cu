@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Vectorized p12_v2.cu: 128-bit coalesced unpack_h16 and float4-vectorized gemv_p12 for SM70.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

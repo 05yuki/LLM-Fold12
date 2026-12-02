@@ -13,9 +13,20 @@ import urllib.request
 import uuid
 
 
-def run_stream(url: str, model: str, prompt: str, max_tokens: int):
-    body = json.dumps(
-        {
+def run_stream(url: str, model: str, prompt: str, max_tokens: int, chat: bool = False):
+    if chat:
+        endpoint = f"{url.rstrip('/')}/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    else:
+        endpoint = f"{url.rstrip('/')}/v1/completions"
+        payload = {
             "model": model,
             "prompt": prompt,
             "max_tokens": max_tokens,
@@ -23,9 +34,9 @@ def run_stream(url: str, model: str, prompt: str, max_tokens: int):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-    ).encode()
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"{url.rstrip('/')}/v1/completions",
+        endpoint,
         data=body,
         headers={"Content-Type": "application/json"},
     )
@@ -38,14 +49,21 @@ def run_stream(url: str, model: str, prompt: str, max_tokens: int):
             line = raw.decode("utf-8", errors="replace").strip()
             if not line.startswith("data: "):
                 continue
-            payload = line[6:]
-            if payload == "[DONE]":
+            payload_str = line[6:]
+            if payload_str == "[DONE]":
                 break
-            obj = json.loads(payload)
-            if obj.get("choices") and obj["choices"][0].get("text"):
-                if t_first is None:
-                    t_first = time.perf_counter()
-                parts.append(obj["choices"][0]["text"])
+            obj = json.loads(payload_str)
+            if obj.get("choices"):
+                ch = obj["choices"][0]
+                if chat:
+                    delta = ch.get("delta") or {}
+                    tok = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                else:
+                    tok = ch.get("text") or ""
+                if tok:
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    parts.append(tok)
             if obj.get("usage"):
                 usage = obj["usage"]
     t1 = time.perf_counter()
@@ -68,6 +86,11 @@ def main():
     ap.add_argument("--runs", type=int, default=1, help="Number of cold runs per length (reports median)")
     ap.add_argument("--allow-cached", action="store_true", help="Do not fail if cached_tokens > 0")
     ap.add_argument(
+        "--chat",
+        action="store_true",
+        help="Use /v1/chat/completions (recommended for instruction-tuned -it models to apply the chat template)",
+    )
+    ap.add_argument(
         "--lengths",
         default="12K,40K,85K",
         help="Comma-separated lengths from {12K,40K,85K,128K}",
@@ -75,7 +98,7 @@ def main():
     args = ap.parse_args()
 
     reps_map = {"12K": 360, "40K": 1200, "85K": 2550, "128K": 3850}
-    run_stream(args.url, args.model, "Hello", max_tokens=16)
+    run_stream(args.url, args.model, "Hello", max_tokens=16, chat=args.chat)
 
     short_decs = []
     for r in range(args.runs):
@@ -85,6 +108,7 @@ def main():
             args.model,
             f"[run={nonce}] Explain virtual memory page tables in detail.",
             max_tokens=args.max_tokens,
+            chat=args.chat,
         )
         short_decs.append(dec)
         print(
@@ -115,7 +139,7 @@ def main():
                 + f"\nQuestion: What is the exact secret passcode for {label}? State it first, then explain why memory bandwidth matters."
             )
             pt, ct, cached, ttft, pf, dec, txt = run_stream(
-                args.url, args.model, prompt, max_tokens=args.max_tokens
+                args.url, args.model, prompt, max_tokens=args.max_tokens, chat=args.chat
             )
             ok = needle in txt
             cache_ok = args.allow_cached or (cached == 0)

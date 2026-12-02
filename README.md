@@ -2,7 +2,7 @@
 
 **12-bit BF16 (`p12`) linear & MoE weights + 12-bit BF16-precision KV cache (`p12-KV`) for unmodified Hugging Face BF16 checkpoints.**
 
-Point `MODEL=` at any unmodified Hugging Face BF16 `safetensors` checkpoint (Dense, Hybrid, or MoE) to cut weight VRAM by ~25% with zero offline conversion. Weight storage (all GPUs), decode (`M <= 12` linear / `M <= 16` MoE), and SM80+ prefill are **bit-exact BF16 (`0` weight bit mismatches)**; on SM70/SM75 (`--dtype half`), prefill (`M > 12` / `M > 16`) unpacks weights to FP16 for cuBLAS Tensor Cores.
+Point `MODEL=` at a supported unmodified Hugging Face BF16 `safetensors` checkpoint (see [Supported Engines & Architectures](#supported-engines--architectures)) to cut weight VRAM by ~25% with zero offline conversion. Weight storage (all GPUs), decode (`M <= 12` linear / `M <= 16` MoE), and SM80+ prefill are **bit-exact BF16 (`0` weight bit mismatches)**; on SM70/SM75 (`--dtype half`), prefill (`M > 12` / `M > 16`) unpacks weights to FP16 for cuBLAS Tensor Cores.
 
 - **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM).
 - **Kernel & seam unit-tested (end-to-end serving not yet run)**: **RTX 5070 Ti (`sm_120` Blackwell, CUDA 13.1, `44/44 PASS`)** and **upstream `vllm` `main` (`55298a8`)** via seam & 4D KV layout unit tests; `sm_75`–`sm_90` compile-verified in CI.
@@ -32,9 +32,26 @@ MODEL=/path/to/gemma-4-26B-A4B-it CTX=131072 ./serve.sh
 MODEL=/path/to/gemma-4-31B-it KVD=fp8_e5m2 CTX=262144 OVERFLOW_KV_GB=1.0 ./serve.sh
 MODEL=/path/to/Qwen3.8-27B MTP=3 KVD=float16 CTX=262144 OVERFLOW_KV_GB=2.2 ./serve.sh
 
-# 3. Verify cold prefill (cached_tokens == 0), decode speed, and needle recall
-python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --lengths 12K,40K,85K
+# 3. Verify cold prefill (cached_tokens == 0), decode speed, and needle recall (use --chat for -it models)
+python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --chat --lengths 12K,40K,85K
+
+# 4. Reproduce Quality Check PPL and standalone CUDA kernel benchmarks
+python3 tools/repro/ppl_check.py --url http://127.0.0.1:8000 --model <served-name>
+python3 tools/repro/bench_kernels.py --ctx 98304 --iters 30
 ```
+
+---
+
+## Supported Engines & Architectures
+
+Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`): when an engine carries its own mechanism or a layer/signature does not match, the hook **bypasses cleanly to the engine's native path** and logs `on / tree / off / gone` at startup rather than aborting on minor version strings.
+
+| Component | Verified / Supported Scope | Fallback on Unsupported |
+|---|---|---|
+| **Serving engine** | **E2E verified**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (4× V100 `sm_70`). **Seam & 4D KV unit-tested (E2E not yet run)**: upstream `vllm` `main` (`55298a8`). | Incompatible hook bypasses to native vLLM path (`off` / `tree`). |
+| **`p12_linear`** | Unquantized BF16 `Linear` layers; fused gate+up activations on `LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP` (`bias=None`). | Non-BF16 or unmatched MLP runs native `UnquantizedLinearMethod`. |
+| **`p12_moe`** | Unquantized BF16 `FusedMoE` (`silu` or `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`). | Unsupported activation/bias runs native `UnquantizedFusedMoEMethod`. |
+| **`p12_kv`** | `TRITON_ATTN` with `head_dim ∈ {128, 256, 512}`, FP16/BF16 KV (mutually exclusive with `OVERFLOW_KV_GB > 0`). | Other backends / head dims run native attention & KV cache. |
 
 ---
 
