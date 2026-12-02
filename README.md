@@ -4,7 +4,7 @@
 
 Point `MODEL=` at a supported unmodified Hugging Face BF16 `safetensors` checkpoint (see [Supported Engines & Architectures](#supported-engines--architectures)) to cut weight VRAM by ~25% with zero offline conversion. Weight storage (all GPUs), decode (`M <= 12` linear / `M <= 16` MoE), and SM80+ prefill are **bit-exact BF16 (`0` weight bit mismatches)**; on SM70/SM75 (`--dtype half`), prefill (`M > 12` / `M > 16`) unpacks weights to FP16 for cuBLAS Tensor Cores.
 
-- **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (`78/78 PASS`), and **1–2× RTX 5070 Ti 16GB (`sm_120` Blackwell, CUDA 13.1)** on **upstream `vllm 0.34.0`** via `vllm.general_plugins` auto-load (`51/51 PASS`).
+- **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (`78/78 PASS`), and **RTX 5070 Ti 16GB (`sm_120` Blackwell, CUDA 13.1)** on **upstream `vllm 0.34.0`** via `vllm.general_plugins` auto-load (`51/51 PASS`).
 - **Multi-arch CI**: `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120` compile-verified in GitHub Actions alongside CPU format & seam unit tests.
 
 > **Naming, Plugin & Spec**: Repository / distribution: **LLM-Fold12** (`llm-fold12`) · Python package: `yuzuri_1cat` · vLLM plugin entry point: `vllm.general_plugins` (`llm_fold12 = yuzuri_1cat.plugin:register`) · Env prefix: `YUZURI_1CAT_*` (legacy `P12_*` aliases kept for compatibility). See [FORMAT.md](FORMAT.md) for the exact bit-level specification.
@@ -48,7 +48,7 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 
 | Component | Verified / Supported Scope | Fallback on Unsupported |
 |---|---|---|
-| **Serving engine** | **E2E verified**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (4× V100 `sm_70`) and **upstream `vllm 0.34.0`** (1–2× RTX 5070 Ti `sm_120`, plugin auto-load). | Incompatible hook bypasses to native vLLM path (`off` / `tree`). |
+| **Serving engine** | **E2E verified**: [1Cat-vLLM 1.5.4](https://github.com/1CatAI/1Cat-vLLM) (4× V100 `sm_70`) and **upstream `vllm 0.34.0`** (RTX 5070 Ti `sm_120`, plugin auto-load). | Incompatible hook bypasses to native vLLM path (`off` / `tree`). |
 | **`p12_linear`** | Unquantized BF16 `Linear` layers; fused gate+up activations on `LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP` (`bias=None`). | Non-BF16 or unmatched MLP runs native `UnquantizedLinearMethod`. |
 | **`p12_moe`** | Unquantized BF16 `FusedMoE` (`silu` or `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`). | Unsupported activation/bias runs native `UnquantizedFusedMoEMethod`. |
 | **`p12_kv`** | `TRITON_ATTN` with `head_dim ∈ {128, 256, 512}`, FP16/BF16 KV (mutually exclusive with `OVERFLOW_KV_GB > 0`). | Other backends / head dims run native attention & KV cache. |
@@ -64,23 +64,15 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 | **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | **OOM** *(62.1 GB raw > usable VRAM)* | **11.76 GiB** | **114K–125K** `p12-KV` (100% GPU) | **42.1–51.8 tok/s** (no MTP) | 12K: `1,372` / `39.5` PASS · 40K: `1,436` / `37.2` PASS · 79.3K: `1,131` / `34.9` PASS |
 | **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | **OOM** *(loads `14.51 GiB/GPU`, CUDA OOM at profile)* | **11.05 GiB** | **202K** `p12-KV` (100% GPU) | **72.6 tok/s** (built-in MTP3) | 13K: `2,537` / `97.9` PASS · 42K: `1,912` / `89.5` PASS · 82.5K: `1,415` / `67.4` PASS |
 
-## Measured Results on RTX 5070 Ti 16GB (`sm_120` Blackwell, Upstream `vllm 0.34.0`)
+## Measured Results on Single RTX 5070 Ti 16GB (`sm_120` Blackwell, Upstream `vllm 0.34.0`)
 
 Plugin auto-loaded (`pip install -e .`, no `PYTHONPATH`), native `--dtype bfloat16`, `--enforce-eager`, measured with `tools/bench.py` (`--chat` on instruction-tuned models; 2-run median):
 
 | Model | Setup | Raw BF16 | Stock `vllm 0.34.0` (`YUZURI_1CAT=0`) | LLM-Fold12 Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---|---:|---:|---:|---|
 | **Qwen3.5-9B** | 1× 5070 Ti · `p12` linear (FA) | **18.00 GiB** *(>16 GB)* | **OOM** *(exceeds 16 GB VRAM)* | **13.51 GiB** (-25%) | **28.7K** | **45.92 tok/s** | 12K: `3,954` / `46.23` **PASS** (2/2) |
-| **Qwen3.5-9B** | 2× 5070 Ti (TP=2) · **OFF** (FA) | 18.00 GiB | `8.39 GiB/GPU` · `251.5K` KV · `40.91 tok/s` | *(baseline)* | 251.5K (`3.84x`) | 40.91 tok/s | 12K: `2,552` / `41.13` PASS · 40K: `2,414` / `41.20` PASS |
-| **Qwen3.5-9B** | 2× 5070 Ti (TP=2) · **ON** (`p12` linear, FA) | 18.00 GiB | *(same TP=2, `UTIL=0.90`)* | **6.80 GiB/GPU** (-19%) | **341.0K** (+35.6%) | 37.57 tok/s | 12K: `2,368` / `37.87` **PASS** · 40K: `2,253` / `37.90` **PASS** |
 | **Gemma 4 E4B** | 1× 5070 Ti · `p12` linear only (FA) | **14.92 GiB** | **OOM** *(CUDA OOM during load at 14.16 GiB)* | **12.59 GiB** | **37.7K** | **20.46 tok/s** | 12K: `5,445` / `20.43` **PASS** (2/2) |
 | **Gemma 4 E4B** | 1× 5070 Ti · `p12` linear + **`p12-KV`** | **14.92 GiB** | **OOM** *(same)* | **12.59 GiB** | **44.0K** (+16.6%) | **22.44 tok/s** | 12K: `3,662` / `22.54` **PASS** · 42.2K: `3,586` / `22.88` **PASS** |
-| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **OFF** (FA) | 14.92 GiB | `7.29 GiB/GPU` · `620.4K` KV · `24.62 tok/s` | *(baseline)* | 620.4K (`9.47x`) | 24.62 tok/s | 12K: `3,103` / `24.87` PASS · 40K: `2,872` / `24.95` PASS |
-| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **ON** (`p12` linear, FA) | 14.92 GiB | *(same TP=2, `UTIL=0.90`)* | **6.50 GiB/GPU** (-11%) | **681.7K** (+9.9%) | 19.16 tok/s | 12K: `2,946` / `19.26` **PASS** · 40K: `2,755` / `19.34` **PASS** |
-| **Gemma 4 E4B** | 2× 5070 Ti (TP=2) · **ON** (`p12` + **`p12-KV`**) | 14.92 GiB | *(same TP=2, `TRITON_ATTN`)* | **6.50 GiB/GPU** | **809.0K** (+30.4%) | 20.99 tok/s | 12K: `2,570` / `20.97` **PASS** · 40K: `2,609` / `21.06` **PASS** |
-| **Ling-mini-2.0** | 2× 5070 Ti (TP=2) · `p12` linear + MoE | **30.29 GiB** | — | **11.66 GiB/GPU** (-23%) | **81.9K** | **42.75 tok/s** | 12K: `2,218` / `42.55` FAIL *(model recall)* |
-
-*Note on SM120 TP=2 eager decode*: Under `--enforce-eager` on small per-GPU weights (`6.5–6.8 GiB/GPU`), Python/ctypes dispatch overhead makes TP=2 `p12` slightly slower than TP=2 stock cuBLAS (`37.6` vs `40.9 tok/s` on Qwen3.5-9B; `21.0` vs `24.6 tok/s` on Gemma 4 E4B) while expanding GPU KV pool by **+30%–36%**. When `p12` lets a model drop from TP=2 to **1 GPU** (Qwen3.5-9B), eliminating PCIe AllReduce makes 1× 5070 Ti `p12` (`45.9–46.2 tok/s`) **12% faster** than 2× 5070 Ti stock (`40.9–41.2 tok/s`).
 
 ### Why Bit-Exact BF16 Weights Instead of 4-Bit Quantization?
 
@@ -119,7 +111,7 @@ Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|
   - **SM80+ (`--dtype bfloat16`)**: Bit-exact for BF16 K/V, staging `uint16_t` BF16 in shared memory during decode without FP16 clamping.
   - **SM70 / SM75 (`--dtype half`)**: Rounds FP16 K/V (10-bit mantissa) to BF16 (7-bit mantissa via `f32_to_bf16_rn`) — **not** bit-exact against FP16 KV.
   - **Per-block escape pool, KV sharing, overflow clamping, CUDAGraph & MTP**: Each `(physical_block, kv_head)` owns `YUZURI_1CAT_P12_KV_ESC_PER_BLOCK` entries (default `32` = `128 B` per 16-token block = `2.0%` of packed `D=256` KV, allocated outside vLLM's KV budget on first forward; net VRAM savings including the pool are **15.6%** at `D=128`, **20.3%** at `D=256`, **22.7%** at `D=512`). Pools are keyed by physical `kv_cache` backing storage so KV-sharing layers (e.g. Gemma 4 `is_kv_shared_layer`) read the donor layer's pool. Cursors reset automatically on block reuse (`slot % block_size == 0`); if a single block overflows, high outliers (`e > base + 14`) clamp to the 15-exponent window boundary (preserving sign) while incrementing `esc_drop[0]` and warning to `stderr` (or raising under `YUZURI_1CAT_P12_KV_STRICT=1`). Under full CUDAGraph replay, `_choose_splits` is fixed at capture time and `_check_ring_overflow` runs on eager/prefill steps; rejected MTP draft slots on non-zero offsets hold their escape entries until block reuse.
-- **Verification scope**: CPU + CUDA GPU unit tests pass on both **SM70 (4× V100, `78/78 PASS`)** and **SM120 (RTX 5070 Ti, `51/51 PASS`)**. GitHub Actions CI runs the CPU/format-reference, upstream-seam & compile-hook tests and compiles all 4 CUDA kernels across `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`. End-to-end serving is verified on both **`1Cat-vLLM 1.5.4` (4× V100 `sm_70`)** and **upstream `vllm 0.34.0` (1–2× RTX 5070 Ti `sm_120`, plugin auto-load)**.
+- **Verification scope**: CPU + CUDA GPU unit tests pass on both **SM70 (4× V100, `78/78 PASS`)** and **SM120 (RTX 5070 Ti, `51/51 PASS`)**. GitHub Actions CI runs the CPU/format-reference, upstream-seam & compile-hook tests and compiles all 4 CUDA kernels across `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`. End-to-end serving is verified on both **`1Cat-vLLM 1.5.4` (4× V100 `sm_70`)** and **upstream `vllm 0.34.0` (single RTX 5070 Ti `sm_120`, plugin auto-load)**.
 
 ---
 
