@@ -82,7 +82,7 @@ On 4× V100, 4-bit quantized paths such as NVFP4 + DFlash2 in 1Cat-vLLM reach ~2
 
 Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|thought>\n<thought|>...`) across HF Transformers BF16 CPU reference and 4× V100 (`--dtype half`):
 
-- **HF Transformers BF16 CPU reference** (`dual-epyc`, no vLLM/FP16/`p12`): **`PPL = 15.12`** (`nll = 2.7157`).
+- **HF Transformers BF16 CPU reference** (dual-socket EPYC host, no vLLM/FP16/`p12`): **`PPL = 15.12`** (`nll = 2.7157`).
 - **Stock 1Cat-vLLM FP16 (`--enforce-eager`, 4× V100)**: **`PPL = 15.12`** (`nll = 2.7160`) — FP16 weights do not collapse in eager mode. With stock default `torch.compile` enabled on SM70 (no `LLM-Fold12`), output collapses (`PPL = 21.7M` on this prompt / `525K` on raw text). The cause is the stock unquantized MoE kernel's in-place output on SM70: it writes its result into its input and returns that tensor behind the opaque `moe_forward` op, and Inductor reuses the input's buffer ([1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664)). `VLLM_SM70_DISABLE_UNQUANTIZED_MOE_INPLACE=1` alone brings stock back (`nll = 2.7016` against `2.6848` in eager mode, on a 58-token chat-templated reply). `LLM-Fold12` keeps the in-place output off whenever Inductor compiles the model (`sm70_moe_inplace_compile`).
 - **LLM-Fold12 `p12` weights + FP16 KV (`P12_KV=0`, eager, 4× V100)**: **`PPL = 15.00`** (`nll = 2.7078`).
 - **LLM-Fold12 `p12` weights + `p12-KV` (`P12_KV=1`, eager, 4× V100)**: **`PPL = 14.90`** (`nll = 2.7015`; per-token logprob diff vs `P12_KV=0`: `mean = +0.0063`, `mean_abs = 0.0696`, `max_abs = 0.6542`). In-serving KV round-trip across all 30 layers measured `max_abs(unpacked - bf16_rounded) = 0.0` and `drops = 0`.
@@ -131,6 +131,7 @@ Core `p12` linear, MoE, and KV hooks attach via seam-checked runtime hooks (`pyt
 - **ZipServ** (Fan et al., ASPLOS '26, [`arXiv:2603.17435`](https://arxiv.org/abs/2603.17435)) — Fixed-width exponent codes + outlier separation fused into GEMV; `p12` widens 3-bit (7 exponents, 96.7–97.5% coverage) to a 4-bit **Top-15 Exponent LUT** (99.97–99.98% coverage, absorbing bimodal `exp=3` rows in one slot).
 - **DFloat11** (Zhang et al., 2025, [`arXiv:2504.11651`](https://arxiv.org/abs/2504.11651)) & **ZipNN** (Hershcovitch et al., 2024, [`arXiv:2411.05239`](https://arxiv.org/abs/2411.05239)) — Lossless BF16 exponent/mantissa separation.
 - **Cloudflare Unweight** (`Cf-TR-2026.04`) — Verbatim escape handling for rare exponent values.
+- **vLLM RFC [#63626](https://github.com/vllm-project/vllm/issues/63626)** (2026-10-26) — The same 12-bit layout for BF16 dense weights in vLLM (sign+mantissa byte, 4-bit exponent index over a 15-exponent window, CSR exceptions, converted at load), with a Triton GEMV for decode, measured on GB10.
 
 ## License
 
