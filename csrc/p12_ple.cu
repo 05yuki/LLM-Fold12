@@ -547,3 +547,174 @@ int p12_ple_gather_cuda(
 }
 
 }  // extern "C"
+
+namespace {
+
+__global__ void p12_ple_gather_multishard_kernel(
+    const int64_t* __restrict__ ids,
+    int64_t num_ids,
+    int32_t D,
+    int64_t shard_size,
+    int32_t num_shards,
+    int64_t tp_start,
+    const uint64_t* __restrict__ sm_ptrs,
+    const uint64_t* __restrict__ ex_ptrs,
+    const uint64_t* __restrict__ lut_lo_arr,
+    const uint64_t* __restrict__ lut_hi_arr,
+    const uint64_t* __restrict__ bmp_ptrs,
+    const uint64_t* __restrict__ erow_ptrs,
+    const uint64_t* __restrict__ ecol_ptrs,
+    const uint64_t* __restrict__ eval_ptrs,
+    const int64_t* __restrict__ nnz_arr,
+    const int64_t* __restrict__ shard_rows_arr,
+    void* __restrict__ out,
+    int32_t out_dtype
+) {
+    int64_t out_idx = static_cast<int64_t>(blockIdx.x);
+    if (out_idx >= num_ids) return;
+
+    int64_t lid = ids[out_idx];
+    int64_t gid = (lid >= 0) ? (lid + tp_start) : -1;
+    int64_t s = (gid >= 0) ? (gid / shard_size) : -1;
+    int64_t shard_clip = (s >= 0 && tp_start > s * shard_size) ? (tp_start - s * shard_size) : 0;
+    int64_t row = (gid >= 0) ? (gid - s * shard_size - shard_clip) : -1;
+
+    int32_t col = static_cast<int32_t>(threadIdx.x);
+    int32_t half_D = D >> 1;
+
+    if (s < 0 || s >= num_shards || sm_ptrs[s] == 0u || row < 0 || row >= shard_rows_arr[s]) {
+        for (int32_t c = col; c < D; c += blockDim.x) {
+            int64_t o = out_idx * D + c;
+            if (out_dtype == 2) {
+                reinterpret_cast<float*>(out)[o] = 0.0f;
+            } else {
+                reinterpret_cast<uint16_t*>(out)[o] = 0u;
+            }
+        }
+        return;
+    }
+
+    const uint8_t* sm_row = reinterpret_cast<const uint8_t*>(sm_ptrs[s]) + row * D;
+    const uint8_t* ex_row = reinterpret_cast<const uint8_t*>(ex_ptrs[s]) + row * half_D;
+    uint64_t lut_lo = lut_lo_arr[s];
+    uint64_t lut_hi = lut_hi_arr[s];
+
+    for (int32_t c = col; c < D; c += blockDim.x) {
+        uint8_t s_m = sm_row[c];
+        uint8_t ex_byte = ex_row[c >> 1];
+        uint32_t code = (c & 1) ? ((ex_byte >> 4) & 0xFu) : (ex_byte & 0xFu);
+        uint32_t e = (code < 8u)
+            ? static_cast<uint32_t>((lut_lo >> (code * 8u)) & 0xFFu)
+            : static_cast<uint32_t>((lut_hi >> ((code - 8u) * 8u)) & 0xFFu);
+        uint16_t bf16_bits = (code == 15u)
+            ? 0u
+            : static_cast<uint16_t>(((static_cast<uint32_t>(s_m) & 0x80u) << 8)
+                                    | (e << 7)
+                                    | (static_cast<uint32_t>(s_m) & 0x7Fu));
+
+        int64_t o = out_idx * D + c;
+        if (out_dtype == 0) {
+            reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+        } else if (out_dtype == 1) {
+            float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+            __half h = __float2half_rn(f);
+            reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+        } else {
+            reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+        }
+    }
+
+    int64_t nnz = nnz_arr[s];
+    if (nnz > 0 && bmp_ptrs[s] != 0u && threadIdx.x == 0) {
+        const uint8_t* bmp = reinterpret_cast<const uint8_t*>(bmp_ptrs[s]);
+        if (bmp[row >> 3] & (1u << (row & 7))) {
+            const int32_t* er = reinterpret_cast<const int32_t*>(erow_ptrs[s]);
+            const uint16_t* ec = reinterpret_cast<const uint16_t*>(ecol_ptrs[s]);
+            const uint16_t* ev = reinterpret_cast<const uint16_t*>(eval_ptrs[s]);
+            int32_t r32 = static_cast<int32_t>(row);
+            int64_t pos = lower_bound_i32_dev(er, nnz, r32);
+            while (pos < nnz && er[pos] == r32) {
+                int32_t c = static_cast<int32_t>(ec[pos]);
+                uint16_t bf16_bits = ev[pos];
+                int64_t o = out_idx * D + c;
+                if (out_dtype == 0) {
+                    reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+                } else if (out_dtype == 1) {
+                    float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                    __half h = __float2half_rn(f);
+                    reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+                } else {
+                    reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                }
+                ++pos;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+// Resolve pinned host pointer to CUDA UVA device pointer (0 if host_ptr is null).
+int p12_ple_host_to_device_ptr(void* host_ptr, uint64_t* dev_ptr_out) {
+    if (!dev_ptr_out) return -1;
+    if (!host_ptr) {
+        *dev_ptr_out = 0u;
+        return 0;
+    }
+    void* dev_ptr = nullptr;
+    cudaError_t err = cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0);
+    if (err != cudaSuccess) {
+        // Fallback: clear sticky error and return raw UVA pointer
+        cudaGetLastError();
+        *dev_ptr_out = reinterpret_cast<uint64_t>(host_ptr);
+        return 1;
+    }
+    *dev_ptr_out = reinterpret_cast<uint64_t>(dev_ptr);
+    return 0;
+}
+
+// Multi-shard UVA/CUDA gather kernel: CUDA-graph safe, zero host sync.
+int p12_ple_gather_multishard_cuda(
+    const int64_t* ids,
+    int64_t num_ids,
+    int32_t D,
+    int64_t shard_size,
+    int32_t num_shards,
+    int64_t tp_start,
+    const uint64_t* sm_ptrs_dev,
+    const uint64_t* ex_ptrs_dev,
+    const uint64_t* lut_lo_dev,
+    const uint64_t* lut_hi_dev,
+    const uint64_t* bmp_ptrs_dev,
+    const uint64_t* erow_ptrs_dev,
+    const uint64_t* ecol_ptrs_dev,
+    const uint64_t* eval_ptrs_dev,
+    const int64_t* nnz_dev,
+    const int64_t* rows_dev,
+    void* out,
+    int32_t out_dtype,
+    void* stream_ptr
+) {
+    if (!ids || !out || !sm_ptrs_dev || !ex_ptrs_dev || num_ids < 0 || D <= 0 || (D & 3) != 0) {
+        return -1;
+    }
+    if (num_ids == 0) return 0;
+
+    int threads = (D <= 256) ? ((D + 31) & ~31) : 256;
+    if (threads < 32) threads = 32;
+    dim3 grid(static_cast<unsigned int>(num_ids));
+    dim3 block(static_cast<unsigned int>(threads));
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+
+    p12_ple_gather_multishard_kernel<<<grid, block, 0, stream>>>(
+        ids, num_ids, D, shard_size, num_shards, tp_start,
+        sm_ptrs_dev, ex_ptrs_dev, lut_lo_dev, lut_hi_dev,
+        bmp_ptrs_dev, erow_ptrs_dev, ecol_ptrs_dev, eval_ptrs_dev,
+        nnz_dev, rows_dev, out, out_dtype
+    );
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+}  // extern "C"

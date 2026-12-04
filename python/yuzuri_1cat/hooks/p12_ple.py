@@ -143,6 +143,35 @@ def _lib() -> ctypes.CDLL:
             ctypes.c_void_p,
         ]
         lib.p12_ple_gather_cuda.restype = ctypes.c_int
+
+        lib.p12_ple_host_to_device_ptr.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.p12_ple_host_to_device_ptr.restype = ctypes.c_int
+
+        lib.p12_ple_gather_multishard_cuda.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.p12_ple_gather_multishard_cuda.restype = ctypes.c_int
         _LIB = lib
     return _LIB
 
@@ -178,6 +207,21 @@ class P12EmbeddingShard:
     @property
     def raw_bf16_bytes(self) -> int:
         return self.rows * self.dim * 2
+
+    def pin_memory(self) -> "P12EmbeddingShard":
+        if self.sm.is_pinned():
+            return self
+        return P12EmbeddingShard(
+            rows=self.rows,
+            dim=self.dim,
+            sm=self.sm.pin_memory(),
+            ex=self.ex.pin_memory(),
+            exp_lut=self.exp_lut.cpu().contiguous(),
+            esc_bitmap=self.esc_bitmap.pin_memory(),
+            esc_row=self.esc_row.pin_memory() if self.nnz > 0 else self.esc_row,
+            esc_col=self.esc_col.pin_memory() if self.nnz > 0 else self.esc_col,
+            esc_val=self.esc_val.pin_memory() if self.nnz > 0 else self.esc_val,
+        )
 
     def to(self, device: torch.device | str) -> "P12EmbeddingShard":
         dev = torch.device(device)
@@ -283,6 +327,8 @@ class P12PackedEmbeddingTable:
         self.shards: list[P12EmbeddingShard | None] = [None] * self.num_shards
         self._ptr_cache_dirty = True
         self._ptr_arrays = None
+        self._uva_dev_tensors = None
+        self._uva_device = None
 
     def load_shard(
         self,
@@ -363,6 +409,64 @@ class P12PackedEmbeddingTable:
         self._ptr_cache_dirty = False
         return self._ptr_arrays
 
+    def prepare_cuda_uva(self, device: torch.device | int | str = "cuda") -> None:
+        """Pin loaded shards in host memory and build GPU UVA pointer table (CUDA-graph safe)."""
+        dev = torch.device(f"cuda:{device}" if isinstance(device, int) else device)
+        lib = _lib()
+        n = self.num_shards
+
+        def _dptr(t: torch.Tensor | None) -> int:
+            if t is None or t.numel() == 0:
+                return 0
+            if t.is_cuda:
+                return int(t.data_ptr())
+            out = ctypes.c_uint64(0)
+            lib.p12_ple_host_to_device_ptr(ctypes.c_void_p(t.data_ptr()), ctypes.byref(out))
+            return int(out.value)
+
+        sm_l, ex_l, lo_l, hi_l = [], [], [], []
+        bmp_l, er_l, ec_l, ev_l, nnz_l, rows_l = [], [], [], [], [], []
+        for i, sh in enumerate(self.shards):
+            if sh is None:
+                sm_l.append(0); ex_l.append(0); lo_l.append(0); hi_l.append(0)
+                bmp_l.append(0); er_l.append(0); ec_l.append(0); ev_l.append(0)
+                nnz_l.append(0); rows_l.append(0)
+            else:
+                if not sh.sm.is_cuda and not sh.sm.is_pinned():
+                    sh = sh.pin_memory()
+                    self.shards[i] = sh
+                sm_l.append(_dptr(sh.sm))
+                ex_l.append(_dptr(sh.ex))
+                lut_bytes = bytes(sh.exp_lut.cpu().tolist())
+                lo_l.append(int.from_bytes(lut_bytes[:8], "little", signed=False))
+                hi_l.append(int.from_bytes(lut_bytes[8:16], "little", signed=False))
+                bmp_l.append(_dptr(sh.esc_bitmap))
+                er_l.append(_dptr(sh.esc_row) if sh.nnz > 0 else 0)
+                ec_l.append(_dptr(sh.esc_col) if sh.nnz > 0 else 0)
+                ev_l.append(_dptr(sh.esc_val) if sh.nnz > 0 else 0)
+                nnz_l.append(sh.nnz)
+                rows_l.append(sh.rows)
+
+        def _u64_dev(vals: list[int]) -> torch.Tensor:
+            # Store uint64 bit patterns in int64 tensor
+            signed = [v if v < (1 << 63) else v - (1 << 64) for v in vals]
+            return torch.tensor(signed, dtype=torch.int64, device=dev)
+
+        self._uva_dev_tensors = (
+            _u64_dev(sm_l),
+            _u64_dev(ex_l),
+            _u64_dev(lo_l),
+            _u64_dev(hi_l),
+            _u64_dev(bmp_l),
+            _u64_dev(er_l),
+            _u64_dev(ec_l),
+            _u64_dev(ev_l),
+            torch.tensor(nnz_l, dtype=torch.int64, device=dev),
+            torch.tensor(rows_l, dtype=torch.int64, device=dev),
+        )
+        self._uva_device = dev
+        self._ptr_cache_dirty = True
+
     def to_cuda(self, device: torch.device | str = "cuda") -> None:
         """Move single-shard table planes to CUDA for direct GPU gather."""
         if self.num_shards != 1 or self.shards[0] is None:
@@ -402,6 +506,46 @@ class P12PackedEmbeddingTable:
         dtype_code = _DTYPE_TO_CODE[dtype]
 
         if num_ids == 0:
+            return out
+
+        if (
+            self._uva_dev_tensors is not None
+            and flat_ids.is_cuda
+            and out_flat.is_cuda
+        ):
+            if not flat_ids.is_contiguous():
+                flat_ids = flat_ids.contiguous()
+            need_copy = not out_flat.is_contiguous()
+            dst = torch.empty_like(out_flat, memory_format=torch.contiguous_format) if need_copy else out_flat
+            stream_ptr = torch.cuda.current_stream(dst.device).cuda_stream
+            (
+                sm_d, ex_d, lo_d, hi_d, bmp_d, er_d, ec_d, ev_d, nnz_d, rows_d
+            ) = self._uva_dev_tensors
+            rc = _lib().p12_ple_gather_multishard_cuda(
+                flat_ids.data_ptr(),
+                num_ids,
+                self.embedding_dim,
+                self.shard_size,
+                self.num_shards,
+                self.tp_start,
+                sm_d.data_ptr(),
+                ex_d.data_ptr(),
+                lo_d.data_ptr(),
+                hi_d.data_ptr(),
+                bmp_d.data_ptr(),
+                er_d.data_ptr(),
+                ec_d.data_ptr(),
+                ev_d.data_ptr(),
+                nnz_d.data_ptr(),
+                rows_d.data_ptr(),
+                dst.data_ptr(),
+                dtype_code,
+                stream_ptr,
+            )
+            if rc != 0:
+                raise RuntimeError(f"p12_ple_gather_multishard_cuda failed with rc={rc}")
+            if need_copy:
+                out_flat.copy_(dst)
             return out
 
         if (
@@ -609,12 +753,19 @@ def _hook_ple_layer(m) -> None:
             loaded = orig(self, passthrough)
             if packed_any:
                 loaded.add("ngram_embedding.weight")
+                uva_note = ""
+                if not m.is_offload_process() and torch.cuda.is_available():
+                    try:
+                        table.prepare_cuda_uva(torch.cuda.current_device())
+                        uva_note = ", uva=pinned"
+                    except Exception as exc:
+                        uva_note = f", uva=off({exc})"
                 st = table.stats()
                 print(
                     f"[yuzuri-1cat:p12_ple] packed {st['shards_loaded']}/{st['shards_total']} shards "
                     f"({st['rows']:,} rows): {st['raw_bf16_bytes'] / (1 << 30):.2f} GiB -> "
                     f"{st['packed_bytes'] / (1 << 30):.2f} GiB (-{st['saved_pct']:.1f}%, "
-                    f"esc={st['escapes']:,})",
+                    f"esc={st['escapes']:,}{uva_note})",
                     file=sys.stderr,
                     flush=True,
                 )

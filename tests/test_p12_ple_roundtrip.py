@@ -235,3 +235,43 @@ class TestP12PleRoundtrip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cuda_uva_cudagraph_bitexact():
+    if not torch.cuda.is_available():
+        return
+    from yuzuri_1cat.hooks.p12_ple import P12PackedEmbeddingTable
+
+    torch.manual_seed(7)
+    n_shards, rows, dim = 4, 256, 128
+    refs = [torch.randn(rows, dim, dtype=torch.bfloat16) for _ in range(n_shards)]
+    table = P12PackedEmbeddingTable(
+        num_embeddings=n_shards * rows,
+        embedding_dim=dim,
+        num_shards=n_shards,
+        shard_size=rows,
+        output_dtype=torch.float16,
+    )
+    for idx, w in enumerate(refs):
+        table.load_shard(idx, w)
+    table.prepare_cuda_uva("cuda")
+
+    M = 4
+    static_ids = torch.randint(0, n_shards * rows, (M,), dtype=torch.int64, device="cuda")
+    # Warmup
+    _ = table.gather(static_ids, out_dtype=torch.float16)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        static_out = table.gather(static_ids, out_dtype=torch.float16)
+
+    new_ids = torch.randint(0, n_shards * rows, (M,), dtype=torch.int64, device="cuda")
+    static_ids.copy_(new_ids)
+    g.replay()
+    torch.cuda.synchronize()
+
+    full_ref = torch.cat(refs, dim=0)
+    expected = full_ref[new_ids.cpu()].to(torch.float16)
+    got = static_out.cpu()
+    assert torch.equal(got.view(torch.uint16), expected.view(torch.uint16))
