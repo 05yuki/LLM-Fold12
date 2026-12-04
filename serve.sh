@@ -8,7 +8,7 @@
 # Auto-detected by default:
 #   - Compute capability: SM70/SM75 -> --dtype half + TRITON_ATTN + SM70 FlashDecoding/GEMM prefill
 #                         SM80+     -> --dtype bfloat16 (native BF16 decode + prefill) + default FA2/FA3
-#   - Architecture:       MoE / Vision-Language / Hybrid (GDN/Mamba) from config.json
+#   - Architecture:       MoE / Vision-Language / Hybrid (GDN/Mamba) / PLE / QSA from config.json
 #   - GPU count:          TP up to 4 (override with TP=...)
 #
 # Common overrides:
@@ -55,6 +55,7 @@ export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 export YUZURI_1CAT=1
 export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
 export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
+export YUZURI_1CAT_P12_PLE="${YUZURI_1CAT_P12_PLE:-$IS_PLE}"
 export YUZURI_1CAT_P12_LIB="$ROOT/csrc/libp12_v2.so"
 export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
 export YUZURI_1CAT_P12_KV_LIB="$ROOT/csrc/libp12_kv.so"
@@ -72,20 +73,25 @@ EXTRA_ARGS=()
 if [[ "$CC" -lt 80 ]]; then
   DTYPE="${DTYPE:-half}"
   KVD="${KVD:-float16}"
-  ATTN="${ATTN:-TRITON_ATTN}"
+  if [[ "$IS_QSA" == "1" ]]; then
+    ATTN="${ATTN:-}"
+    export YUZURI_1CAT_P12_KV="${P12_KV:-0}"
+  else
+    ATTN="${ATTN:-TRITON_ATTN}"
+  fi
   export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
   if [[ "$HAS_OVERFLOW" == "1" ]]; then
     if [[ "${P12_KV:-0}" == "1" ]]; then
       echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
     fi
     export YUZURI_1CAT_P12_KV=0
-  elif [[ "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ]]; then
+  elif [[ "$IS_QSA" != "1" && ( "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ) ]]; then
     export YUZURI_1CAT_P12_KV="${P12_KV:-${YUZURI_1CAT_P12_KV:-1}}"
   fi
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
   export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-1024}"
   export VLLM_SM70_TRITON_ATTN_NUM_WARPS="${VLLM_SM70_TRITON_ATTN_NUM_WARPS:-8}"
-  if [[ -n "" ]]; then
+  if [[ -n "${ATTN:-}" ]]; then
     EXTRA_ARGS+=(--attention-backend "$ATTN")
   fi
 else
@@ -103,14 +109,19 @@ else
     export YUZURI_1CAT_P12_KV=1
   fi
   if [[ -n "${ATTN:-}" ]]; then
-    if [[ -n "" ]]; then
     EXTRA_ARGS+=(--attention-backend "$ATTN")
-  fi
   fi
 fi
 
 if [[ "${TEXT_ONLY:-1}" == "1" && "$IS_VL" == "1" ]]; then
   EXTRA_ARGS+=(--language-model-only)
+fi
+
+if [[ "$IS_QWEN4" == "1" ]]; then
+  EXTRA_ARGS+=(--trust-remote-code)
+  if [[ -f "$MODEL/tokenizer-compat/chat_template.jinja" && "${EXTRA:-}" != *"--chat-template"* ]]; then
+    EXTRA_ARGS+=(--chat-template "$MODEL/tokenizer-compat/chat_template.jinja")
+  fi
 fi
 
 MTP="${MTP:-0}"
@@ -137,7 +148,7 @@ else
   EXTRA_ARGS+=(--enable-prefix-caching)
 fi
 
-echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
+echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID ple=$IS_PLE qsa=$IS_QSA kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
 
 exec vllm serve "$MODEL" \
   --served-model-name "$SERVED_NAME" \

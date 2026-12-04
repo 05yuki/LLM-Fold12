@@ -34,6 +34,27 @@ _DTYPE_TO_CODE = {
     torch.float16: 1,
     torch.float32: 2,
 }
+_CODE_TO_DTYPE = {v: k for k, v in _DTYPE_TO_CODE.items()}
+_TABLES: dict[str, "P12PackedEmbeddingTable"] = {}
+_OP_REGISTERED = False
+
+
+def _ensure_custom_op() -> None:
+    global _OP_REGISTERED
+    if _OP_REGISTERED:
+        return
+
+    @torch.library.custom_op("p12::ple_gather", mutates_args=())
+    def _p12_ple_gather_op(ids: torch.Tensor, layer_name: str, out_dtype_code: int) -> torch.Tensor:
+        table = _TABLES[layer_name]
+        return table.gather(ids, out_dtype=_CODE_TO_DTYPE[out_dtype_code])
+
+    @_p12_ple_gather_op.register_fake
+    def _p12_ple_gather_fake(ids: torch.Tensor, layer_name: str, out_dtype_code: int) -> torch.Tensor:
+        table = _TABLES[layer_name]
+        return ids.new_empty((*ids.shape, table.embedding_dim), dtype=_CODE_TO_DTYPE[out_dtype_code])
+
+    _OP_REGISTERED = True
 
 
 def _enabled() -> bool:
@@ -504,11 +525,16 @@ def _hook_ple_layer(m) -> None:
                     return emb
                 return orig_vpe(*v_args, **v_kwargs)
 
+            orig_pinned_fn = getattr(m, "_should_use_pinned_host_ple", None)
             m.VocabParallelEmbedding = _meta_vpe
+            if orig_pinned_fn is not None:
+                m._should_use_pinned_host_ple = lambda *_a, **_k: False
             try:
                 orig(self, *args, **kwargs)
             finally:
                 m.VocabParallelEmbedding = orig_vpe
+                if orig_pinned_fn is not None:
+                    m._should_use_pinned_host_ple = orig_pinned_fn
 
             self._p12_ple_table = None
             emb = getattr(self, "ngram_embedding", None)
@@ -538,6 +564,7 @@ def _hook_ple_layer(m) -> None:
                 shard_size = (
                     emb.org_vocab_size + self.split_ngram_parts - 1
                 ) // self.split_ngram_parts
+                _ensure_custom_op()
                 self._p12_ple_table = P12PackedEmbeddingTable(
                     num_embeddings=emb.org_vocab_size,
                     embedding_dim=emb.embedding_dim,
@@ -547,6 +574,7 @@ def _hook_ple_layer(m) -> None:
                     tp_end=emb.shard_indices.org_vocab_end_index,
                     output_dtype=params_dtype,
                 )
+                _TABLES[self.layer_name] = self._p12_ple_table
 
         return __init__
 
@@ -644,6 +672,7 @@ def _hook_ple_layer(m) -> None:
                 return output
 
             emb = self.ngram_embedding
+            dtype_code = _DTYPE_TO_CODE[hidden_states.dtype]
             if emb.tp_size > 1:
                 masked_input, input_mask = m.get_masked_input_and_mask(
                     ngram_ids,
@@ -653,11 +682,11 @@ def _hook_ple_layer(m) -> None:
                     emb.shard_indices.added_vocab_start_index,
                     emb.shard_indices.added_vocab_end_index,
                 )
-                out = table.gather(masked_input.long(), out_dtype=hidden_states.dtype)
+                out = torch.ops.p12.ple_gather(masked_input.long(), self.layer_name, dtype_code)
                 out.masked_fill_(input_mask.unsqueeze(-1), 0)
                 out = m.tensor_model_parallel_all_reduce(out)
             else:
-                out = table.gather(ngram_ids.long(), out_dtype=hidden_states.dtype)
+                out = torch.ops.p12.ple_gather(ngram_ids.long(), self.layer_name, dtype_code)
             return out.flatten(-2)
 
         return forward_impl

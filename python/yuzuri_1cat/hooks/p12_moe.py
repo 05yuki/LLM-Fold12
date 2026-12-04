@@ -478,10 +478,12 @@ def _hook(m) -> None:
                 requires_grad=False,
             )
             layer.register_parameter("w13_weight", w13_weight)
-            w13_attrs = dict(extra_weight_attrs)
-            w13_attrs["weight_loader"] = _make_wl(
+            w13_wl = _make_wl(
                 "w13", (num_experts, 2 * intermediate_size_per_partition, hidden_size), 2 * num_experts
             )
+            w13_weight._p12_wl = w13_wl
+            w13_attrs = dict(extra_weight_attrs)
+            w13_attrs["weight_loader"] = w13_wl
             m.set_weight_attrs(w13_weight, w13_attrs)
 
             w2_weight = torch.nn.Parameter(
@@ -489,11 +491,23 @@ def _hook(m) -> None:
                 requires_grad=False,
             )
             layer.register_parameter("w2_weight", w2_weight)
-            w2_attrs = dict(extra_weight_attrs)
-            w2_attrs["weight_loader"] = _make_wl(
+            w2_wl = _make_wl(
                 "w2", (num_experts, hidden_size, intermediate_size_per_partition), num_experts
             )
+            w2_weight._p12_wl = w2_wl
+            w2_attrs = dict(extra_weight_attrs)
+            w2_attrs["weight_loader"] = w2_wl
             m.set_weight_attrs(w2_weight, w2_attrs)
+
+            if not getattr(layer, "_p12_layer_wl_wrapped", False) and hasattr(layer, "weight_loader"):
+                orig_layer_wl = layer.weight_loader
+                def _layer_wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k):
+                    wl = getattr(param, "_p12_wl", None)
+                    if wl is not None:
+                        return wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k)
+                    return orig_layer_wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k)
+                layer.weight_loader = _layer_wl
+                layer._p12_layer_wl_wrapped = True
             layer._p12_moe_state = st
 
         return create_weights
