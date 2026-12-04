@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build all CUDA kernels (libp12_v2.so, libp12_moe.so, libp12_kv.so, libsm70_fp8_decode.so)
+# Build all CUDA kernels (libp12_v2.so, libp12_moe.so, libp12_kv.so, libp12_ple.so, libsm70_fp8_decode.so)
 # and run the full CPU + GPU bit-exact test suite.
 set -euo pipefail
 
@@ -30,15 +30,17 @@ echo "Building CUDA kernels for ${CUDA_ARCH} with ${NVCC}..."
   "$ROOT/csrc/p12_moe.cu" -o "$ROOT/csrc/libp12_moe.so"
 "$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
   "$ROOT/csrc/p12_kv.cu" -o "$ROOT/csrc/libp12_kv.so"
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler "-fPIC -fopenmp" \
+  "$ROOT/csrc/p12_ple.cu" -o "$ROOT/csrc/libp12_ple.so"
 "$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
   "$ROOT/csrc/sm70_fp8_decode.cu" -o "$ROOT/csrc/libsm70_fp8_decode.so"
 
 echo "Built:"
-ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so"
+ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libp12_ple.so" "$ROOT/csrc/libsm70_fp8_decode.so"
 
 mkdir -p "$ROOT/python/yuzuri_1cat/_libs"
 cp -f "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" \
-      "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libsm70_fp8_decode.so" \
+      "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libp12_ple.so" "$ROOT/csrc/libsm70_fp8_decode.so" \
       "$ROOT/python/yuzuri_1cat/_libs/"
 
 if [[ -z "${PYTHON:-}" ]]; then

@@ -105,3 +105,19 @@ fp16_bits = (uint16_t)fp8_e5m2_byte << 8
 ```
 
 Implemented in one instruction on SM70/SM75 via `__byte_perm` into `half2`.
+
+---
+
+## 5. `p12_ple` Sharded N-gram / PLE Embedding Format (`csrc/p12_ple.cu`)
+
+Used by `p12_ple` (`python/yuzuri_1cat/hooks/p12_ple.py`) for large unmodified BF16 N-gram / Per-Layer Embedding tables (e.g., Qwen4-35B-A3B 20B PLE: 128 shards × `[1,250,028, 128]` = `38.15 GiB` raw BF16).
+
+Each shard `[rows, D]` (`D % 4 == 0`, Qwen4 `D = 128`) is packed on-the-fly during checkpoint streaming without materializing the full uncompressed table:
+
+1. **`sm` (`uint8_t[rows, D]`)**: `((b >> 8) & 0x80) | (b & 0x7F)` (`1 B/elem`).
+2. **`ex` (`uint8_t[rows, D / 2]`)**: two 4-bit codes per byte (`0..14` → `exp_lut[c]`, `15` → `+0.0` or escape) (`0.5 B/elem`).
+3. **`exp_lut[16]` (`uint8_t[16]`)**: per-shard Top-15 non-zero BF16 exponents (`exp_lut[15] = 0`).
+4. **`esc_bitmap` (`uint8_t[(rows + 7) / 8]`)**: 1 bit per row; `0` skips escape lookup for >97% of rows (`0.125 B/row`, replacing a `4 B/row` CSR `rowptr`).
+5. **Sorted Escape Triples (`esc_row` `int32[nnz]`, `esc_col` `uint16[nnz]`, `esc_val` `uint16[nnz]` raw BF16 bits)**: binary-searched only when `esc_bitmap` is set.
+
+Total storage is **~1.5005 bytes/elem (~24.9% saved vs BF16, `38.15 GiB -> ~28.65 GiB`, 0 bit mismatches)**, supporting both CPU multi-shard gather (`p12_ple_gather_cpu`) and CUDA/UVA single-table gather (`p12_ple_gather_cuda`) to BF16, FP16, or FP32.

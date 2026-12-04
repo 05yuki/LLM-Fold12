@@ -21,7 +21,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL="${MODEL:?Set MODEL=/path/to/hf-bf16-checkpoint}"
 SERVED_NAME="${SERVED_NAME:-$(basename "$MODEL")}"
 
-if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f "$ROOT/csrc/libp12_kv.so" || ! -f "$ROOT/csrc/libsm70_fp8_decode.so" ]]; then
+if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f "$ROOT/csrc/libp12_kv.so" || ! -f "$ROOT/csrc/libp12_ple.so" || ! -f "$ROOT/csrc/libsm70_fp8_decode.so" ]]; then
   echo "Compiled kernels not found in $ROOT/csrc — run ./setup.sh first." >&2
   exit 1
 fi
@@ -36,7 +36,7 @@ if [[ -z "${TP:-}" ]]; then
   TP=$(( NGPU > 4 ? 4 : NGPU ))
 fi
 
-read -r IS_MOE IS_VL IS_HYBRID < <(python3 - "$MODEL" << 'PY'
+read -r IS_MOE IS_VL IS_HYBRID IS_PLE IS_QSA IS_QWEN4 < <(python3 - "$MODEL" << 'PY'
 import json, os, sys
 cfg = json.load(open(os.path.join(sys.argv[1], "config.json")))
 tc = cfg.get("text_config", cfg)
@@ -44,7 +44,10 @@ is_moe = int((tc.get("num_experts") or tc.get("num_local_experts") or 0) > 1)
 is_vl = int("vision_config" in cfg)
 ltypes = tc.get("layer_types") or []
 is_hybrid = int("linear_attention" in ltypes or "mamba" in str(cfg.get("model_type", "")).lower())
-print(is_moe, is_vl, is_hybrid)
+is_ple = int(bool(tc.get("ple_layer_ids")))
+is_qsa = int(tc.get("indexer_n_heads") is not None)
+is_qwen4 = int("qwen4" in str(cfg.get("model_type", "")).lower())
+print(is_moe, is_vl, is_hybrid, is_ple, is_qsa, is_qwen4)
 PY
 )
 
@@ -55,6 +58,7 @@ export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
 export YUZURI_1CAT_P12_LIB="$ROOT/csrc/libp12_v2.so"
 export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
 export YUZURI_1CAT_P12_KV_LIB="$ROOT/csrc/libp12_kv.so"
+export YUZURI_1CAT_P12_PLE_LIB="$ROOT/csrc/libp12_ple.so"
 export YUZURI_1CAT_SM70_FP8_DECODE_LIB="$ROOT/csrc/libsm70_fp8_decode.so"
 
 OVERFLOW="${OVERFLOW_KV_GB:-0}"
@@ -81,7 +85,9 @@ if [[ "$CC" -lt 80 ]]; then
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-1}"
   export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-1024}"
   export VLLM_SM70_TRITON_ATTN_NUM_WARPS="${VLLM_SM70_TRITON_ATTN_NUM_WARPS:-8}"
-  EXTRA_ARGS+=(--attention-backend "$ATTN")
+  if [[ -n "" ]]; then
+    EXTRA_ARGS+=(--attention-backend "$ATTN")
+  fi
 else
   DTYPE="${DTYPE:-bfloat16}"
   KVD="${KVD:-auto}"
@@ -97,7 +103,9 @@ else
     export YUZURI_1CAT_P12_KV=1
   fi
   if [[ -n "${ATTN:-}" ]]; then
+    if [[ -n "" ]]; then
     EXTRA_ARGS+=(--attention-backend "$ATTN")
+  fi
   fi
 fi
 
