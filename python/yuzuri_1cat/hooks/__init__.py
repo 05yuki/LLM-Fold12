@@ -9,6 +9,8 @@ from yuzuri_1cat.hooks import (  # noqa: F401
     p12_moe,
     p12_kv,
     p12_ple,
+    p12_embed_uva,
+    on_demand_vision,
     sm70_fp8_decode,
     sm70_moe_inplace_compile,
     triton_decode_segments,

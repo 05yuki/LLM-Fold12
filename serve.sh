@@ -53,6 +53,25 @@ PY
 
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 export YUZURI_1CAT=1
+AUTO_PLAN="${AUTO_PLAN:-1}"
+if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
+  _VIS_FLAG=""
+  if [[ "${TEXT_ONLY:-1}" == "0" ]]; then _VIS_FLAG="--vision"; fi
+  _PLAN_JSON="$(python3 "$ROOT/tools/plan_launch.py" --model "$MODEL" --tp "$TP" --max-model-len "${CTX:-32768}" --max-num-seqs "${SEQS:-1}" --mtp "${MTP:-0}" $_VIS_FLAG --json 2>/dev/null || true)"
+  if [[ -n "$_PLAN_JSON" ]]; then
+    read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['gpu_memory_utilization'], d['max_num_batched_tokens'], d.get('vllm_v2_cudagraph_mem_mib',64), int(d['p12_embed_uva']), int(d['on_demand_vision']), d.get('vllm_cache_root') or '-')" "$_PLAN_JSON")
+    UTIL="${UTIL:-$_P_UTIL}"
+    CHUNK="${CHUNK:-$_P_BT}"
+    export VLLM_V2_CUDAGRAPH_MEM_MIB="${VLLM_V2_CUDAGRAPH_MEM_MIB:-$_P_CGM}"
+    export YUZURI_1CAT_P12_EMBED_UVA="${YUZURI_1CAT_P12_EMBED_UVA:-$_P_EMB}"
+    export YUZURI_1CAT_ON_DEMAND_VISION="${YUZURI_1CAT_ON_DEMAND_VISION:-$_P_VIS}"
+    if [[ "$_P_CACHE" != "-" && -z "${VLLM_CACHE_ROOT:-}" ]]; then
+      mkdir -p "$_P_CACHE"
+      export VLLM_CACHE_ROOT="$_P_CACHE"
+    fi
+    echo "[yuzuri-1cat:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION"
+  fi
+fi
 export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
 export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
 export YUZURI_1CAT_P12_PLE="${YUZURI_1CAT_P12_PLE:-$IS_PLE}"

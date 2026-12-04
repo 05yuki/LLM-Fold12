@@ -258,7 +258,7 @@ def _ensure_custom_op():
         y_sorted = torch.empty_like(x_sorted)
 
         per_exp_bytes = (2 * N * H + H * N) * 2
-        chunk = max(1, min(16, E, 24_000_000 // max(1, per_exp_bytes)))
+        chunk = max(1, min(32, E, 48_000_000 // max(1, per_exp_bytes)))
         need13 = chunk * 2 * N * H
         need2 = chunk * H * N
         if _SCRATCH["w13"] is None or _SCRATCH["w13"].numel() < need13 or _SCRATCH["w13"].device != x.device:
@@ -322,8 +322,9 @@ def _ensure_custom_op():
             y_sorted[off:off_end] = y_pad[local_e, local_p]
             off = off_end
 
-        out_f = torch.zeros(M, H, dtype=torch.float32, device=x.device)
-        out_f.index_add_(0, tok_sorted, y_sorted.float() * wt_sorted.unsqueeze(-1))
+        y_sorted.mul_(wt_sorted.to(y_sorted.dtype).unsqueeze(-1))
+        out_f = torch.zeros(M, H, dtype=y_sorted.dtype, device=x.device)
+        out_f.index_add_(0, tok_sorted, y_sorted)
         return out_f.to(x.dtype).reshape(x.shape)
 
     @p12_moe.register_fake
