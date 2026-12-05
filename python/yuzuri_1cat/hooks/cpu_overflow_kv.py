@@ -594,16 +594,36 @@ def _hook_runner(m) -> None:
                         if has_overflow:
                             break
             _STATE["step_has_overflow"] = has_overflow
+            _cg_disp = getattr(self, "cudagraph_dispatcher", None)
+            _orig_cg_dispatch = None
             if has_overflow:
+                from vllm.config import CUDAGraphMode as _CGMode
+                _use_pw = (
+                    _cg_disp is not None
+                    and hasattr(_cg_disp, "dispatch")
+                    and getattr(getattr(self, "compilation_config", None), "cudagraph_mode", None)
+                    == _CGMode.FULL_AND_PIECEWISE
+                )
                 if not _STATE["logged_overflow"]:
+                    mode_lbl = "downgrading FULL->PIECEWISE" if _use_pw else "forcing eager step"
                     print(
-                        "[yuzuri-1cat] cpu_overflow_kv: emergency CPU overflow active "
-                        f"(forcing eager step for CPU-backed blocks, dbg={_ovf_dbg})",
+                        f"[yuzuri-1cat] cpu_overflow_kv: emergency CPU overflow active "
+                        f"({mode_lbl} for CPU-backed blocks, dbg={_ovf_dbg})",
                         flush=True,
                     )
                     _STATE["logged_overflow"] = True
-                force_eager = True
-            return orig(
+                if _use_pw:
+                    _orig_cg_dispatch = _cg_disp.dispatch
+                    def _no_full_dispatch(*d_args, **d_kwargs):
+                        inv = set(d_kwargs.get("invalid_modes") or ())
+                        inv.add(_CGMode.FULL)
+                        d_kwargs["invalid_modes"] = inv
+                        return _orig_cg_dispatch(*d_args, **d_kwargs)
+                    _cg_disp.dispatch = _no_full_dispatch
+                else:
+                    force_eager = True
+            try:
+                _res = orig(
                 self,
                 num_tokens,
                 num_reqs,
@@ -618,6 +638,13 @@ def _hook_runner(m) -> None:
                 num_encoder_reqs=num_encoder_reqs,
                 attention_context_len=attention_context_len,
             )
+                if has_overflow and not _STATE.get("logged_ovf_cg") and num_tokens <= 8:
+                    _STATE["logged_ovf_cg"] = True
+                    print(f"[yuzuri-1cat] overflow decode cg_mode={_res[0]} num_tokens={num_tokens}", flush=True)
+                return _res
+            finally:
+                if _orig_cg_dispatch is not None:
+                    _cg_disp.dispatch = _orig_cg_dispatch
 
         return _determine_batch_execution_and_padding
 
@@ -800,26 +827,16 @@ def _hook_attn_utils_v2(m) -> None:
             if total_bytes <= ob or kv_cache_config.num_blocks <= 1:
                 return orig(kv_cache_config, shared_layers, device)
 
-            # Keep QSA indexer (compressed_key_cache, raw_key_cache) and Mamba/PLE state caches 100% GPU-resident;
-            # only split large attention KV caches into the 2-tier GPU + CPU pinned pool.
-            def _is_gpu_pinned_indexer(t):
-                return any(
-                    ("raw_key_cache" in ln or "compressed_key_cache" in ln)
-                    for ln in t.shared_by
-                )
-
-            keep_gpu_tensors = [t for t in active_tensors if _is_gpu_pinned_indexer(t)]
-            split_tensors = [t for t in active_tensors if not _is_gpu_pinned_indexer(t)]
-            keep_gpu_bytes = sum(t.size for t in keep_gpu_tensors)
-            split_total = sum(t.size for t in split_tensors)
-            gpu_budget_total = max(0, total_bytes - ob)
-            gpu_for_split = max(0, gpu_budget_total - keep_gpu_bytes)
-            if split_total <= 0 or gpu_for_split >= split_total:
+            # Use the exact same split calculation as EngineCore (_compute_split_for_config)
+            # so EngineCore FreeKVCacheBlockQueue n_gpu == Worker GPU tensor block count.
+            n_gpu, n_cpu, keep_idx = _compute_split_for_config(kv_cache_config, ob)
+            if n_cpu <= 0:
                 return orig(kv_cache_config, shared_layers, device)
 
+            keep_gpu_tensors = [t for t in active_tensors if keep_idx and _is_gpu_pinned_kv_tensor(t)]
+            split_tensors = [t for t in active_tensors if not (keep_idx and _is_gpu_pinned_kv_tensor(t))]
+            keep_gpu_bytes = sum(t.size for t in keep_gpu_tensors)
             num_blocks = kv_cache_config.num_blocks
-            n_gpu = max(1, min(num_blocks - 1, int(num_blocks * gpu_for_split // split_total)))
-            n_cpu = num_blocks - n_gpu
 
             _STATE["n_gpu"] = n_gpu
             _STATE["n_cpu"] = n_cpu
@@ -1077,6 +1094,322 @@ _finder.after_import("vllm.v1.attention.backends.flash_v100.impl", _hook_flash_v
 # ---- Seam 6: Qwen4Exp QSA sparse overflow (zero overhead when GPU-resident) ----
 
 _QSA_STAGE_CACHE: dict = {}
+_QSA_SPAN_LIB = None
+_QSA_SPAN_LIB_TRIED = False
+_QSA_SPAN_CACHE: dict = {}
+_QSA_SPAN_GPU_STAGE: dict = {}
+_QSA_SPAN_PIN_RING: dict = {}
+_QSA_PROF = {"n": 0, "idx_ms": 0.0, "wr_ms": 0.0, "step_ms": 0.0, "attn_ms": 0.0, "cmiss": 0, "gmiss": 0, "fb": 0, "nq_sum": 0}
+
+
+def _load_qsa_span_lib():
+    global _QSA_SPAN_LIB, _QSA_SPAN_LIB_TRIED
+    if _QSA_SPAN_LIB_TRIED:
+        return _QSA_SPAN_LIB
+    _QSA_SPAN_LIB_TRIED = True
+    try:
+        import ctypes
+        from yuzuri_1cat import _libs
+        path = _libs.find_lib("libp12_kv.so", ("YUZURI_1CAT_P12_KV_LIB",))
+        if not path:
+            return None
+        lib = ctypes.CDLL(path)
+        if not hasattr(lib, "p12_qsa_span_cache_step"):
+            return None
+        c_vp = ctypes.c_void_p
+        c_i = ctypes.c_int
+        c_u32 = ctypes.c_uint32
+        c_sz = ctypes.c_size_t
+        lib.p12_qsa_span_invalidate.argtypes = [c_vp, c_i, c_i, c_i, c_vp, c_vp]
+        lib.p12_qsa_span_invalidate.restype = None
+        lib.p12_qsa_span_cache_step.argtypes = [
+            c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_i,
+            c_vp, c_vp, c_vp, c_u32, c_vp,
+            c_vp, c_sz, c_sz, c_sz,
+            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+        ]
+        lib.p12_qsa_span_cache_step.restype = c_i
+        lib.p12_qsa_span_scatter_cuda.argtypes = [
+            c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_sz, c_sz, c_sz, c_vp,
+        ]
+        lib.p12_qsa_span_scatter_cuda.restype = c_i
+        lib.p12_qsa_span_copy_gpu_cuda.argtypes = [
+            c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_sz, c_sz, c_sz, c_vp,
+        ]
+        lib.p12_qsa_span_copy_gpu_cuda.restype = c_i
+        _QSA_SPAN_LIB = lib
+    except Exception as exc:
+        logger.warning("Failed to load QSA span hot-cache helpers: %s", exc)
+        _QSA_SPAN_LIB = None
+    return _QSA_SPAN_LIB
+
+
+class _QsaSpanHotCache:
+    """Per-layer 4-token-span GPU hot cache backed by CPU-gathered pageable overflow.
+
+    Zero GPU host-pointer dereferences (no UVA / cudaHostRegister): CPU gathers
+    only cache-miss 4-token spans into a double-buffered pinned staging ring,
+    then async H2D + vectorized CUDA scatter updates the layer hot cache.
+    """
+
+    def __init__(
+        self,
+        dev,
+        dtype,
+        page_size: int,
+        num_kv_heads: int,
+        head_dim: int,
+        n_gpu: int,
+        n_cpu: int,
+        hot_spans_target: int = 1600,
+        span_size: int = 4,
+    ):
+        import torch
+
+        self.dev = dev
+        self.dev_idx = dev.index or 0
+        self.dtype = dtype
+        self.page_size = page_size
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.elem_size = torch.tensor([], dtype=dtype).element_size()
+        self.span_size = span_size
+        self.spans_per_block = page_size // span_size
+        self.n_gpu = n_gpu
+        self.n_cpu = n_cpu
+        self.n_gpu_spans = n_gpu * self.spans_per_block
+        self.max_pspans = (n_gpu + n_cpu) * self.spans_per_block
+
+        self.span_bytes = self.span_size * num_kv_heads * head_dim * self.elem_size
+        self.kv_plane_bytes = page_size * num_kv_heads * head_dim * self.elem_size
+        self.blk_bytes = 2 * self.kv_plane_bytes
+
+        max_hot_blocks = max(24, (16 << 20) // max(1, self.blk_bytes))
+        self.hot_blocks = max(
+            6,
+            min(max_hot_blocks, (hot_spans_target + self.spans_per_block - 1) // self.spans_per_block),
+        )
+        self.n_slots = self.hot_blocks * self.spans_per_block
+
+        # Per-layer GPU hot KV cache: [hot_blocks, 2, page_size, H_kv, D]
+        self.hot_kv = torch.empty(
+            (self.hot_blocks, 2, page_size, num_kv_heads, head_dim),
+            dtype=dtype,
+            device=dev,
+        )
+        self.hot_bt = None
+
+        # Per-layer CPU metadata (O(1) direct lookup arrays)
+        self.pspan_to_slot = torch.full((self.max_pspans,), -1, dtype=torch.int32)
+        self.slot_to_pspan = torch.full((self.n_slots,), -1, dtype=torch.int32)
+        self.slot_stamp = torch.zeros((self.n_slots,), dtype=torch.int32)
+        self.clock_hand = torch.zeros((1,), dtype=torch.int32)
+        self.step_id = 0
+        self.scratch_miss = torch.empty((self.n_slots,), dtype=torch.int32)
+        self.scratch_cpu_miss = torch.empty((self.n_slots,), dtype=torch.int32)
+        self.out_counts = torch.zeros((2,), dtype=torch.int32)
+        self.inv_buf = torch.empty((64,), dtype=torch.int32)
+
+    def get_hot_bt(self, num_reqs: int):
+        import torch
+        if self.hot_bt is None or self.hot_bt.shape[0] < num_reqs:
+            cap = max(num_reqs, 8)
+            self.hot_bt = (
+                torch.arange(self.hot_blocks, dtype=torch.int32, device=self.dev)
+                .unsqueeze(0)
+                .expand(cap, -1)
+                .contiguous()
+            )
+        return self.hot_bt[:num_reqs]
+
+    def clear(self) -> None:
+        self.pspan_to_slot.fill_(-1)
+        self.slot_to_pspan.fill_(-1)
+        self.slot_stamp.zero_()
+        self.clock_hand.zero_()
+        self.step_id = 0
+
+    def invalidate_slots_cpu(self, slots_cpu, lib) -> None:
+        n = int(slots_cpu.numel())
+        if n <= 0:
+            return
+        valid = slots_cpu[slots_cpu >= 0]
+        nv = int(valid.numel())
+        if nv <= 0:
+            return
+        pspans = (
+            (valid // self.page_size) * self.spans_per_block
+            + ((valid % self.page_size) // self.span_size)
+        ).to(dtype=self.inv_buf.dtype).contiguous()
+        lib.p12_qsa_span_invalidate(
+            pspans.data_ptr(),
+            nv,
+            self.max_pspans,
+            self.n_slots,
+            self.pspan_to_slot.data_ptr(),
+            self.slot_to_pspan.data_ptr(),
+        )
+
+    def _get_device_stage(self, n_elems: int):
+        import torch
+        key = (self.dev_idx, self.dtype, self.span_size, self.num_kv_heads, self.head_dim)
+        st = _QSA_SPAN_GPU_STAGE.get(key)
+        if st is None or st["n_slots"] < self.n_slots or st["n_elems"] < n_elems:
+            cap_s = max(self.n_slots, st["n_slots"] if st else 0)
+            cap_e = max(n_elems, st["n_elems"] if st else 0, 16 * 2051)
+            st = {
+                "n_slots": cap_s,
+                "n_elems": cap_e,
+                "stage_k": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev),
+                "stage_v": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev),
+                "dst_slots": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
+                "gpu_src": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
+                "gpu_dst": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
+                "compact_idx": torch.empty((cap_e,), dtype=torch.int32, device=self.dev),
+            }
+            _QSA_SPAN_GPU_STAGE[key] = st
+        return st
+
+    def _get_pin_slot(self, n_elems: int):
+        import torch
+        key = (self.dev_idx, self.dtype, self.span_size, self.num_kv_heads, self.head_dim)
+        ring = _QSA_SPAN_PIN_RING.get(key)
+        if ring is None or ring["n_slots"] < self.n_slots or ring["n_elems"] < n_elems:
+            cap_s = max(self.n_slots, ring["n_slots"] if ring else 0)
+            cap_e = max(n_elems, ring["n_elems"] if ring else 0, 16 * 2051)
+            slots = []
+            for _ in range(2):
+                slots.append({
+                    "event": torch.cuda.Event(),
+                    "recorded": False,
+                    "pspan_in": torch.empty((cap_e,), dtype=torch.int32, pin_memory=True),
+                    "idx_in": torch.empty((cap_e,), dtype=torch.int32, pin_memory=True),
+                    "compact_idx": torch.empty((cap_e,), dtype=torch.int32, pin_memory=True),
+                    "pin_k": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, pin_memory=True),
+                    "pin_v": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, pin_memory=True),
+                    "cpu_miss_dst": torch.empty((cap_s,), dtype=torch.int32, pin_memory=True),
+                    "gpu_miss_src": torch.empty((cap_s,), dtype=torch.int32, pin_memory=True),
+                    "gpu_miss_dst": torch.empty((cap_s,), dtype=torch.int32, pin_memory=True),
+                })
+            ring = {"n_slots": cap_s, "n_elems": cap_e, "idx": 0, "slots": slots}
+            _QSA_SPAN_PIN_RING[key] = ring
+        slot = ring["slots"][ring["idx"] & 1]
+        ring["idx"] += 1
+        if slot["recorded"]:
+            slot["event"].synchronize()
+        return slot
+
+    def step(self, gpu_kv, cpu_kv, bt, t2r_s, idx_s, lib):
+        """Update GPU hot cache for sparse decode and return (compact_idx_2d, hot_bt) or None on fallback."""
+        import torch
+
+        n_q, k_w = int(idx_s.shape[0]), int(idx_s.shape[1])
+        n_elems = n_q * k_w
+        pin = self._get_pin_slot(n_elems)
+        gpu_st = self._get_device_stage(n_elems)
+
+        valid = idx_s >= 0
+        idx_pos = idx_s.clamp(min=0)
+        lblk = torch.div(idx_pos, self.page_size, rounding_mode="floor").clamp(0, bt.shape[1] - 1)
+        pblk = bt[t2r_s.long().unsqueeze(1), lblk.long()]
+        span_in_blk = torch.div(idx_pos % self.page_size, self.span_size, rounding_mode="floor")
+        pspan_gpu = torch.where(
+            valid,
+            pblk * self.spans_per_block + span_in_blk,
+            torch.full_like(pblk, -1),
+        ).to(torch.int32)
+
+        pspan_cpu = pin["pspan_in"][:n_elems]
+        idx_cpu = pin["idx_in"][:n_elems]
+        pspan_cpu.copy_(pspan_gpu.reshape(-1), non_blocking=True)
+        idx_cpu.copy_(idx_s.reshape(-1).to(torch.int32), non_blocking=False)
+
+        self.step_id += 1
+        if self.step_id >= 0x7FFFFFF0:
+            self.slot_stamp.zero_()
+            self.step_id = 1
+
+        rc = lib.p12_qsa_span_cache_step(
+            pspan_cpu.data_ptr(),
+            idx_cpu.data_ptr(),
+            n_elems,
+            self.span_size,
+            self.spans_per_block,
+            self.n_gpu_spans,
+            self.max_pspans,
+            self.n_slots,
+            self.pspan_to_slot.data_ptr(),
+            self.slot_to_pspan.data_ptr(),
+            self.slot_stamp.data_ptr(),
+            self.step_id,
+            self.clock_hand.data_ptr(),
+            cpu_kv.data_ptr(),
+            self.blk_bytes,
+            self.kv_plane_bytes,
+            self.span_bytes,
+            pin["pin_k"].data_ptr(),
+            pin["pin_v"].data_ptr(),
+            pin["compact_idx"].data_ptr(),
+            pin["cpu_miss_dst"].data_ptr(),
+            pin["gpu_miss_src"].data_ptr(),
+            pin["gpu_miss_dst"].data_ptr(),
+            self.scratch_miss.data_ptr(),
+            self.scratch_cpu_miss.data_ptr(),
+            self.out_counts.data_ptr(),
+        )
+        if rc != 0:
+            return None
+
+        n_cpu_miss = int(self.out_counts[0].item())
+        n_gpu_miss = int(self.out_counts[1].item())
+
+        stream = torch.cuda.current_stream(self.dev)
+        stream_ptr = int(stream.cuda_stream)
+
+        compact_gpu = gpu_st["compact_idx"][:n_elems]
+        compact_gpu.copy_(pin["compact_idx"][:n_elems], non_blocking=True)
+
+        if n_cpu_miss > 0:
+            gpu_st["stage_k"][:n_cpu_miss].copy_(pin["pin_k"][:n_cpu_miss], non_blocking=True)
+            gpu_st["stage_v"][:n_cpu_miss].copy_(pin["pin_v"][:n_cpu_miss], non_blocking=True)
+            gpu_st["dst_slots"][:n_cpu_miss].copy_(pin["cpu_miss_dst"][:n_cpu_miss], non_blocking=True)
+            err = lib.p12_qsa_span_scatter_cuda(
+                gpu_st["stage_k"].data_ptr(),
+                gpu_st["stage_v"].data_ptr(),
+                self.hot_kv.data_ptr(),
+                gpu_st["dst_slots"].data_ptr(),
+                n_cpu_miss,
+                self.spans_per_block,
+                self.blk_bytes,
+                self.kv_plane_bytes,
+                self.span_bytes,
+                stream_ptr,
+            )
+            if err != 0:
+                raise RuntimeError(f"p12_qsa_span_scatter_cuda failed with CUDA error {err}")
+
+        if n_gpu_miss > 0:
+            gpu_st["gpu_src"][:n_gpu_miss].copy_(pin["gpu_miss_src"][:n_gpu_miss], non_blocking=True)
+            gpu_st["gpu_dst"][:n_gpu_miss].copy_(pin["gpu_miss_dst"][:n_gpu_miss], non_blocking=True)
+            err = lib.p12_qsa_span_copy_gpu_cuda(
+                gpu_kv.data_ptr(),
+                self.hot_kv.data_ptr(),
+                gpu_st["gpu_src"].data_ptr(),
+                gpu_st["gpu_dst"].data_ptr(),
+                n_gpu_miss,
+                self.spans_per_block,
+                self.blk_bytes,
+                self.kv_plane_bytes,
+                self.span_bytes,
+                stream_ptr,
+            )
+            if err != 0:
+                raise RuntimeError(f"p12_qsa_span_copy_gpu_cuda failed with CUDA error {err}")
+
+        pin["event"].record(stream)
+        pin["recorded"] = True
+        return compact_gpu.view(n_q, k_w), self.get_hot_bt(int(bt.shape[0]))
+
 
 
 def _hook_qwen4_qsa(m) -> None:
@@ -1155,12 +1488,20 @@ def _hook_qwen4_qsa(m) -> None:
             and self._use_dense_short_prefill(num_tokens, main_metadata)
         )
         dense = dense_decode or dense_prefill
+        _prof_on = os.environ.get("YUZURI_1CAT_QSA_SPAN_PROFILE", "0") == "1" and (query.device.index or 0) == 0 and num_tokens <= 16
+        if _prof_on:
+            import time as _tprof
+            torch.cuda.synchronize()
+            _t0 = _tprof.perf_counter()
         selected = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
             select=not dense,
         )
+        if _prof_on:
+            torch.cuda.synchronize()
+            _t1 = _tprof.perf_counter()
         if selected is None:
             selected = self.topk_indices_buffer[:num_tokens]
 
@@ -1169,11 +1510,112 @@ def _hook_qwen4_qsa(m) -> None:
         page_size = int(self.kv_cache.shape[2])  # [n_gpu, 2, page_size, H_kv, D]
         gpu_slot_limit = n_gpu * page_size
         slots = main_metadata.slot_mapping[:num_tokens].to(torch.int64)
-        ovf_mask = slots >= gpu_slot_limit
-        has_ovf_write = bool(ovf_mask.any().item())
         impl = self.impl
+        n_ovf = 0
+        ovf_slots_cpu = None
+        slots_cpu_small = None
 
-        if query.dim() == 2:
+        if query.dim() == 2 and num_tokens <= 8:
+            # Fast single-pass decode KV write: 1 tiny D2H of slots (<=64 B), 1 qsa_prep call!
+            slots_cpu_small = slots.to("cpu", dtype=torch.int64)
+            s_list = slots_cpu_small.tolist()
+            all_ovf = all(s >= gpu_slot_limit for s in s_list)
+            any_ovf = all_ovf or any(s >= gpu_slot_limit for s in s_list)
+            has_ovf_write = any_ovf
+            prepared = query.new_empty((num_tokens, self.num_heads, self.head_dim))
+            text_positions = positions[0] if positions.dim() == 2 else positions
+            if all_ovf:
+                n_ovf = num_tokens
+                ovf_slots_cpu = slots_cpu_small
+                _wkey = (query.device.index or 0, self.kv_cache.dtype, self.num_kv_heads, self.head_dim)
+                _wbuf = _QSA_STAGE_CACHE.get(("dec_wr", _wkey))
+                if _wbuf is None:
+                    _wbuf = (
+                        torch.empty((1, 2, 8, self.num_kv_heads, self.head_dim), dtype=self.kv_cache.dtype, device=query.device),
+                        torch.arange(8, dtype=torch.int64, device=query.device),
+                        torch.empty((2, 8, self.num_kv_heads, self.head_dim), dtype=self.kv_cache.dtype, pin_memory=True),
+                    )
+                    _QSA_STAGE_CACHE[("dec_wr", _wkey)] = _wbuf
+                _tkv, _tidx, _tpin = _wbuf
+                torch.ops._C.qsa_prep_sm70_out(
+                    query[:num_tokens],
+                    text_positions[:num_tokens].to(torch.int64),
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    prepared,
+                    _tkv[:, 0],
+                    _tkv[:, 1],
+                    _tidx[:num_tokens],
+                )
+                _tcpu = _tpin[:, :num_tokens]
+                _tcpu.copy_(_tkv[0, :, :num_tokens], non_blocking=False)
+                for _i, _s in enumerate(s_list):
+                    _b = (_s // page_size) - n_gpu
+                    _o = _s % page_size
+                    cpu_kv[_b, 0, _o].copy_(_tcpu[0, _i])
+                    cpu_kv[_b, 1, _o].copy_(_tcpu[1, _i])
+            elif not any_ovf:
+                key_cache, value_cache = self.kv_cache.unbind(1)
+                torch.ops._C.qsa_prep_sm70_out(
+                    query[:num_tokens],
+                    text_positions[:num_tokens].to(torch.int64),
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    prepared,
+                    key_cache,
+                    value_cache,
+                    slots,
+                )
+            else:
+                ovf_mask = slots >= gpu_slot_limit
+                key_cache, value_cache = self.kv_cache.unbind(1)
+                gpu_slots = torch.where(ovf_mask, torch.full_like(slots, -1), slots)
+                torch.ops._C.qsa_prep_sm70_out(
+                    query[:num_tokens],
+                    text_positions[:num_tokens].to(torch.int64),
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    prepared,
+                    key_cache,
+                    value_cache,
+                    gpu_slots,
+                )
+                ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
+                n_ovf = int(ovf_idx.numel())
+                tmp_kv = torch.empty(
+                    (1, 2, n_ovf, self.num_kv_heads, self.head_dim),
+                    dtype=self.kv_cache.dtype,
+                    device=query.device,
+                )
+                tmp_q = query.new_empty((n_ovf, self.num_heads, self.head_dim))
+                torch.ops._C.qsa_prep_sm70_out(
+                    query[:num_tokens].index_select(0, ovf_idx),
+                    text_positions[:num_tokens].index_select(0, ovf_idx).to(torch.int64),
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    tmp_q,
+                    tmp_kv[:, 0],
+                    tmp_kv[:, 1],
+                    torch.arange(n_ovf, dtype=torch.int64, device=query.device),
+                )
+                ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
+                b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
+                o_cpu = ovf_slots_cpu % page_size
+                tmp_cpu = tmp_kv[0].cpu()
+                cpu_kv[b_cpu, 0, o_cpu] = tmp_cpu[0]
+                cpu_kv[b_cpu, 1, o_cpu] = tmp_cpu[1]
+            query = key = value = prepared
+        elif query.dim() == 2:
+            ovf_mask = slots >= gpu_slot_limit
+            has_ovf_write = bool(ovf_mask.any().item())
             key_cache, value_cache = self.kv_cache.unbind(1)
             prepared = query.new_empty((num_tokens, self.num_heads, self.head_dim))
             text_positions = positions[0] if positions.dim() == 2 else positions
@@ -1219,6 +1661,8 @@ def _hook_qwen4_qsa(m) -> None:
                 cpu_kv[b_cpu, 1, o_cpu] = tmp_cpu[1]
             query = key = value = prepared
         else:
+            ovf_mask = slots >= gpu_slot_limit
+            has_ovf_write = bool(ovf_mask.any().item())
             gpu_slots = (
                 torch.where(ovf_mask, torch.full_like(slots, -1), slots).to(main_metadata.slot_mapping.dtype)
                 if has_ovf_write
@@ -1227,12 +1671,32 @@ def _hook_qwen4_qsa(m) -> None:
             impl.do_kv_cache_update(self, key, value, self.kv_cache, gpu_slots)
             if has_ovf_write:
                 ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
+                n_ovf = int(ovf_idx.numel())
                 ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
                 b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
                 o_cpu = ovf_slots_cpu % page_size
                 cpu_kv[b_cpu, 0, o_cpu] = key.index_select(0, ovf_idx).cpu()
                 cpu_kv[b_cpu, 1, o_cpu] = value.index_select(0, ovf_idx).cpu()
 
+        # 2b. Maintain 4-token-span GPU hot-cache coherency on every KV write
+        _span_key = (query.device.index or 0, self.layer_name)
+        _layer_hot = _QSA_SPAN_CACHE.get(_span_key)
+        if _layer_hot is not None:
+            if num_tokens > 32:
+                _layer_hot.clear()
+            else:
+                _slib = _load_qsa_span_lib()
+                if _slib is not None:
+                    if slots_cpu_small is not None:
+                        _layer_hot.invalidate_slots_cpu(slots_cpu_small, _slib)
+                    elif has_ovf_write and n_ovf == num_tokens and ovf_slots_cpu is not None:
+                        _layer_hot.invalidate_slots_cpu(ovf_slots_cpu, _slib)
+                    else:
+                        _layer_hot.invalidate_slots_cpu(slots.to("cpu", dtype=torch.int64), _slib)
+
+        if _prof_on:
+            torch.cuda.synchronize()
+            _t2 = _tprof.perf_counter()
         # 3. Sparse / dense attention with on-demand block staging from CPU overflow
         bt = main_metadata.block_table
         t2r = side_metadata.token_to_req[:num_tokens]
@@ -1242,8 +1706,93 @@ def _hook_qwen4_qsa(m) -> None:
 
         import inspect as _insp
         _has_dsp = "dense_short_prefill" in _insp.signature(impl.forward_qsa).parameters
+        _span_cache_on = os.environ.get("YUZURI_1CAT_QSA_SPAN_CACHE", "1").strip().lower() not in ("0", "false", "no", "off")
+        _hot_spans_target = int(os.environ.get("YUZURI_1CAT_QSA_HOT_SPANS", "2560"))
+
         def _stage_and_run(q_s, idx_s, t2r_s, qpos_s, gate_s, out_s, use_dense_dec, use_dense_pf=False):
             n_q = int(q_s.shape[0])
+            # Fast sparse-decode path: per-layer 4-token-span GPU hot cache + C++ CPU gather (zero UVA).
+            # Cuts 165K decode traffic from ~1.0-1.5 GiB/step (400-tok blocks) to ~1-3 MiB/step (miss spans).
+            if (
+                _span_cache_on
+                and not (use_dense_dec or use_dense_pf)
+                and 0 < n_q <= 16
+                and page_size >= 16
+                and (page_size % 4 == 0)
+                and ((4 * int(self.kv_cache.shape[3]) * int(self.kv_cache.shape[4]) * self.kv_cache.element_size()) % 16 == 0)
+                and self.kv_cache.is_contiguous()
+                and cpu_kv.is_contiguous()
+            ):
+                _slib = _load_qsa_span_lib()
+                if _slib is not None:
+                    hc = _QSA_SPAN_CACHE.get(_span_key)
+                    if hc is None or hc.n_gpu != n_gpu or hc.n_cpu != int(cpu_kv.shape[0]):
+                        hc = _QsaSpanHotCache(
+                            dev=dev,
+                            dtype=self.kv_cache.dtype,
+                            page_size=page_size,
+                            num_kv_heads=int(self.kv_cache.shape[3]),
+                            head_dim=int(self.kv_cache.shape[4]),
+                            n_gpu=n_gpu,
+                            n_cpu=int(cpu_kv.shape[0]),
+                            hot_spans_target=_hot_spans_target,
+                        )
+                        _QSA_SPAN_CACHE[_span_key] = hc
+                        if not _STATE.get("logged_span_cache"):
+                            _STATE["logged_span_cache"] = True
+                            print(
+                                f"[yuzuri-1cat] qsa_span_hot_cache active on {dev}: "
+                                f"page_size={page_size}, hot_blocks={hc.hot_blocks}, "
+                                f"n_slots={hc.n_slots} ({hc.hot_blocks * hc.blk_bytes / (1 << 20):.1f} MiB/layer)",
+                                flush=True,
+                            )
+                    res = hc.step(self.kv_cache, cpu_kv, bt, t2r_s, idx_s, _slib)
+                    if _prof_on:
+                        torch.cuda.synchronize()
+                        _t3 = _tprof.perf_counter()
+                    if res is not None:
+                        compact_idx, hot_bt = res
+                        old_top = self.topk_indices_buffer
+                        self.topk_indices_buffer = compact_idx
+                        meta_s = copy.copy(main_metadata)
+                        meta_s.block_table = hot_bt
+                        meta_s.num_actual_tokens = n_q
+                        try:
+                            _kw = dict(
+                                token_to_req=t2r_s,
+                                output_gate=gate_s,
+                                query_positions=None,
+                                sequence_lengths=None,
+                                dense_short_context=False,
+                            )
+                            if _has_dsp:
+                                _kw["dense_short_prefill"] = False
+                            impl.forward_qsa(self, q_s, q_s, q_s, hc.hot_kv, meta_s, out_s, **_kw)
+                        finally:
+                            self.topk_indices_buffer = old_top
+                        if _prof_on:
+                            torch.cuda.synchronize()
+                            _t4 = _tprof.perf_counter()
+                            _QSA_PROF["n"] += 1
+                            _QSA_PROF["idx_ms"] += (_t1 - _t0) * 1000.0
+                            _QSA_PROF["wr_ms"] += (_t2 - _t1) * 1000.0
+                            _QSA_PROF["step_ms"] += (_t3 - _t2) * 1000.0
+                            _QSA_PROF["attn_ms"] += (_t4 - _t3) * 1000.0
+                            _QSA_PROF["cmiss"] += int(hc.out_counts[0].item())
+                            _QSA_PROF["gmiss"] += int(hc.out_counts[1].item())
+                            _QSA_PROF["nq_sum"] += n_q
+                            if _QSA_PROF["n"] % 120 == 0:
+                                k = _QSA_PROF["n"]
+                                print(
+                                    f"[yuzuri-1cat:qsa-prof] calls={k} avg_nq={_QSA_PROF['nq_sum']/k:.2f} "
+                                    f"idx={_QSA_PROF['idx_ms']/k:.3f}ms wr={_QSA_PROF['wr_ms']/k:.3f}ms "
+                                    f"span_step={_QSA_PROF['step_ms']/k:.3f}ms attn={_QSA_PROF['attn_ms']/k:.3f}ms "
+                                    f"cmiss={_QSA_PROF['cmiss']/k:.1f} gmiss={_QSA_PROF['gmiss']/k:.1f} fb={_QSA_PROF['fb']}",
+                                    flush=True,
+                                )
+                        return
+                    elif _prof_on:
+                        _QSA_PROF["fb"] += 1
             if use_dense_dec or use_dense_pf:
                 max_blks = min(int(bt.shape[1]), (int(slens.max().item()) + page_size - 1) // page_size)
                 uniq = torch.unique(bt[:, :max_blks].reshape(-1))
@@ -1295,6 +1844,8 @@ def _hook_qwen4_qsa(m) -> None:
             skey = (dev.index or 0, self.kv_cache.dtype, page_size, int(self.kv_cache.shape[3]), int(self.kv_cache.shape[4]))
             st_buf = _QSA_STAGE_CACHE.get(skey)
             if st_buf is None or st_buf.shape[0] < n_uniq:
+                _QSA_STAGE_CACHE.pop(skey, None)
+                st_buf = None
                 alloc_n = max(n_uniq, min(max_stage_blocks, 2048))
                 st_buf = torch.empty(
                     (alloc_n, 2, page_size, int(self.kv_cache.shape[3]), int(self.kv_cache.shape[4])),
@@ -1324,6 +1875,8 @@ def _hook_qwen4_qsa(m) -> None:
             if n_c > 0:
                 p_buf = _PIN_STAGE_CACHE.get(skey)
                 if p_buf is None or p_buf.shape[0] < n_c:
+                    _PIN_STAGE_CACHE.pop(skey, None)
+                    p_buf = None
                     alloc_p = max(n_c, min(max_stage_blocks, 2048))
                     p_buf = torch.empty(
                         (alloc_p, 2, page_size, int(self.kv_cache.shape[3]), int(self.kv_cache.shape[4])),
@@ -1461,3 +2014,4 @@ def _hook_v2_cudagraph(m) -> None:
 
 _finder.after_import("vllm.v1.worker.gpu.model_runner", _hook_v2_model_runner, hook_name=HOOK)
 _finder.after_import("vllm.v1.worker.gpu.cudagraph_utils", _hook_v2_cudagraph, hook_name=HOOK)
+

@@ -126,5 +126,56 @@ class Test1CatMainCompat(unittest.TestCase):
             mod._STATE.update(saved_state)
 
 
+
+    def test_v2_worker_n_gpu_matches_engine_core_split_exact(self):
+        """Regression: v2 Worker n_gpu must match EngineCore _compute_split_for_config exactly
+        (a 1-block mismatch puts an unallocated block into FreeKVCacheBlockQueue GPU tier)."""
+        import os
+        import types
+        import torch
+        from yuzuri_1cat.hooks import cpu_overflow_kv as ovf
+
+        # Replicate Qwen4 512K geometry where floor(n_gpu) != num_blocks - floor(n_cpu)
+        num_blocks = 1070
+        idx_t = types.SimpleNamespace(size=380 * (1 << 20), shared_by=["layer.0.raw_key_cache"], host_backed=False)
+        kv_t = types.SimpleNamespace(size=num_blocks * (6 * (1 << 20)), shared_by=["layer.0.qsa", "layer.0.gdn"], host_backed=False)
+        cfg = types.SimpleNamespace(num_blocks=num_blocks, kv_cache_tensors=[idx_t, kv_t])
+        ob = int(5.73 * (1 << 30))
+        eng_n_gpu, eng_n_cpu, _ = ovf._compute_split_for_config(cfg, ob)
+        self.assertGreater(eng_n_gpu, 0)
+        self.assertGreater(eng_n_cpu, 0)
+
+        # Now allocate with scaled-down byte sizes sharing the same fractional ratio
+        scale = 1 << 14
+        idx_s = types.SimpleNamespace(size=(idx_t.size // scale // num_blocks) * num_blocks, shared_by=idx_t.shared_by, host_backed=False)
+        kv_s = types.SimpleNamespace(size=(kv_t.size // scale // num_blocks) * num_blocks, shared_by=kv_t.shared_by, host_backed=False)
+        cfg_s = types.SimpleNamespace(num_blocks=num_blocks, kv_cache_tensors=[idx_s, kv_s])
+        ob_s = ob // scale
+        exp_n_gpu, exp_n_cpu, _ = ovf._compute_split_for_config(cfg_s, ob_s)
+
+        fake_mod = types.SimpleNamespace(
+            _allocate_kv_cache=lambda kv_cache_config, shared_layers, device: {},
+            _reshape_kv_cache=lambda attn_groups, kv_cache_raw_tensors, *a, **k: {},
+            build_attn_metadata=lambda attn_groups, num_reqs, num_tokens, *a, **k: {},
+            allocate_host_kv_cache_pool=lambda kv_cache_config, device: {},
+        )
+        old_env = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        old_state = dict(ovf._STATE)
+        try:
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = str(ob_s / (1 << 30))
+            ovf._hook_attn_utils_v2(fake_mod)
+            raw = fake_mod._allocate_kv_cache(cfg_s, {}, torch.device("cpu"))
+            self.assertEqual(ovf._STATE["n_gpu"], exp_n_gpu)
+            self.assertEqual(ovf._STATE["n_cpu"], exp_n_cpu)
+            self.assertEqual(raw["layer.0.qsa"].numel(), (kv_s.size // num_blocks) * exp_n_gpu)
+        finally:
+            if old_env is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = old_env
+            ovf._STATE.clear()
+            ovf._STATE.update(old_state)
+
+
 if __name__ == "__main__":
     unittest.main()

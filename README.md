@@ -54,7 +54,7 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 | **`p12_linear`** | Unquantized BF16 `Linear` layers; fused gate+up activations on `LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP` (`bias=None`). | Non-BF16 or unmatched MLP runs native `UnquantizedLinearMethod`. |
 | **`p12_moe`** | Unquantized BF16 `FusedMoE` (`silu` or `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`). | Unsupported activation/bias runs native `UnquantizedFusedMoEMethod`. |
 | **`p12_kv`** | `TRITON_ATTN` with `head_dim ∈ {128, 256, 512}`, FP16/BF16 KV (mutually exclusive with `OVERFLOW_KV_GB > 0`). | Other backends / head dims run native attention & KV cache. |
-| **`cpu_overflow_kv` (QSA Seam 6) / `qwen4_config_compat`** | Qwen4-specific hooks: 2-tier GPU/CPU overflow for `Qwen4ExpQSAAttention` (indexer caches stay on GPU) and Qwen4 config compatibility. | Bypassed automatically on models without `Qwen4ExpQSAAttention` or Qwen4 config keys. |
+| **`cpu_overflow_kv` (QSA Seam 6) / `qwen4_config_compat`** | Qwen4-specific hooks: 2-tier GPU/CPU overflow for `Qwen4ExpQSAAttention` (indexer caches stay on GPU, with a per-layer 4-token-span GPU hot cache + single-threaded C++ CPU gather for sparse decode) and Qwen4 config compatibility. | Bypassed automatically on models without `Qwen4ExpQSAAttention` or Qwen4 config keys. |
 
 ---
 
@@ -64,7 +64,7 @@ All rows were measured on 2026-12-05 under `MEM_GUARD=1` with `1Cat-vLLM main` (
 
 | Model | Architecture | Raw BF16 | Stock 1Cat-vLLM (FP16, same 4× V100) | LLM-Fold12 Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---|---:|---:|---:|---|
-| **Qwen4-35B-A3B** | 256-expert MoE + GDN + QSA + 20B PLE | 105.8 GB | OOM | 13.05 GiB (32K) / 13.10 GiB (512K) | 35.2K GPU / 578.9K overflow | 201.5 tok/s (32K MTP3) / 177.5 tok/s (512K MTP3) | 32K: 24.2K `4,636` / `203.0` PASS · 512K overflow: 20.2K `5,243` / `29.1` PASS · 87.3K `3,375` / `12.1` PASS · 170.6K `2,131` / `9.9` PASS |
+| **Qwen4-35B-A3B** | 256-expert MoE + GDN + QSA + 20B PLE | 105.8 GB | OOM | 13.05 GiB (32K) / 13.10 GiB (512K) | 35.2K GPU / 578.9K overflow | 201.5 tok/s (32K MTP3) / 171.6 tok/s (512K MTP3) | 32K: 24.2K `4,636` / `203.0` PASS · 512K overflow: 20.3K `4,647` / `193.0` PASS · 85.6K `3,629` / `31.6` PASS · 170.5K `2,361` / `29.8` PASS |
 | **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | 67.0 GB | OOM | 12.21 GiB | 217.2K `p12-KV` (100% GPU) | 147.3 tok/s (no MTP) | 12K: `5,462` / `139.7` PASS · 40K: `4,619` / `123.2` PASS · 85K: `3,351` / `102.4` PASS |
 | **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` (`--enforce-eager`; default compile hits [1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664)) | 9.46 GiB | 478.1K `p12-KV` (100% GPU) | 150.9 tok/s (no MTP) | 12K: `5,435` / `129.7` PASS · 40K: `4,580` / `121.8` PASS · 85K: `3,673` / `115.3` PASS |
 | **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | OOM | 11.32 GiB | 95.2K `p12-KV` (100% GPU) | 40.6 tok/s (no MTP) | 12K: `1,623` / `36.9` PASS · 40K: `1,280` / `34.5` PASS · 80K: `979` / `31.9` PASS |
