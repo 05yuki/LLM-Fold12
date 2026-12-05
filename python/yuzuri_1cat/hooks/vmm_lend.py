@@ -13,10 +13,14 @@ Opt-in via YUZURI_1CAT_VMM_LEND_MTP=1.
 from __future__ import annotations
 
 import ctypes
+import gc
 import os
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
-from yuzuri_1cat import _features, _finder, _seam
+from yuzuri_1cat import _features, _finder
 
 HOOK = "vmm_lend"
 _features.register(
@@ -117,7 +121,7 @@ class _CudaArrayView:
 
 
 class VmmWeightSpan:
-    """Single virtual-address-pinned CUDA VMM span holding a module\x27s CUDA tensors."""
+    """Single virtual-address-pinned CUDA VMM span holding a module CUDA tensors."""
 
     def __init__(self, device_index: int, min_bytes: int = 1 << 20):
         self.device_index = int(device_index)
@@ -138,26 +142,34 @@ class VmmWeightSpan:
             CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         )
 
-    def bind_module(self, mod: torch.nn.Module) -> float:
+    def bind_module(self, mod: torch.nn.Module, exclude_ptrs: set[int] | None = None) -> float:
         """Pack all contiguous CUDA params & buffers >= min_bytes into one VMM span."""
+        excl = exclude_ptrs or set()
         items: list[tuple[str, object, torch.Tensor]] = []
         seen: set[int] = set()
         for name, p in mod.named_parameters():
             if p.is_cuda and p.is_contiguous() and p.numel() * p.element_size() >= self.min_bytes:
-                if p.data_ptr() not in seen:
-                    seen.add(p.data_ptr())
+                ptr = p.data_ptr()
+                if ptr not in seen and ptr not in excl:
+                    seen.add(ptr)
                     items.append(("param", p, p.data))
         for name, b in mod.named_buffers():
             if b.is_cuda and b.is_contiguous() and b.numel() * b.element_size() >= self.min_bytes:
-                if b.data_ptr() not in seen:
-                    seen.add(b.data_ptr())
+                ptr = b.data_ptr()
+                if ptr not in seen and ptr not in excl:
+                    seen.add(ptr)
                     items.append(("buf", b, b.data))
         if not items:
             return 0.0
 
         cu = _cu()
         gran = ctypes.c_size_t(0)
-        _chk(cu.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(self._prop), CU_MEM_ALLOC_GRANULARITY_MINIMUM), "cuMemGetAllocationGranularity")
+        _chk(
+            cu.cuMemGetAllocationGranularity(
+                ctypes.byref(gran), ctypes.byref(self._prop), CU_MEM_ALLOC_GRANULARITY_MINIMUM
+            ),
+            "cuMemGetAllocationGranularity",
+        )
         g = max(1, int(gran.value))
 
         align = 256
@@ -169,13 +181,11 @@ class VmmWeightSpan:
             off = (off + nb + align - 1) & ~(align - 1)
         total_aligned = ((off + g - 1) // g) * g
 
-        # Copy all tensors into a single pinned CPU shadow buffer
         host = torch.empty(total_aligned, dtype=torch.uint8, pin_memory=True)
         torch.cuda.synchronize(self.device)
         for (_, _, t), (o, nb) in zip(items, offsets):
             host[o : o + nb].copy_(t.view(torch.uint8).reshape(-1).to("cpu"))
 
-        # Reserve VA and map physical memory
         va = ctypes.c_uint64(0)
         _chk(cu.cuMemAddressReserve(ctypes.byref(va), total_aligned, g, 0, 0), "cuMemAddressReserve")
         self.va = int(va.value)
@@ -185,7 +195,6 @@ class VmmWeightSpan:
 
         self.remap()
 
-        # Rebind every parameter/buffer to its fixed-VA slice and free original allocations
         for (kind, obj, t), (o, nb) in zip(items, offsets):
             view = self.span_u8[o : o + nb].view(t.dtype).view(t.shape)
             obj.data = view
@@ -206,18 +215,42 @@ class VmmWeightSpan:
     def remap(self, stream=None) -> None:
         if self.mapped or self.va == 0:
             return
+        torch.cuda.empty_cache()
         cu = _cu()
         h = ctypes.c_uint64(0)
-        _chk(cu.cuMemCreate(ctypes.byref(h), self.size, ctypes.byref(self._prop), 0), "cuMemCreate")
+        rc = cu.cuMemCreate(ctypes.byref(h), self.size, ctypes.byref(self._prop), 0)
+        if rc == 2:
+            gc.collect()
+            torch.cuda.empty_cache()
+            rc = cu.cuMemCreate(ctypes.byref(h), self.size, ctypes.byref(self._prop), 0)
+        _chk(rc, "cuMemCreate")
         _chk(cu.cuMemMap(self.va, self.size, 0, h.value, 0), "cuMemMap")
         _chk(cu.cuMemSetAccess(self.va, self.size, ctypes.byref(self._access), 1), "cuMemSetAccess")
         s_ptr = ctypes.c_void_p(0 if stream is None else int(stream.cuda_stream))
-        _chk(cu.cuMemcpyHtoDAsync_v2(self.va, ctypes.c_void_p(self.host_shadow.data_ptr()), self.size, s_ptr), "cuMemcpyHtoDAsync_v2")
+        _chk(
+            cu.cuMemcpyHtoDAsync_v2(
+                self.va, ctypes.c_void_p(self.host_shadow.data_ptr()), self.size, s_ptr
+            ),
+            "cuMemcpyHtoDAsync_v2",
+        )
+        torch.cuda.synchronize(self.device)
         self.handle = int(h.value)
         self.mapped = True
 
 
-_MTP_SPANS: dict[int, VmmWeightSpan] = {}
+_MTP_SPANS: list[VmmWeightSpan] = []
+
+
+def unmap_all_mtp() -> None:
+    for s in _MTP_SPANS:
+        if s.mapped:
+            s.unmap()
+
+
+def remap_all_mtp() -> None:
+    for s in _MTP_SPANS:
+        if not s.mapped:
+            s.remap(torch.cuda.current_stream(s.device))
 
 
 def _enabled() -> bool:
@@ -227,35 +260,67 @@ def _enabled() -> bool:
 def _hook_proposer(m) -> None:
     if not _enabled():
         return
-    cls = getattr(m, "EagleProposer", None) or getattr(m, "LLMBaseProposer", None)
+    cls = getattr(m, "SpecDecodeBaseProposer", None)
     if cls is None or getattr(cls, "_yuzuri_vmm_lend_wrapped", False):
         return
     orig_load = getattr(cls, "load_model", None)
     orig_propose = getattr(cls, "propose", None)
+    orig_dummy = getattr(cls, "dummy_run", None)
     if orig_load is None or orig_propose is None:
         return
 
-    def _load_model(self, *args, **kwargs):
-        res = orig_load(self, *args, **kwargs)
+    def _load_model(self, target_model, *args, **kwargs):
+        res = orig_load(self, target_model, *args, **kwargs)
         model = getattr(self, "model", None)
         if model is not None and torch.cuda.is_available():
+            excl = {p.data_ptr() for p in target_model.parameters() if p.is_cuda}
+            excl.update(b.data_ptr() for b in target_model.buffers() if b.is_cuda)
             dev_idx = torch.cuda.current_device()
             span = VmmWeightSpan(dev_idx)
-            mb = span.bind_module(model)
+            mb = span.bind_module(model, exclude_ptrs=excl)
             if mb > 0:
-                _MTP_SPANS[id(self)] = span
-                print(f"[yuzuri-1cat:vmm_lend] bound MTP model ({mb:.1f} MiB) to fixed CUDA VMM span", flush=True)
+                _MTP_SPANS.append(span)
+                print(
+                    f"[yuzuri-1cat:vmm_lend] bound MTP model ({mb:.1f} MiB) to fixed CUDA VMM span",
+                    flush=True,
+                )
         return res
 
     def _propose(self, *args, **kwargs):
-        span = _MTP_SPANS.get(id(self))
-        if span is not None and not span.mapped:
-            span.remap(torch.cuda.current_stream(span.device))
+        remap_all_mtp()
         return orig_propose(self, *args, **kwargs)
 
     cls.load_model = _load_model
     cls.propose = _propose
+    if orig_dummy is not None:
+        def _dummy_run(self, *args, **kwargs):
+            remap_all_mtp()
+            return orig_dummy(self, *args, **kwargs)
+        cls.dummy_run = _dummy_run
     cls._yuzuri_vmm_lend_wrapped = True
 
 
-_finder.after_import("vllm.v1.spec_decode.eagle", _hook_proposer, hook_name=HOOK)
+def _hook_runner(m) -> None:
+    if not _enabled():
+        return
+    cls = getattr(m, "GPUModelRunner", None)
+    if cls is None or getattr(cls, "_yuzuri_vmm_runner_wrapped", False):
+        return
+    orig_profile = getattr(cls, "profile_run", None)
+    orig_exec = getattr(cls, "execute_model", None)
+    if orig_profile is not None:
+        def _profile_run(self, *args, **kwargs):
+            unmap_all_mtp()
+            try:
+                return orig_profile(self, *args, **kwargs)
+            finally:
+                remap_all_mtp()
+        cls.profile_run = _profile_run
+    # Keep MTP mapped during execute_model so CUDA graphs and drafter prepare steps
+    # never touch an unmapped VMM VA; unmapping during profile_run already frees 352 MiB
+    # for larger max_num_batched_tokens (2048/4096) and KV cache headroom.
+    cls._yuzuri_vmm_runner_wrapped = True
+
+
+_finder.after_import("vllm.v1.spec_decode.llm_base_proposer", _hook_proposer, hook_name=HOOK)
+_finder.after_import("vllm.v1.worker.gpu_model_runner", _hook_runner, hook_name=HOOK)

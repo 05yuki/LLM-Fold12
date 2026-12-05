@@ -525,6 +525,154 @@ __global__ void k_p12_esc_range_bf16(
   }
 }
 
+
+// Sorted-bucket fused prefill helpers (SM70 FP16)
+__global__ void k_p12_unpack_list_vec16(
+    const uint8_t* __restrict__ sm,
+    const uint8_t* __restrict__ ex,
+    const uint8_t* __restrict__ exp_luts,
+    const int* __restrict__ exp_ids,
+    __half* __restrict__ out,
+    size_t n16) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n16) return;
+  int e_off = blockIdx.y;
+  int e = exp_ids[e_off];
+  const P12Lut lut = load_expert_lut(exp_luts, e);
+  const uint4* sm16 = (const uint4*)(sm + (size_t)e * (n16 << 4));
+  const uint2* ex8 = (const uint2*)(ex + (size_t)e * (n16 << 3));
+  uint4* out16 = (uint4*)(out + (size_t)e_off * (n16 << 4));
+  uint4 sv = __ldg(sm16 + i);
+  uint2 ev = __ldg(ex8 + i);
+  uint32_t s[4] = {sv.x, sv.y, sv.z, sv.w};
+  uint32_t c[4] = {ev.x & 0xFFFFu, ev.x >> 16, ev.y & 0xFFFFu, ev.y >> 16};
+  uint32_t o[8];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    uint32_t sb = s[k], cb = c[k];
+    __half h0 = __float2half(decode_p12(sb & 0xFFu, cb & 0xFu, lut));
+    __half h1 = __float2half(decode_p12((sb >> 8) & 0xFFu, (cb >> 4) & 0xFu, lut));
+    __half h2 = __float2half(decode_p12((sb >> 16) & 0xFFu, (cb >> 8) & 0xFu, lut));
+    __half h3 = __float2half(decode_p12((sb >> 24) & 0xFFu, (cb >> 12) & 0xFu, lut));
+    o[2 * k] = (uint32_t)__half_as_ushort(h0) | ((uint32_t)__half_as_ushort(h1) << 16);
+    o[2 * k + 1] = (uint32_t)__half_as_ushort(h2) | ((uint32_t)__half_as_ushort(h3) << 16);
+  }
+  out16[2 * i] = make_uint4(o[0], o[1], o[2], o[3]);
+  out16[2 * i + 1] = make_uint4(o[4], o[5], o[6], o[7]);
+}
+
+__global__ void k_p12_esc_list_h16(
+    const int* __restrict__ rowptr,
+    const int* __restrict__ ecol,
+    const float* __restrict__ eval,
+    const int* __restrict__ exp_ids,
+    __half* __restrict__ out,
+    int rows,
+    int cols) {
+  int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  int e_off = blockIdx.y;
+  int e = exp_ids[e_off];
+  int gr = e * rows + r;
+  __half* dst = out + (size_t)e_off * (size_t)rows * cols + (size_t)r * cols;
+  for (int i = rowptr[gr]; i < rowptr[gr + 1]; ++i) {
+    dst[ecol[i]] = __float2half(eval[i]);
+  }
+}
+
+__global__ void k_moe_pad_x_h16(
+    const __half* __restrict__ x_sorted,
+    const int* __restrict__ exp_starts,
+    const int* __restrict__ exp_counts,
+    __half* __restrict__ x_pad,
+    int ec, int max_c, int H) {
+  int e_off = blockIdx.z;
+  int p = blockIdx.y;
+  int h8 = blockIdx.x * blockDim.x + threadIdx.x;
+  int H8 = H >> 3;
+  if (h8 >= H8) return;
+  int cnt = exp_counts[e_off];
+  uint4* dst = (uint4*)(x_pad + ((size_t)e_off * max_c + p) * H);
+  if (p < cnt) {
+    int src_row = exp_starts[e_off] + p;
+    const uint4* src = (const uint4*)(x_sorted + (size_t)src_row * H);
+    dst[h8] = src[h8];
+  } else {
+    dst[h8] = make_uint4(0, 0, 0, 0);
+  }
+}
+
+__global__ void k_moe_act_pad_h16(
+    const __half* __restrict__ gu,
+    __half* __restrict__ act,
+    const int* __restrict__ exp_counts,
+    int ec, int max_c, int N, int act_type) {
+  int e_off = blockIdx.z;
+  int p = blockIdx.y;
+  if (p >= exp_counts[e_off]) return;
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= N) return;
+  const __half* row = gu + ((size_t)e_off * max_c + p) * (2 * N);
+  __half* dst = act + ((size_t)e_off * max_c + p) * N;
+  float g = __half2float(row[c]);
+  float u = __half2float(row[c + N]);
+  float s;
+  if (act_type == 0) {
+    float c0 = 0.7978845608f * (g + 0.044715f * g * g * g);
+    s = 0.5f * g * (1.0f + tanhf(c0));
+  } else {
+    s = g / (1.0f + __expf(-g));
+  }
+  dst[c] = __float2half(s * u);
+}
+
+__global__ void k_moe_unpad_y_h16(
+    const __half* __restrict__ y_pad,
+    const int* __restrict__ exp_starts,
+    const int* __restrict__ exp_counts,
+    __half* __restrict__ y_sorted,
+    int ec, int max_c, int H) {
+  int e_off = blockIdx.z;
+  int p = blockIdx.y;
+  if (p >= exp_counts[e_off]) return;
+  int h8 = blockIdx.x * blockDim.x + threadIdx.x;
+  int H8 = H >> 3;
+  if (h8 >= H8) return;
+  int dst_row = exp_starts[e_off] + p;
+  const uint4* src = (const uint4*)(y_pad + ((size_t)e_off * max_c + p) * H);
+  uint4* dst = (uint4*)(y_sorted + (size_t)dst_row * H);
+  dst[h8] = src[h8];
+}
+
+__global__ void k_invert_perm_i32(const int* __restrict__ order, int* __restrict__ inv, int T) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < T) inv[order[i]] = i;
+}
+
+__global__ void k_moe_gather_reduce_h16(
+    const __half* __restrict__ y_sorted,
+    const int* __restrict__ inv_order,
+    const float* __restrict__ topk_weights,
+    __half* __restrict__ out,
+    int M, int H, int top_k) {
+  int m = blockIdx.y;
+  int h2 = blockIdx.x * blockDim.x + threadIdx.x;
+  int H2 = H >> 1;
+  if (h2 >= H2) return;
+  float acc0 = 0.0f, acc1 = 0.0f;
+  const int* io = inv_order + (size_t)m * top_k;
+  const float* wt = topk_weights + (size_t)m * top_k;
+  const __half2* y2 = (const __half2*)y_sorted;
+  for (int k = 0; k < top_k; ++k) {
+    int pos = io[k];
+    float w = wt[k];
+    __half2 v = y2[(size_t)pos * H2 + h2];
+    acc0 += __low2float(v) * w;
+    acc1 += __high2float(v) * w;
+  }
+  ((__half2*)out)[(size_t)m * H2 + h2] = __floats2half2_rn(acc0, acc1);
+}
+
 extern "C" {
 void p12_moe_fwd_h16(
     const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
@@ -634,4 +782,63 @@ void p12_moe_unpack_range_bf16(
         (uint16_t*)out, e_start, rows, cols);
   }
 }
+
+void p12_moe_unpack_list_h16(
+    const void* sm, const void* ex, const void* rowptr, const void* ecol,
+    const void* eval, const void* exp_luts, const void* exp_ids, void* out,
+    int e_count, int rows, int cols, void* stream) {
+  if (e_count <= 0) return;
+  cudaStream_t s = (cudaStream_t)stream;
+  size_t n16 = ((size_t)rows * cols) >> 4;
+  k_p12_unpack_list_vec16<<<dim3((unsigned)((n16 + 255) / 256), (unsigned)e_count), 256, 0, s>>>(
+      (const uint8_t*)sm, (const uint8_t*)ex, (const uint8_t*)exp_luts,
+      (const int*)exp_ids, (__half*)out, n16);
+  if (rowptr != nullptr) {
+    k_p12_esc_list_h16<<<dim3((unsigned)((rows + 255) / 256), (unsigned)e_count), 256, 0, s>>>(
+        (const int*)rowptr, (const int*)ecol, (const float*)eval,
+        (const int*)exp_ids, (__half*)out, rows, cols);
+  }
+}
+
+void p12_moe_pad_x_h16(
+    const void* x_sorted, const void* exp_starts, const void* exp_counts,
+    void* x_pad, int ec, int max_c, int H, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  int H8 = H >> 3;
+  k_moe_pad_x_h16<<<dim3((H8 + 127) / 128, max_c, ec), 128, 0, s>>>(
+      (const __half*)x_sorted, (const int*)exp_starts, (const int*)exp_counts,
+      (__half*)x_pad, ec, max_c, H);
+}
+
+void p12_moe_act_pad_h16(
+    const void* gu, void* act, const void* exp_counts,
+    int ec, int max_c, int N, int act_type, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  k_moe_act_pad_h16<<<dim3((N + 127) / 128, max_c, ec), 128, 0, s>>>(
+      (const __half*)gu, (__half*)act, (const int*)exp_counts,
+      ec, max_c, N, act_type);
+}
+
+void p12_moe_unpad_y_h16(
+    const void* y_pad, const void* exp_starts, const void* exp_counts,
+    void* y_sorted, int ec, int max_c, int H, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  int H8 = H >> 3;
+  k_moe_unpad_y_h16<<<dim3((H8 + 127) / 128, max_c, ec), 128, 0, s>>>(
+      (const __half*)y_pad, (const int*)exp_starts, (const int*)exp_counts,
+      (__half*)y_sorted, ec, max_c, H);
+}
+
+void p12_moe_gather_reduce_h16(
+    const void* y_sorted, const void* order, void* inv_order,
+    const void* topk_weights, void* out, int M, int H, int top_k, void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  int T = M * top_k;
+  k_invert_perm_i32<<<(T + 255) / 256, 256, 0, s>>>((const int*)order, (int*)inv_order, T);
+  int H2 = H >> 1;
+  k_moe_gather_reduce_h16<<<dim3((H2 + 255) / 256, M), 256, 0, s>>>(
+      (const __half*)y_sorted, (const int*)inv_order, (const float*)topk_weights,
+      (__half*)out, M, H, top_k);
+}
+
 }

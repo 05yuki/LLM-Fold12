@@ -91,6 +91,21 @@ def _lib():
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
             ]
+        if hasattr(_LIB, "p12_moe_unpack_list_h16"):
+            _LIB.p12_moe_unpack_list_h16.restype = None
+            _LIB.p12_moe_unpack_list_h16.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        if hasattr(_LIB, "p12_moe_pad_x_h16"):
+            _LIB.p12_moe_pad_x_h16.restype = None
+            _LIB.p12_moe_pad_x_h16.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        if hasattr(_LIB, "p12_moe_act_pad_h16"):
+            _LIB.p12_moe_act_pad_h16.restype = None
+            _LIB.p12_moe_act_pad_h16.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        if hasattr(_LIB, "p12_moe_unpad_y_h16"):
+            _LIB.p12_moe_unpad_y_h16.restype = None
+            _LIB.p12_moe_unpad_y_h16.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        if hasattr(_LIB, "p12_moe_gather_reduce_h16"):
+            _LIB.p12_moe_gather_reduce_h16.restype = None
+            _LIB.p12_moe_gather_reduce_h16.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
     return _LIB
 
 
@@ -238,27 +253,133 @@ def _ensure_custom_op():
                 )
             return out.reshape(x.shape)
 
-        # Prefill path (M > moe_gemv_max): single argsort + chunked batch unpack + torch.bmm (zero per-expert Python loop).
+        # Prefill path (M > moe_gemv_max): sorted-by-count fused CUDA bucketed bmm + zero-atomic gather-reduce.
         use_bf16_pf = x2.dtype == torch.bfloat16 and hasattr(lib, "p12_moe_unpack_range_bf16")
         work_dtype = torch.bfloat16 if use_bf16_pf else torch.float16
         xh = x2 if x2.dtype == work_dtype else x2.to(work_dtype)
         flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        flat_wts = topk_weights.reshape(-1).to(torch.float32)
         order = torch.argsort(flat_ids, stable=False)
-        sorted_ids = flat_ids.index_select(0, order)
-        counts_t = torch.bincount(sorted_ids, minlength=E)
+        counts_t = torch.bincount(flat_ids, minlength=E)
         counts = counts_t.cpu().tolist()
+        tok_sorted = torch.div(order, top_k, rounding_mode="floor")
+        x_sorted = xh.index_select(0, tok_sorted)
+        # In fast_h16 path, each active expert slice in x_sorted is copied to xpad before writing y_sorted,
+        # so reusing x_sorted in-place saves 128 MiB peak VRAM at M=4096 (0 extra allocation).
+        y_sorted = x_sorted
+
+        use_fast_h16 = (
+            os.environ.get("YUZURI_1CAT_P12_MOE_FAST_H16", "1") != "0"
+            and work_dtype == torch.float16
+            and (H & 7) == 0
+            and hasattr(lib, "p12_moe_unpack_list_h16")
+            and hasattr(lib, "p12_moe_pad_x_h16")
+            and hasattr(lib, "p12_moe_act_pad_h16")
+            and hasattr(lib, "p12_moe_unpad_y_h16")
+            and hasattr(lib, "p12_moe_gather_reduce_h16")
+        )
+
+        if use_fast_h16:
+            starts = [0] * E
+            acc = 0
+            active = []
+            for e in range(E):
+                starts[e] = acc
+                c = counts[e]
+                acc += c
+                if c > 0:
+                    active.append((c, e))
+            if not active:
+                return torch.zeros(x.shape, dtype=x.dtype, device=x.device)
+            active.sort(reverse=True)
+            per_exp_bytes = (2 * N * H + H * N) * 2
+            max_ec = max(1, min(32, E, 48_000_000 // max(1, per_exp_bytes)))
+            max_pad_rows = max(1, 16_000_000 // max(1, H * 2))
+            need13 = max_ec * 2 * N * H
+            need2 = max_ec * H * N
+            if _SCRATCH["w13"] is None or _SCRATCH["w13"].numel() < need13 or _SCRATCH["w13"].device != x.device:
+                _SCRATCH["w13"] = torch.empty(need13, dtype=torch.float16, device=x.device)
+            if _SCRATCH["w2"] is None or _SCRATCH["w2"].numel() < need2 or _SCRATCH["w2"].device != x.device:
+                _SCRATCH["w2"] = torch.empty(need2, dtype=torch.float16, device=x.device)
+            need_xy = max_pad_rows * H
+            need_gu = max_pad_rows * 2 * N
+            need_act = max_pad_rows * N
+            for sk, sz in (("xpad", need_xy), ("ypad", need_xy), ("gu", need_gu), ("act", need_act)):
+                b = _SCRATCH.get(sk)
+                if b is None or b.numel() < sz or b.device != x.device:
+                    _SCRATCH[sk] = torch.empty(sz, dtype=torch.float16, device=x.device)
+
+            n_act = len(active)
+            e_ids_all = torch.tensor([e for _, e in active], dtype=torch.int32, device=x.device)
+            e_sts_all = torch.tensor([starts[e] for _, e in active], dtype=torch.int32, device=x.device)
+            e_cnt_all = torch.tensor([c for c, _ in active], dtype=torch.int32, device=x.device)
+
+            idx = 0
+            while idx < n_act:
+                max_c = active[idx][0]
+                ec = min(max_ec, n_act - idx, max(1, max_pad_rows // max(1, max_c)))
+                ids_s = e_ids_all[idx : idx + ec]
+                sts_s = e_sts_all[idx : idx + ec]
+                cnt_s = e_cnt_all[idx : idx + ec]
+                b13 = _SCRATCH["w13"].view(torch.float16)[: ec * 2 * N * H].view(ec, 2 * N, H)
+                b2 = _SCRATCH["w2"].view(torch.float16)[: ec * H * N].view(ec, H, N)
+                lib.p12_moe_unpack_list_h16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev),
+                    _ptr(w13_luts), _ptr(ids_s), _ptr(b13), ec, 2 * N, H, stream,
+                )
+                lib.p12_moe_unpack_list_h16(
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev),
+                    _ptr(w2_luts), _ptr(ids_s), _ptr(b2), ec, H, N, stream,
+                )
+                if ec == 1:
+                    st0 = starts[active[idx][1]]
+                    xs = x_sorted[st0 : st0 + max_c]
+                    gu = torch.mm(xs, b13[0].t())
+                    act = torch.empty((max_c, N), dtype=torch.float16, device=x.device)
+                    lib.p12_moe_act_pad_h16(
+                        _ptr(gu), _ptr(act), _ptr(cnt_s), 1, max_c, N, act_type, stream,
+                    )
+                    torch.mm(act, b2[0].t(), out=y_sorted[st0 : st0 + max_c])
+                else:
+                    xp = _SCRATCH["xpad"].view(torch.float16)[: ec * max_c * H].view(ec, max_c, H)
+                    yp = _SCRATCH["ypad"].view(torch.float16)[: ec * max_c * H].view(ec, max_c, H)
+                    gu = _SCRATCH["gu"].view(torch.float16)[: ec * max_c * 2 * N].view(ec, max_c, 2 * N)
+                    act = _SCRATCH["act"].view(torch.float16)[: ec * max_c * N].view(ec, max_c, N)
+                    lib.p12_moe_pad_x_h16(
+                        _ptr(x_sorted), _ptr(sts_s), _ptr(cnt_s), _ptr(xp), ec, max_c, H, stream,
+                    )
+                    torch.bmm(xp, b13.transpose(1, 2), out=gu)
+                    lib.p12_moe_act_pad_h16(
+                        _ptr(gu), _ptr(act), _ptr(cnt_s), ec, max_c, N, act_type, stream,
+                    )
+                    torch.bmm(act, b2.transpose(1, 2), out=yp)
+                    lib.p12_moe_unpad_y_h16(
+                        _ptr(yp), _ptr(sts_s), _ptr(cnt_s), _ptr(y_sorted), ec, max_c, H, stream,
+                    )
+                idx += ec
+
+            order32 = order.to(torch.int32)
+            inv_order = torch.empty(order32.numel(), dtype=torch.int32, device=x.device)
+            wt_f = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
+            if not wt_f.is_contiguous():
+                wt_f = wt_f.contiguous()
+            out_h = torch.empty((M, H), dtype=torch.float16, device=x.device)
+            lib.p12_moe_gather_reduce_h16(
+                _ptr(y_sorted), _ptr(order32), _ptr(inv_order), _ptr(wt_f), _ptr(out_h),
+                M, H, top_k, stream,
+            )
+            return out_h.to(x.dtype).reshape(x.shape)
+
+        # Fallback path (BF16 on SM80+ or legacy libs)
+        y_sorted = torch.empty_like(x_sorted)
+        flat_wts = topk_weights.reshape(-1).to(torch.float32)
+        sorted_ids = flat_ids.index_select(0, order)
         starts_t = torch.zeros(E, dtype=torch.int64, device=x.device)
         if E > 1:
             starts_t[1:] = counts_t[:-1].cumsum(0)
         pos_in_exp = torch.arange(sorted_ids.numel(), dtype=torch.int64, device=x.device) - starts_t.index_select(0, sorted_ids)
-        tok_sorted = torch.div(order, top_k, rounding_mode="floor")
         wt_sorted = flat_wts.index_select(0, order)
-        x_sorted = xh.index_select(0, tok_sorted)
-        y_sorted = torch.empty_like(x_sorted)
-
         per_exp_bytes = (2 * N * H + H * N) * 2
-        chunk = max(1, min(32, E, 48_000_000 // max(1, per_exp_bytes)))
+        chunk = max(1, min(16, E, 48_000_000 // max(1, per_exp_bytes)))
         need13 = chunk * 2 * N * H
         need2 = chunk * H * N
         if _SCRATCH["w13"] is None or _SCRATCH["w13"].numel() < need13 or _SCRATCH["w13"].device != x.device:
@@ -266,7 +387,6 @@ def _ensure_custom_op():
         if _SCRATCH["w2"] is None or _SCRATCH["w2"].numel() < need2 or _SCRATCH["w2"].device != x.device:
             _SCRATCH["w2"] = torch.empty(need2, dtype=work_dtype, device=x.device)
         use_range = use_bf16_pf or hasattr(lib, "p12_moe_unpack_range_h16")
-
         off = 0
         for e0 in range(0, E, chunk):
             e1 = min(E, e0 + chunk)
@@ -317,11 +437,10 @@ def _ensure_custom_op():
             if act_type == 0:
                 act = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(work_dtype)
             else:
-                act = (torch.nn.functional.silu(g.float()) * u.float()).to(work_dtype)
+                act = (torch.nn.functional.silu(g) * u) if work_dtype == torch.float16 else (torch.nn.functional.silu(g.float()) * u.float()).to(work_dtype)
             y_pad = torch.bmm(act, buf2.transpose(1, 2))
             y_sorted[off:off_end] = y_pad[local_e, local_p]
             off = off_end
-
         y_sorted.mul_(wt_sorted.to(y_sorted.dtype).unsqueeze(-1))
         out_f = torch.zeros(M, H, dtype=y_sorted.dtype, device=x.device)
         out_f.index_add_(0, tok_sorted, y_sorted)
@@ -341,9 +460,28 @@ def _ensure_custom_op():
 
 def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
     import torch
+    from yuzuri_1cat import _p12_cache
 
-    p = pack_moe_gpu(param.data, dev)
-    for k in ("sm", "ex", "rowptr", "ecol", "ev", "exp_luts"):
+    keys = ("sm", "ex", "rowptr", "ecol", "ev", "exp_luts")
+    st_info = getattr(layer, "_p12_moe_state", {})
+    layer_idx = getattr(layer, "_p12_moe_layer_idx", _TOT["layers"])
+    rank_idx = dev.index if getattr(dev, "index", None) is not None else 0
+    if param.ndim == 3 and param.numel() > 0:
+        shp = tuple(param.shape)
+    else:
+        E_, H_, N_ = int(st_info["E"]), int(st_info["H"]), int(st_info["N"])
+        shp = (E_, 2 * N_, H_) if prefix == "w13" else (E_, H_, N_)
+    ckey = f"moe_r{rank_idx}_L{layer_idx}_{prefix}_{shp[0]}x{shp[1]}x{shp[2]}"
+    loaded = _p12_cache.load_tensors(ckey, pin_memory=False) if _p12_cache.has_cache(ckey) else None
+    if loaded is not None:
+        tmap, meta = loaded
+        p = {k: tmap[k].to(device=dev, non_blocking=False) for k in keys}
+        p["n_esc"] = int(meta.get("n_esc", 0))
+    else:
+        p = pack_moe_gpu(param.data, dev)
+        if _p12_cache.cache_dir() is not None:
+            _p12_cache.save_tensors(ckey, {k: p[k] for k in keys}, {"n_esc": int(p["n_esc"])})
+    for k in keys:
         layer.register_buffer(f"p12_{prefix}_{k}", p[k], persistent=False)
     bf16_b = param.numel() * 2
     packed_b = sum(t.numel() * t.element_size() for k, t in p.items() if k != "n_esc")
@@ -509,6 +647,8 @@ def _hook(m) -> None:
                     return orig_layer_wl(param, loaded_weight, weight_name, shard_id, expert_id, *a, **k)
                 layer.weight_loader = _layer_wl
                 layer._p12_layer_wl_wrapped = True
+            layer._p12_moe_layer_idx = _TOT.get("created", 0)
+            _TOT["created"] = layer._p12_moe_layer_idx + 1
             layer._p12_moe_state = st
 
         return create_weights
@@ -525,10 +665,12 @@ def _hook(m) -> None:
                 if layer.w2_weight.numel() > 0:
                     layer.w2_weight.data = layer.w2_weight.data.to(device=dev, dtype=st["params_dtype"])
                 return orig(self, layer)
-            if not st["w13_done"] and layer.w13_weight.numel() > 0:
+            from yuzuri_1cat import _p12_cache
+            has_cdir = _p12_cache.cache_dir() is not None
+            if not st["w13_done"] and (layer.w13_weight.numel() > 0 or has_cdir):
                 _pack_one_tensor(layer, "w13", layer.w13_weight, dev)
                 st["w13_done"] = True
-            if not st["w2_done"] and layer.w2_weight.numel() > 0:
+            if not st["w2_done"] and (layer.w2_weight.numel() > 0 or has_cdir):
                 _pack_one_tensor(layer, "w2", layer.w2_weight, dev)
                 st["w2_done"] = True
             layer._p12_moe_E = st["E"]

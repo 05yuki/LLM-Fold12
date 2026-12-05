@@ -9,11 +9,13 @@
 #   - Compute capability: SM70/SM75 -> --dtype half + TRITON_ATTN + SM70 FlashDecoding/GEMM prefill
 #                         SM80+     -> --dtype bfloat16 (native BF16 decode + prefill) + default FA2/FA3
 #   - Architecture:       MoE / Vision-Language / Hybrid (GDN/Mamba) / PLE / QSA from config.json
+#   - Launch plan:        UTIL, CHUNK, OVERFLOW_KV_GB, CUDA graph mode, host MemoryMax guard
 #   - GPU count:          TP up to 4 (override with TP=...)
 #
 # Common overrides:
-#   TP, DTYPE, ATTN, KVD (default: auto/float16), CTX (131072), OVERFLOW_KV_GB (0),
-#   UTIL (0.92), CHUNK (1024), SEQS (1), TEXT_ONLY (1), MTP (0), MTP_MODEL,
+#   TP, DTYPE, ATTN, KVD (default: auto/float16), CTX (32768), OVERFLOW_KV_GB (auto),
+#   UTIL (auto), CHUNK (auto), SEQS (1), TEXT_ONLY (1), MTP (0), MTP_MODEL,
+#   P12_CACHE (0), MEM_GUARD (1), MEM_MAX_GIB (auto), MEM_MIN_FREE_GIB (auto),
 #   SERVED_NAME, HOST (127.0.0.1), PORT (8000), EXTRA.
 set -euo pipefail
 
@@ -26,19 +28,21 @@ if [[ ! -f "$ROOT/csrc/libp12_v2.so" || ! -f "$ROOT/csrc/libp12_moe.so" || ! -f 
   exit 1
 fi
 
-CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || true)"
+CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d " ." || true)"
 CC="${CC:-70}"
 if ! [[ "$CC" =~ ^[0-9]+$ ]]; then CC=70; fi
 if [[ -z "${TP:-}" ]]; then
-  NGPU="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c '^[0-9]' || true)"
+  NGPU="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c "^[0-9]" || true)"
   NGPU="${NGPU:-1}"
   if ! [[ "$NGPU" =~ ^[0-9]+$ ]] || [[ "$NGPU" -lt 1 ]]; then NGPU=1; fi
   TP=$(( NGPU > 4 ? 4 : NGPU ))
 fi
 
-read -r IS_MOE IS_VL IS_HYBRID IS_PLE IS_QSA IS_QWEN4 < <(python3 - "$MODEL" << 'PY'
+read -r IS_MOE IS_VL IS_HYBRID IS_PLE IS_QSA HAS_CUSTOM_CODE HAS_COMPAT_TPL < <(python3 - "$MODEL" << 'PY'
 import json, os, sys
-cfg = json.load(open(os.path.join(sys.argv[1], "config.json")))
+from pathlib import Path
+mdir = Path(sys.argv[1])
+cfg = json.loads((mdir / "config.json").read_text())
 tc = cfg.get("text_config", cfg)
 is_moe = int((tc.get("num_experts") or tc.get("num_local_experts") or 0) > 1)
 is_vl = int("vision_config" in cfg)
@@ -46,30 +50,106 @@ ltypes = tc.get("layer_types") or []
 is_hybrid = int("linear_attention" in ltypes or "mamba" in str(cfg.get("model_type", "")).lower())
 is_ple = int(bool(tc.get("ple_layer_ids")))
 is_qsa = int(tc.get("indexer_n_heads") is not None)
-is_qwen4 = int("qwen4" in str(cfg.get("model_type", "")).lower())
-print(is_moe, is_vl, is_hybrid, is_ple, is_qsa, is_qwen4)
+has_custom = int("auto_map" in cfg or any(mdir.glob("*.py")))
+if not has_custom:
+    for fn in ("tokenizer_config.json", "processor_config.json"):
+        fp = mdir / fn
+        if fp.exists():
+            try:
+                if "auto_map" in json.loads(fp.read_text()):
+                    has_custom = 1
+                    break
+            except Exception:
+                pass
+has_tpl = int((mdir / "tokenizer-compat" / "chat_template.jinja").is_file())
+print(is_moe, is_vl, is_hybrid, is_ple, is_qsa, has_custom, has_tpl)
 PY
 )
 
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 export YUZURI_1CAT=1
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 AUTO_PLAN="${AUTO_PLAN:-1}"
+_P_CGMODE=""
+_P_CGSIZES=""
+_P_MEM_MAX=""
+_P_MEM_MIN=""
 if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
   _VIS_FLAG=""
   if [[ "${TEXT_ONLY:-1}" == "0" ]]; then _VIS_FLAG="--vision"; fi
   _PLAN_JSON="$(python3 "$ROOT/tools/plan_launch.py" --model "$MODEL" --tp "$TP" --max-model-len "${CTX:-32768}" --max-num-seqs "${SEQS:-1}" --mtp "${MTP:-0}" $_VIS_FLAG --json 2>/dev/null || true)"
   if [[ -n "$_PLAN_JSON" ]]; then
-    read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['gpu_memory_utilization'], d['max_num_batched_tokens'], d.get('vllm_v2_cudagraph_mem_mib',64), int(d['p12_embed_uva']), int(d['on_demand_vision']), d.get('vllm_cache_root') or '-')" "$_PLAN_JSON")
+    read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_VMM _P_OVF _P_CGMODE _P_CGSIZES _P_MEM_MAX _P_MEM_MIN _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d[\"gpu_memory_utilization\"], d[\"max_num_batched_tokens\"], d.get(\"vllm_v2_cudagraph_mem_mib\",64), int(d[\"p12_embed_uva\"]), int(d[\"on_demand_vision\"]), int(d.get(\"vmm_lend_mtp\", False)), d.get(\"cpu_overflow_gib\", 0), d.get(\"cudagraph_mode\",\"FULL_DECODE_ONLY\"), json.dumps(d.get(\"cudagraph_capture_sizes\",[1,2,4,8]), separators=(\",\",\":\")), d.get(\"mem_max_gib\", 48), d.get(\"mem_min_free_gib\", 8), d.get(\"vllm_cache_root\") or \"-\")" "$_PLAN_JSON")
     UTIL="${UTIL:-$_P_UTIL}"
     CHUNK="${CHUNK:-$_P_BT}"
+    OVERFLOW_KV_GB="${OVERFLOW_KV_GB:-$_P_OVF}"
     export VLLM_V2_CUDAGRAPH_MEM_MIB="${VLLM_V2_CUDAGRAPH_MEM_MIB:-$_P_CGM}"
     export YUZURI_1CAT_P12_EMBED_UVA="${YUZURI_1CAT_P12_EMBED_UVA:-$_P_EMB}"
     export YUZURI_1CAT_ON_DEMAND_VISION="${YUZURI_1CAT_ON_DEMAND_VISION:-$_P_VIS}"
+    export YUZURI_1CAT_VMM_LEND_MTP="${YUZURI_1CAT_VMM_LEND_MTP:-$_P_VMM}"
     if [[ "$_P_CACHE" != "-" && -z "${VLLM_CACHE_ROOT:-}" ]]; then
       mkdir -p "$_P_CACHE"
       export VLLM_CACHE_ROOT="$_P_CACHE"
     fi
-    echo "[yuzuri-1cat:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION"
+    echo "[yuzuri-1cat:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION vmm_lend_mtp=$YUZURI_1CAT_VMM_LEND_MTP overflow_gib=$OVERFLOW_KV_GB cg=${_P_CGMODE}$_P_CGSIZES mem_guard=${_P_MEM_MAX}G/${_P_MEM_MIN}G"
+  fi
+fi
+
+# Desktop-safe memory guard (MemoryMax + MemorySwapMax=0 + choom + MemAvailable watchdog)
+MEM_GUARD="${MEM_GUARD:-1}"
+if [[ "$MEM_GUARD" == "1" && "${_LLM_FOLD12_GUARDED:-0}" != "1" ]]; then
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+  if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet -- true 2>/dev/null; then
+    _G_MAX="${MEM_MAX_GIB:-${_P_MEM_MAX:-auto}}"
+    _G_MIN="${MEM_MIN_FREE_GIB:-${_P_MEM_MIN:-auto}}"
+    if [[ "$_G_MIN" == "auto" ]]; then
+      _G_TOT="$(awk '/^MemTotal:/ {print int($2/1048576)}' /proc/meminfo)"
+      _G_MIN=$(( _G_TOT / 10 ))
+      [[ "$_G_MIN" -lt 8 ]] && _G_MIN=8
+    fi
+    if [[ "$_G_MAX" == "auto" ]]; then
+      _G_AVAIL="$(awk '/^MemAvailable:/ {print int($2/1048576)}' /proc/meminfo)"
+      _G_MAX=$(( _G_AVAIL - _G_MIN ))
+      [[ "$_G_MAX" -lt 8 ]] && _G_MAX=8
+    fi
+    _G_UNIT="${MEM_GUARD_UNIT:-llm-fold12-p${PORT:-8000}-$$}"
+    (
+      for _ in $(seq 50); do systemctl --user is-active -q "${_G_UNIT}.scope" 2>/dev/null && break; sleep 0.1; done
+      while systemctl --user is-active -q "${_G_UNIT}.scope" 2>/dev/null; do
+        _av="$(awk '/^MemAvailable:/ {print int($2/1048576)}' /proc/meminfo)"
+        if [[ "$_av" -lt "$_G_MIN" ]]; then
+          echo "[LLM-Fold12:guard] ${_av} GiB available < ${_G_MIN} GiB: killing ${_G_UNIT}" >&2
+          systemctl --user kill -s KILL "${_G_UNIT}.scope" 2>/dev/null || true
+          exit 0
+        fi
+        sleep 0.2
+      done
+    ) >/dev/null 2>&1 &
+    exec env _LLM_FOLD12_GUARDED=1 \
+      systemd-run --user --scope --quiet --unit="$_G_UNIT" \
+      -p "MemoryMax=${_G_MAX}G" -p MemorySwapMax=0 \
+      choom -n 1000 -- "$0" "$@"
+  fi
+fi
+
+if [[ "${P12_CACHE:-0}" == "1" && -z "${YUZURI_1CAT_P12_CACHE_DIR:-}" ]]; then
+  export YUZURI_1CAT_P12_CACHE_DIR="$(dirname "$MODEL")/.p12-cache/$(basename "$MODEL")-tp${TP}"
+fi
+if [[ -z "${CUDA_HOME:-}" ]]; then
+  _CUDA_DIR="$(ls -d /usr/local/cuda /home/*/cuda-12.* /home/*/cuda-* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$_CUDA_DIR" && -x "$_CUDA_DIR/bin/nvcc" ]]; then
+    export CUDA_HOME="$_CUDA_DIR"
+    export CUDA_PATH="$_CUDA_DIR"
+    export PATH="$_CUDA_DIR/bin:$PATH"
+  fi
+fi
+if [[ ! -f /usr/include/python3.12/Python.h && -z "${CPATH:-}" ]]; then
+  _SYSROOT_INC="$(ls -d /home/*/sysroot-*/usr/include/python3.12 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$_SYSROOT_INC" ]]; then
+    _SYSROOT_BASE="$(dirname "$_SYSROOT_INC")"
+    export CPATH="${_SYSROOT_INC}:${_SYSROOT_BASE}"
+    export C_INCLUDE_PATH="${_SYSROOT_INC}:${_SYSROOT_BASE}"
   fi
 fi
 export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
@@ -136,48 +216,61 @@ if [[ "${TEXT_ONLY:-1}" == "1" && "$IS_VL" == "1" ]]; then
   EXTRA_ARGS+=(--language-model-only)
 fi
 
-if [[ "$IS_QWEN4" == "1" ]]; then
+if [[ "${TRUST_REMOTE_CODE:-$HAS_CUSTOM_CODE}" == "1" ]]; then
   EXTRA_ARGS+=(--trust-remote-code)
-  if [[ -f "$MODEL/tokenizer-compat/chat_template.jinja" && "${EXTRA:-}" != *"--chat-template"* ]]; then
-    EXTRA_ARGS+=(--chat-template "$MODEL/tokenizer-compat/chat_template.jinja")
-  fi
+fi
+if [[ "$HAS_COMPAT_TPL" == "1" && "${EXTRA:-}" != *"--chat-template"* ]]; then
+  EXTRA_ARGS+=(--chat-template "$MODEL/tokenizer-compat/chat_template.jinja")
 fi
 
 MTP="${MTP:-0}"
-if [[ -n "${MTP_MODEL:-}" ]]; then
-  MTP_N="${MTP:-3}"
-  [[ "$MTP_N" == "0" ]] && MTP_N=3
-  EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"model\":\"${MTP_MODEL}\",\"num_speculative_tokens\":${MTP_N}}")
-  EXTRA_ARGS+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}')
+if [[ "$MTP" -gt 0 ]]; then
+  if [[ -n "${MTP_MODEL:-}" ]]; then
+    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"model\":\"$MTP_MODEL\",\"num_speculative_tokens\":$MTP}")
+  else
+    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+  fi
+fi
+
+if [[ "${EAGER:-0}" == "1" ]]; then
+  EXTRA_ARGS+=(--enforce-eager)
+elif [[ "${CUDAGRAPH:-1}" == "0" ]]; then
+  EXTRA_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"NONE\"}")
 elif [[ "$MTP" -gt 0 ]]; then
-  if [[ "$IS_HYBRID" == "1" && "$CC" -lt 80 ]]; then
+  if [[ "$IS_HYBRID" == "1" && "$IS_QSA" == "0" && "$CC" -lt 80 ]]; then
     export VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT=0
     export VLLM_SM70_DFLASH2_FUSED_GDN_NORM=0
     export VLLM_SM70_DFLASH2_FUSED_GDN_SPLIT=0
-    EXTRA_ARGS+=(--compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4,8]}')
-  else
-    EXTRA_ARGS+=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}')
   fi
-  EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP}}")
+  _CG_MODE="${_P_CGMODE:-$([[ "$IS_QSA" == "1" || "$IS_HYBRID" == "0" ]] && echo FULL_AND_PIECEWISE || echo FULL_DECODE_ONLY)}"
+  _CG_SIZES="${_P_CGSIZES:-$([[ "$MTP" == "2" ]] && echo "[1,2,3]" || ([[ "$MTP" == "3" ]] && echo "[1,2,4]" || echo "[1,2,4,8]"))}"
+  EXTRA_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"${_CG_MODE}\",\"cudagraph_capture_sizes\":${_CG_SIZES}}")
+else
+  EXTRA_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[1,2,4,8]}")
 fi
 
 if [[ "$HAS_OVERFLOW" == "1" && "$IS_HYBRID" == "1" ]]; then
-  EXTRA_ARGS+=(--mamba-cache-mode none --no-enable-prefix-caching)
+  if [[ "${MTP:-0}" -gt 0 ]]; then
+    EXTRA_ARGS+=(--no-enable-prefix-caching)
+  else
+    EXTRA_ARGS+=(--mamba-cache-mode none --no-enable-prefix-caching)
+  fi
 else
   EXTRA_ARGS+=(--enable-prefix-caching)
 fi
 
-echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID ple=$IS_PLE qsa=$IS_QSA kvd=$KVD ctx=${CTX:-131072} overflow=${OVERFLOW}GiB"
+echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID ple=$IS_PLE qsa=$IS_QSA kvd=$KVD ctx=${CTX:-32768} overflow=${OVERFLOW}GiB guard=${_LLM_FOLD12_GUARDED:-0}"
 
-exec vllm serve "$MODEL" \
+exec "${VLLM_BIN:-vllm}" serve "$MODEL" \
   --served-model-name "$SERVED_NAME" \
   --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}" \
   --tensor-parallel-size "$TP" \
   --dtype "$DTYPE" \
   --kv-cache-dtype "$KVD" \
-  --max-model-len "${CTX:-131072}" \
-  --gpu-memory-utilization "${UTIL:-0.92}" \
-  --max-num-batched-tokens "${CHUNK:-1024}" \
+  --max-model-len "${CTX:-32768}" \
   --max-num-seqs "${SEQS:-1}" \
+  --max-num-batched-tokens "${CHUNK:-1024}" \
+  --gpu-memory-utilization "${UTIL:-0.92}" \
+  --no-enable-log-requests \
   "${EXTRA_ARGS[@]}" \
   ${EXTRA:-}

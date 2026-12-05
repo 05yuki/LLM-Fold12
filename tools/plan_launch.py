@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Yuzuri-style automatic launch planner for 1Cat-vLLM + LLM-Fold12 (p12).
+"""Automatic, model-agnostic launch planner for yuzuri-1cat / LLM-Fold12.
 
-Derives OOM-free launch parameters directly from live GPU free VRAM, model
-checkpoint metadata (config.json + safetensors headers), and host disk space:
-- Computes exact GPU weights (with p12 0.75x compression, PLE UVA offload,
-  optional embed_tokens UVA offload, and on-demand Vision staging).
-- Sets cudagraph_capture_sizes <= max_num_seqs * (1 + mtp) under FULL_DECODE_ONLY
-  so 1Cat-vLLM gpu_worker never double-reserves prefill activation_peak (graph=0).
-- Picks the largest --max-num-batched-tokens in [4096, 2048, 1536, 1024, 512]
-  that leaves room for both max_model_len KV cache and prefill runtime headroom.
-- Clamps --gpu-memory-utilization strictly below live free/total VRAM.
-- Redirects VLLM_CACHE_ROOT away from a nearly full root filesystem.
+Inspects checkpoint safetensors headers, config.json, GPU VRAM (nvidia-smi),
+and host memory (/proc/meminfo), then derives safe launch parameters:
+  - gpu_memory_utilization (strictly below live free VRAM)
+  - max_num_batched_tokens in [4096, 2048, 1536, 1024, 512]
+  - cpu_overflow_gib (derived from KV geometry + pinned sparse indexer + host RAM)
+  - cudagraph_mode & cudagraph_capture_sizes (architecture-derived, no model whitelists)
+  - mem_max_gib & mem_min_free_gib (desktop-safe host memory guard limits)
 """
 from __future__ import annotations
 
@@ -20,28 +17,40 @@ import os
 import shutil
 import struct
 import subprocess
-import sys
 from pathlib import Path
 
 
 def _query_gpus() -> list[tuple[float, float]]:
-    """Return [(total_gib, free_gib), ...] for visible GPUs via nvidia-smi."""
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
         text=True,
     )
-    gpus = []
+    res = []
     for line in out.strip().splitlines():
-        tot_mb, free_mb = [float(x.strip()) for x in line.split(",")]
-        gpus.append((tot_mb / 1024.0, free_mb / 1024.0))
-    return gpus
+        tot, free = [float(x.strip()) / 1024.0 for x in line.split(",")]
+        res.append((tot, free))
+    return res
+
+
+def _query_host_mem_gib() -> tuple[float, float]:
+    tot = avail = 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    tot = float(line.split()[1]) / 1048576.0
+                elif line.startswith("MemAvailable:"):
+                    avail = float(line.split()[1]) / 1048576.0
+    except OSError:
+        pass
+    return tot, avail
 
 
 def _inspect_model(model_dir: Path) -> dict:
     cfg = json.loads((model_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
+    cats = {"gpu_core": 0, "embed": 0, "ple": 0, "mtp": 0, "visual": 0}
     idx_path = model_dir / "model.safetensors.index.json"
-    cats = {"gpu_core": 0, "ple": 0, "embed": 0, "visual": 0, "mtp": 0}
     if idx_path.exists():
         idx = json.loads(idx_path.read_text())
         files = sorted(set(idx["weight_map"].values()))
@@ -73,19 +82,58 @@ def _inspect_model(model_dir: Path) -> dict:
     hidden = int(tc.get("hidden_size", 2048))
     kv_heads = int(tc.get("num_key_value_heads", 4))
     head_dim = int(tc.get("head_dim", hidden // max(1, int(tc.get("num_attention_heads", 16)))))
-    # Hybrid GDN/QSA models only allocate full KV on 1/interval attention layers
+    ltypes = tc.get("layer_types") or []
     full_interval = int(tc.get("full_attention_interval", 1))
-    kv_layers = max(1, num_layers // full_interval) if full_interval > 1 else num_layers
+    if ltypes and "full_attention" in ltypes:
+        kv_layers = sum(1 for t in ltypes if t == "full_attention")
+    elif full_interval > 1:
+        kv_layers = max(1, num_layers // full_interval)
+    else:
+        kv_layers = num_layers
+
+    mtp_cfg = tc.get("mtp") if isinstance(tc.get("mtp"), dict) else {}
+    mtp_ltypes = mtp_cfg.get("layer_types") or []
+    mtp_kv_layers = sum(1 for t in mtp_ltypes if t == "full_attention")
+    if mtp_kv_layers == 0 and int(tc.get("mtp_num_hidden_layers") or 0) > 0:
+        mtp_kv_layers = int(tc.get("mtp_num_hidden_layers") or 0)
+
+    has_qsa = tc.get("indexer_n_heads") is not None
+    indexer_kv_heads = int(tc.get("indexer_kv_heads", 1)) if has_qsa else 0
+    indexer_head_dim = int(tc.get("indexer_head_dim", 128)) if has_qsa else 0
+    indexer_compress_ratio = max(1, int(tc.get("indexer_compress_ratio", 4))) if has_qsa else 1
+    has_hybrid = ("linear_attention" in ltypes) or ("mamba" in str(cfg.get("model_type", "")).lower())
+
+    has_custom_code = "auto_map" in cfg or any(model_dir.glob("*.py"))
+    if not has_custom_code:
+        for fn in ("tokenizer_config.json", "processor_config.json"):
+            fp = model_dir / fn
+            if fp.exists():
+                try:
+                    if "auto_map" in json.loads(fp.read_text()):
+                        has_custom_code = True
+                        break
+                except Exception:
+                    pass
+    has_compat_chat_template = (model_dir / "tokenizer-compat" / "chat_template.jinja").is_file()
+
     return {
         "cats": {k: v / (1 << 30) for k, v in cats.items()},
         "num_layers": num_layers,
         "kv_layers": kv_layers,
+        "mtp_kv_layers": mtp_kv_layers,
         "hidden_size": hidden,
         "kv_heads": kv_heads,
         "head_dim": head_dim,
         "has_vision": cats["visual"] > 0,
         "has_ple": cats["ple"] > 0,
         "has_mtp": cats["mtp"] > 0,
+        "has_qsa": has_qsa,
+        "has_hybrid": has_hybrid,
+        "indexer_kv_heads": indexer_kv_heads,
+        "indexer_head_dim": indexer_head_dim,
+        "indexer_compress_ratio": indexer_compress_ratio,
+        "has_custom_code": has_custom_code,
+        "has_compat_chat_template": has_compat_chat_template,
     }
 
 
@@ -104,62 +152,104 @@ def plan(
         raise RuntimeError(f"Requested TP={tp} but only {len(gpus)} GPU(s) visible")
     tot_gib = min(g[0] for g in gpus[:tp])
     free_gib = min(g[1] for g in gpus[:tp])
+    host_tot_gib, host_avail_gib = _query_host_mem_gib()
 
     p12_factor = 0.75 if p12 else 1.0
-    # Base GPU weights per rank: core + embed (+ mtp if enabled); PLE is offloaded via UVA
     core_gpu = (m["cats"]["gpu_core"] * p12_factor) / tp
-    embed_gpu = m["cats"]["embed"] / tp  # FP16 on GPU unless p12_embed_uva=1
+    embed_gpu = m["cats"]["embed"] / tp
     mtp_gpu = (m["cats"]["mtp"] * p12_factor) / tp if mtp > 0 else 0.0
     vis_gpu = (m["cats"]["visual"] * p12_factor) / tp if vision else 0.0
-    # Small runtime/allocator/CUDA context overhead (~0.75 GiB on V100)
+    ple_host_gib = m["cats"]["ple"] * (p12_factor if p12 else 1.0)
     base_overhead = 0.78
 
-    # KV cache bytes per token per TP rank (K + V in fp16 = 2 * 2 bytes)
+    # KV cache geometry derived directly from checkpoint config.json
+    kv_main_layers = m["kv_layers"] + (m["mtp_kv_layers"] if mtp > 0 else 0)
     kv_heads_tp = max(1, (m["kv_heads"] + tp - 1) // tp)
-    kv_bytes_per_tok = m["kv_layers"] * 2 * kv_heads_tp * m["head_dim"] * 2
-    # Add Mamba/GDN state + page padding margin (~1.35x)
-    kv_need_gib = (kv_bytes_per_tok * max_model_len * 1.35) / (1 << 30)
-    kv_need_gib = max(kv_need_gib, 0.42 if mtp == 0 else 0.52)
+    kv_main_bytes_per_tok = kv_main_layers * 2 * kv_heads_tp * m["head_dim"] * 2
+    kv_main_need_gib = (kv_main_bytes_per_tok * max_model_len) / (1 << 30)
 
-    # Activation peak scales ~linearly with batched tokens (~0.37 GiB at 1024 for 35B MoE)
+    # Sparse indexer side caches (compressed_key_cache + raw_key_cache tail) stay GPU-pinned
+    if m["has_qsa"]:
+        idx_bpt = (
+            m["kv_layers"]
+            * m["indexer_kv_heads"]
+            * m["indexer_head_dim"]
+            * 2
+            / m["indexer_compress_ratio"]
+        )
+        kv_pinned_gib = (idx_bpt * max_model_len * 1.12) / (1 << 30)
+    else:
+        kv_pinned_gib = 0.0
+
+    # Mamba/GDN recurrent state + block alignment margin
+    kv_need_gib = max(kv_main_need_gib * 1.15 + kv_pinned_gib, 0.42 if mtp == 0 else 0.52)
+
+    # Activation peak scales with batched tokens and hidden width
+    h_scale = m["hidden_size"] / 2048.0
     def act_peak_gib(bt: int) -> float:
-        return 0.12 + 0.33 * (bt / 1024.0)
+        return 0.12 + 0.10 * h_scale * (bt / 1024.0)
 
-    # Strict upper bound on gpu_memory_utilization so init_device never fails
-    # (account for ~0.72 GiB PyTorch/NCCL context created before request_memory check)
-    max_safe_util = min(0.95, round((free_gib - 0.78) / tot_gib, 2))
-    # Leave ~0.85 GiB above requested budget for runtime prefill spikes (p12_moe/GDN)
-    prefill_safety = 0.85
+    # Strict upper bound on gpu_memory_utilization so init_device stays below live free VRAM
+    max_safe_util = min(0.94, max(0.50, round((free_gib - 0.85) / tot_gib, 2)))
+    prefill_safety = 0.65
 
     on_demand_vision = False
     embed_uva = False
     chosen_bt = 512
-    chosen_util = min(0.94, max_safe_util)
+    chosen_util = min(0.93, max_safe_util)
 
     if vision and m["has_vision"]:
         on_demand_vision = True
-        vis_gpu = 0.0  # evicted to pinned CPU when idle
+        vis_gpu = 0.0
 
-    for try_embed_uva in (False, True):
-        w_gpu = core_gpu + (0.0 if try_embed_uva else embed_gpu) + mtp_gpu + vis_gpu
-        found = None
-        for bt in (4096, 2048, 1536, 1024, 512):
-            ap = act_peak_gib(bt)
-            # Needed budget inside gpu_memory_utilization (graph=0 because capture_sizes <= decode_width)
-            need_in_budget = w_gpu + base_overhead + ap + kv_need_gib
-            # Total physical peak during long-context prefill must stay under tot_gib - 0.35
-            total_peak = need_in_budget + prefill_safety
-            if total_peak <= tot_gib - 0.25 and need_in_budget / tot_gib <= max_safe_util:
-                found = (bt, min(max_safe_util, max(0.90, round((need_in_budget + 0.15) / tot_gib, 2))))
+    vmm_lend_mtp = False
+
+    # Desktop-safe host RAM limits from /proc/meminfo
+    mem_min_free_gib = max(8, int(host_tot_gib * 0.12)) if host_tot_gib > 0 else 8
+    mem_max_gib = max(8, int(host_avail_gib - mem_min_free_gib)) if host_avail_gib > 0 else 48
+
+    # GPU KV capacity estimate (after weights, overhead, pinned sparse indexer, and activation peak)
+    gpu_kv_cap = max(0.25, max_safe_util * tot_gib - core_gpu - base_overhead - kv_pinned_gib - 0.55)
+    if kv_main_need_gib > gpu_kv_cap:
+        # 2-tier GPU-first + CPU demand-paged overflow
+        kv_gpu_target = max(0.30, min(0.55, gpu_kv_cap))
+        raw_ovf = max(0.5, (kv_main_need_gib + kv_pinned_gib - kv_gpu_target) * 1.08)
+        if host_avail_gib > 0:
+            host_ovf_cap = max(0.5, (mem_max_gib - ple_host_gib - 6.0) / max(1, tp))
+            raw_ovf = min(raw_ovf, host_ovf_cap)
+        cpu_overflow_gib = round(raw_ovf, 2)
+        gpu_kv_budget = kv_gpu_target + kv_pinned_gib
+    else:
+        cpu_overflow_gib = 0.0
+        gpu_kv_budget = kv_need_gib
+
+    embed_tries = (True,) if (tot_gib <= 16.5 and core_gpu >= 11.0) else (False, True)
+    vmm_tries = (False, True) if mtp > 0 else (False,)
+    for try_vmm in vmm_tries:
+        for try_embed_uva in embed_tries:
+            w_peak_gpu = core_gpu + (0.0 if try_embed_uva else embed_gpu) + (0.0 if try_vmm else mtp_gpu) + vis_gpu
+            found = None
+            for bt in (4096, 2048, 1536, 1024, 512):
+                ap = act_peak_gib(bt)
+                need_in_budget = w_peak_gpu + base_overhead + ap + gpu_kv_budget
+                total_peak = need_in_budget + prefill_safety
+                if total_peak <= tot_gib - 0.20 and need_in_budget / tot_gib <= max_safe_util:
+                    util_floor = 0.93 if (cpu_overflow_gib > 0 and tot_gib <= 16.5) else (0.94 if tot_gib <= 16.5 else 0.90)
+                    found = (bt, min(max_safe_util, max(util_floor, round((need_in_budget + 0.15) / tot_gib, 2))))
+                    break
+            if found is not None:
+                chosen_bt, chosen_util = found
+                embed_uva = try_embed_uva
+                vmm_lend_mtp = try_vmm
                 break
         if found is not None:
-            chosen_bt, chosen_util = found
-            embed_uva = try_embed_uva
             break
 
-    capture_sizes = [1, 2, 3, 4, 8] if mtp == 2 else [1, 2, 4, 8]
+    # Architecture-derived CUDA graph mode: FULL_DECODE_ONLY has mixed_mode() == NONE,
+    # disabling MTP drafter graphs. Use FULL_AND_PIECEWISE for sparse/non-legacy-hybrid MTP.
+    capture_sizes = [1, 2, 3] if mtp == 2 else ([1, 2, 4] if mtp == 3 else [1, 2, 4, 8])
+    cg_mode = "FULL_AND_PIECEWISE" if (mtp > 0 and (m["has_qsa"] or not m["has_hybrid"])) else "FULL_DECODE_ONLY"
 
-    # Disk space check for vLLM compile cache
     root_free_gib = shutil.disk_usage("/").free / (1 << 30)
     cache_root = None
     if root_free_gib < 15.0:
@@ -168,16 +258,25 @@ def plan(
     return {
         "tot_gib": round(tot_gib, 2),
         "free_gib": round(free_gib, 2),
+        "host_tot_gib": round(host_tot_gib, 1),
+        "host_avail_gib": round(host_avail_gib, 1),
+        "mem_max_gib": mem_max_gib,
+        "mem_min_free_gib": mem_min_free_gib,
         "weights_gpu_gib": round(core_gpu + (0.0 if embed_uva else embed_gpu) + mtp_gpu, 2),
         "kv_need_gib": round(kv_need_gib, 2),
+        "kv_pinned_gib": round(kv_pinned_gib, 2),
         "max_num_batched_tokens": chosen_bt,
         "gpu_memory_utilization": chosen_util,
-        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "cudagraph_mode": cg_mode,
         "cudagraph_capture_sizes": capture_sizes,
         "vllm_v2_cudagraph_mem_mib": 64,
         "p12_ple": m["has_ple"] and p12,
         "p12_embed_uva": embed_uva,
         "on_demand_vision": on_demand_vision,
+        "vmm_lend_mtp": vmm_lend_mtp,
+        "cpu_overflow_gib": cpu_overflow_gib,
+        "has_custom_code": m["has_custom_code"],
+        "has_compat_chat_template": m["has_compat_chat_template"],
         "vllm_cache_root": cache_root,
     }
 
@@ -204,11 +303,12 @@ def main() -> None:
         print(json.dumps(res))
     else:
         print(
-            f"[yuzuri-1cat:plan] GPU {res['free_gib']}/{res['tot_gib']} GiB x TP{args.tp} | "
-            f"weights~{res['weights_gpu_gib']} GiB, kv_need~{res['kv_need_gib']} GiB -> "
-            f"util={res['gpu_memory_utilization']}, bt={res['max_num_batched_tokens']}, "
-            f"graph={res['cudagraph_mode']}{res['cudagraph_capture_sizes']}, "
-            f"embed_uva={res['p12_embed_uva']}, od_vision={res['on_demand_vision']}"
+            "[yuzuri-1cat:plan] GPU {free_gib}/{tot_gib} GiB x TP{tp} | "
+            "host {host_avail_gib}/{host_tot_gib} GiB (guard {mem_max_gib}G / min_free {mem_min_free_gib}G) | "
+            "weights~{weights_gpu_gib} GiB, kv_need~{kv_need_gib} GiB (pinned~{kv_pinned_gib} GiB) -> "
+            "util={gpu_memory_utilization}, bt={max_num_batched_tokens}, "
+            "ovf={cpu_overflow_gib} GiB, graph={cudagraph_mode}{cudagraph_capture_sizes}, "
+            "embed_uva={p12_embed_uva}, vmm_mtp={vmm_lend_mtp}".format(tp=args.tp, **res)
         )
 
 

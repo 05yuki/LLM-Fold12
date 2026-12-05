@@ -52,6 +52,7 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 | **`p12_linear`** | Unquantized BF16 `Linear` layers; fused gate+up activations on `LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP` (`bias=None`). | Non-BF16 or unmatched MLP runs native `UnquantizedLinearMethod`. |
 | **`p12_moe`** | Unquantized BF16 `FusedMoE` (`silu` or `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`). | Unsupported activation/bias runs native `UnquantizedFusedMoEMethod`. |
 | **`p12_kv`** | `TRITON_ATTN` with `head_dim ∈ {128, 256, 512}`, FP16/BF16 KV (mutually exclusive with `OVERFLOW_KV_GB > 0`). | Other backends / head dims run native attention & KV cache. |
+| **`cpu_overflow_kv` (QSA Seam 6) / `qwen4_config_compat`** | Qwen4-specific hooks: 2-tier GPU/CPU overflow for `Qwen4ExpQSAAttention` (indexer caches stay on GPU) and Qwen4 config compatibility. | Bypassed automatically on models without `Qwen4ExpQSAAttention` or Qwen4 config keys. |
 
 ---
 
@@ -63,6 +64,7 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 | **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` *(default `torch.compile` collapses: the MoE's in-place output on SM70, [1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664); `--enforce-eager` works, PPL `15.12`)* | **9.92 GiB** | **469K–472K** `p12-KV` (100% GPU) | **155.8 tok/s** (no MTP) | 12K: `2,635` / `140.5` PASS · 40K: `2,504` / `142.3` PASS · 93.7K: `2,119` / `147.5` PASS |
 | **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | **OOM** *(62.1 GB raw > usable VRAM)* | **11.76 GiB** | **114K–125K** `p12-KV` (100% GPU) | **42.1–51.8 tok/s** (no MTP) | 12K: `1,372` / `39.5` PASS · 40K: `1,436` / `37.2` PASS · 79.3K: `1,131` / `34.9` PASS |
 | **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | **OOM** *(loads `14.51 GiB/GPU`, CUDA OOM at profile)* | **11.05 GiB** | **202K** `p12-KV` (100% GPU) | **72.6 tok/s** (built-in MTP3) | 13K: `2,537` / `97.9` PASS · 42K: `1,912` / `89.5` PASS · 82.5K: `1,415` / `67.4` PASS |
+| **Qwen4-35B-A3B** | 256-expert MoE + GDN + QSA + 20B PLE | 105.8 GB | OOM | 12.99 GiB (32K) / 13.41 GiB (512K) | 32K GPU / 552K overflow | 96.5–101.4 tok/s (32K MTP3) / 59.5–96.0 tok/s (512K MTP3) | 32K: 23.4K `4,721` · 512K overflow: 19.5K `3,948` · 82.6K `2,909` PASS · 165.1K `781` PASS |
 
 ## Measured Results on Single RTX 5070 Ti 16GB (`sm_120` Blackwell, Upstream `vllm 0.34.0`)
 
@@ -88,6 +90,20 @@ Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|
 - **LLM-Fold12 `p12` weights + `p12-KV` (`P12_KV=1`, eager, 4× V100)**: **`PPL = 14.90`** (`nll = 2.7015`; per-token logprob diff vs `P12_KV=0`: `mean = +0.0063`, `mean_abs = 0.0696`, `max_abs = 0.6542`). In-serving KV round-trip across all 30 layers measured `max_abs(unpacked - bf16_rounded) = 0.0` and `drops = 0`.
 - **LLM-Fold12 default `serve.sh` config (`P12_KV=1`, `torch.compile` ON, `131K` ctx, `UTIL=0.92` — same config as the `155.8 tok/s` / `469K–472K` KV table row)**: **`PPL = 14.63`** (`nll = 2.6829`).
 - *Note on raw non-templated prompts on `-it` models*: feeding raw text without `<|turn>user` pushes token logprobs into the `-20..-31` OOD tail where the 128-expert MoE router is chaotically bimodal (`~60` vs `~100`, reproducible even by 1-line `key.bfloat16().half(), value.bfloat16().half()` with `P12_KV=0`). Set `P12_KV=0` on V100 if you require strict 10-bit FP16 KV parity instead of 7-bit BF16 KV.
+
+### Quality Check (`Qwen4-35B-A3B`, 4× V100)
+
+All runs below launched via `serve.sh` with `MEM_GUARD=1` (systemd `MemoryMax`, `MemorySwapMax=0`, `choom -n 1000`, and a `MemAvailable` watchdog).
+
+NLL was measured over 24 fixed prose pieces (12 Japanese pieces of 500 chars from `ja-kokoro` and 12 English pieces of 1,000 chars from `en-holmes`) at `MTP=0`:
+
+- Baseline (`CHUNK=1024`, `YUZURI_1CAT_QSA_HEAD_PAD=0`, `YUZURI_1CAT_P12_MOE_FAST_H16=0`): two independent launches measured `1.894207` and `1.894688` across all 24 pieces (`diff = +0.000834`, `SE = 0.003178`, `z = +0.26`; English subset `diff = +0.005018`, `z = +1.54`). A second baseline pair measured `1.897586` and `1.894359` (`diff = -0.003154`, `SE = 0.003638`, `z = -0.87`).
+- `YUZURI_1CAT_QSA_HEAD_PAD=1` alone (`CHUNK=1024`): `1.895398` (`diff = +0.001380`, `SE = 0.002942`, `z = +0.47`; repeat `z = -0.12`).
+- `YUZURI_1CAT_P12_MOE_FAST_H16=1` alone (`CHUNK=1024`, `UTIL=0.89`): `1.898695` vs `1.897360` matched baseline (`diff = +0.001564`, `SE = 0.003858`, `z = +0.41`).
+- Both hooks enabled at `CHUNK=1024` (`UTIL=0.89`): `1.899976` (`diff = +0.002939`, `SE = 0.003957`, `z = +0.74`).
+- Both hooks enabled at `CHUNK=4096` (`UTIL=0.89`): `1.897232` (`diff = +0.000170`, `SE = 0.003691`, `z = +0.05`; Japanese `z = -0.04`, English `z = +0.16`).
+
+Warm load with `P12_CACHE=1` takes 59–66 s, and `p12_ple` registers its packed shards in one contiguous `cudaHostRegisterMapped` buffer (32 GiB host RAM available after startup on a 78 GiB host, 18 GiB available after the 165.1K needle run).
 
 ### Kernel Benchmarks: V100 (`sm_70`) & RTX 5070 Ti (`sm_120`)
 

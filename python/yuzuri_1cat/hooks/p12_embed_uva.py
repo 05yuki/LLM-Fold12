@@ -91,6 +91,7 @@ def _hook_vocab_embedding(m) -> None:
         out_dtype = param.dtype if param.dtype in p12_ple._DTYPE_TO_CODE else torch.float16
         dev = param.device if param.device.type == "cuda" else torch.device("cuda", torch.cuda.current_device())
 
+        from yuzuri_1cat import _p12_cache
         table = p12_ple.P12PackedEmbeddingTable(
             num_embeddings=part_rows,
             embedding_dim=dim,
@@ -98,12 +99,15 @@ def _hook_vocab_embedding(m) -> None:
             shard_size=part_rows,
             output_dtype=out_dtype,
         )
-        table.load_shard(0, full_w)
+        emb_cache_key = f"embed_s{start_idx}_r{part_rows}_d{dim}"
+        if not table.load_cache(emb_cache_key, pin_memory=True):
+            table.load_shard(0, full_w)
+            table.save_cache(emb_cache_key)
         table.prepare_cuda_uva(dev)
 
         global _COUNT
         _COUNT += 1
-        key = f"embed_tokens_{_COUNT}_{id(self)}"
+        key = f"embed_tokens_{_COUNT}"
         p12_ple._TABLES[key] = table
         self._p12_embed_key = key
         self._p12_embed_dtype_code = p12_ple._DTYPE_TO_CODE[out_dtype]

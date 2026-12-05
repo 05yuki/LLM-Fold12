@@ -15,7 +15,10 @@ import os
 import sys
 from dataclasses import dataclass
 
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 from yuzuri_1cat import _features, _finder, _libs, _seam
 
@@ -433,8 +436,50 @@ class P12PackedEmbeddingTable:
                 nnz_l.append(0); rows_l.append(0)
             else:
                 if not sh.sm.is_cuda and not sh.sm.is_pinned():
-                    sh = sh.pin_memory()
-                    self.shards[i] = sh
+                    # Cold (uncached) shards: pack into one exact-size pinned slab to avoid
+                    # CachingHostAllocator power-of-2 rounding across shards.
+                    from yuzuri_1cat import _p12_cache
+                    need_idxs = [
+                        j for j, s in enumerate(self.shards)
+                        if s is not None and not s.sm.is_cuda and not s.sm.is_pinned()
+                    ]
+                    fields = ("sm", "ex", "esc_bitmap", "esc_row", "esc_col", "esc_val")
+                    align = 256
+                    off = 0
+                    plan = []
+                    for j in need_idxs:
+                        sj = self.shards[j]
+                        for fn in fields:
+                            t = getattr(sj, fn)
+                            if t.numel() > 0:
+                                nb = t.numel() * t.element_size()
+                                plan.append((j, fn, t, off, nb))
+                                off = (off + nb + align - 1) & ~(align - 1)
+                    if off > 0:
+                        slab = torch.empty(off, dtype=torch.uint8, device="cpu")
+                        views: dict[tuple[int, str], torch.Tensor] = {}
+                        for j, fn, t, o, nb in plan:
+                            v = slab[o : o + nb].view(t.dtype).view(t.shape)
+                            v.copy_(t)
+                            views[(j, fn)] = v
+                        if _p12_cache.pin_exact_host_slab(slab):
+                            for j in need_idxs:
+                                sj = self.shards[j]
+                                self.shards[j] = P12EmbeddingShard(
+                                    rows=sj.rows,
+                                    dim=sj.dim,
+                                    sm=views.get((j, "sm"), sj.sm),
+                                    ex=views.get((j, "ex"), sj.ex),
+                                    exp_lut=sj.exp_lut.cpu().contiguous(),
+                                    esc_bitmap=views.get((j, "esc_bitmap"), sj.esc_bitmap),
+                                    esc_row=views.get((j, "esc_row"), sj.esc_row),
+                                    esc_col=views.get((j, "esc_col"), sj.esc_col),
+                                    esc_val=views.get((j, "esc_val"), sj.esc_val),
+                                )
+                            sh = self.shards[i]
+                        else:
+                            sh = sh.pin_memory()
+                            self.shards[i] = sh
                 sm_l.append(_dptr(sh.sm))
                 ex_l.append(_dptr(sh.ex))
                 lut_bytes = bytes(sh.exp_lut.cpu().tolist())
@@ -629,6 +674,59 @@ class P12PackedEmbeddingTable:
             out_flat.copy_(dst_cpu, non_blocking=True)
         return out
 
+
+    def save_cache(self, cache_name: str) -> bool:
+        from yuzuri_1cat import _p12_cache
+
+        if _p12_cache.cache_dir() is None:
+            return False
+        tensors: dict[str, torch.Tensor | None] = {}
+        shard_meta: list[dict] = []
+        for idx, sh in enumerate(self.shards):
+            if sh is None:
+                continue
+            shard_meta.append({"idx": idx, "rows": sh.rows, "dim": sh.dim})
+            for fn in ("sm", "ex", "exp_lut", "esc_bitmap", "esc_row", "esc_col", "esc_val"):
+                tensors[f"s{idx}_{fn}"] = getattr(sh, fn)
+        meta = {
+            "num_embeddings": self.num_embeddings,
+            "embedding_dim": self.embedding_dim,
+            "num_shards": self.num_shards,
+            "shard_size": self.shard_size,
+            "shards": shard_meta,
+        }
+        return _p12_cache.save_tensors(cache_name, tensors, meta)
+
+    def load_cache(self, cache_name: str, *, pin_memory: bool = True) -> bool:
+        from yuzuri_1cat import _p12_cache
+
+        loaded = _p12_cache.load_tensors(cache_name, pin_memory=pin_memory)
+        if loaded is None:
+            return False
+        tensors, meta = loaded
+        if (
+            int(meta.get("num_embeddings", -1)) != self.num_embeddings
+            or int(meta.get("embedding_dim", -1)) != self.embedding_dim
+            or int(meta.get("num_shards", -1)) != self.num_shards
+            or int(meta.get("shard_size", -1)) != self.shard_size
+        ):
+            return False
+        for sm in meta.get("shards", []):
+            idx = int(sm["idx"])
+            self.shards[idx] = P12EmbeddingShard(
+                rows=int(sm["rows"]),
+                dim=int(sm["dim"]),
+                sm=tensors[f"s{idx}_sm"],
+                ex=tensors[f"s{idx}_ex"],
+                exp_lut=tensors[f"s{idx}_exp_lut"],
+                esc_bitmap=tensors[f"s{idx}_esc_bitmap"],
+                esc_row=tensors[f"s{idx}_esc_row"],
+                esc_col=tensors[f"s{idx}_esc_col"],
+                esc_val=tensors[f"s{idx}_esc_val"],
+            )
+        self._ptr_cache_valid = False
+        return True
+
     def stats(self) -> dict[str, int | float]:
         loaded = [s for s in self.shards if s is not None]
         raw = sum(s.raw_bf16_bytes for s in loaded)
@@ -728,27 +826,49 @@ def _hook_ple_layer(m) -> None:
             if table is None:
                 return orig(self, weights)
 
+            from yuzuri_1cat import _p12_cache
             shard_prefix = getattr(m, "PLE_SHARD_PREFIX", "ngram_embedding.shard_")
             emb = self.ngram_embedding
+            tp_start = int(emb.shard_indices.org_vocab_start_index)
+            tp_end = int(emb.shard_indices.org_vocab_end_index)
+            cache_key = f"ple_s{tp_start}_e{tp_end}_d{table.embedding_dim}"
+            cache_hit = getattr(table, "_p12_cache_hit", False)
+            if not cache_hit and _p12_cache.has_cache(cache_key):
+                if table.load_cache(cache_key, pin_memory=True):
+                    table._p12_cache_hit = True
+                    cache_hit = True
+                    print(f"[yuzuri-1cat:p12_ple] loaded pre-packed cache {cache_key}", file=sys.stderr, flush=True)
+
             passthrough = []
-            packed_any = False
+            packed_any = cache_hit and not getattr(table, "_p12_cache_announced", False)
+            if cache_hit:
+                table._p12_cache_announced = True
 
             for name, loaded_weight in weights:
                 if name.startswith(shard_prefix) and name.endswith(".weight"):
                     shard_text = name[len(shard_prefix) : -len(".weight")]
                     if shard_text.isdigit() and loaded_weight.dtype == torch.bfloat16:
+                        if cache_hit:
+                            continue
                         shard_index = int(shard_text)
                         checkpoint_start = shard_index * table.shard_size
                         table.load_shard(
                             shard_index=shard_index,
                             loaded_weight=loaded_weight,
                             checkpoint_start=checkpoint_start,
-                            tp_start=emb.shard_indices.org_vocab_start_index,
-                            tp_end=emb.shard_indices.org_vocab_end_index,
+                            tp_start=tp_start,
+                            tp_end=tp_end,
                         )
                         packed_any = True
                         continue
                 passthrough.append((name, loaded_weight))
+
+            if packed_any and not cache_hit and _p12_cache.cache_dir() is not None:
+                expected_shards = max(1, (tp_end - tp_start + table.shard_size - 1) // table.shard_size)
+                if table.stats()["shards_loaded"] >= expected_shards and not getattr(table, "_p12_cache_saved", False):
+                    if table.save_cache(cache_key):
+                        table._p12_cache_saved = True
+                        print(f"[yuzuri-1cat:p12_ple] saved pre-packed cache {cache_key}", file=sys.stderr, flush=True)
 
             loaded = orig(self, passthrough)
             if packed_any:
