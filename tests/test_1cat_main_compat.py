@@ -1,0 +1,130 @@
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import torch
+
+
+class Test1CatMainCompat(unittest.TestCase):
+    def test_qsa_head_pad_steps_aside_when_allow_pad_heads_present(self):
+        from yuzuri_1cat import _features
+        from yuzuri_1cat.hooks import qsa_sm70_head_pad as mod
+
+        fake = types.ModuleType("fake_qsa_ops")
+        def orig_attn(*a, **kw):
+            return "orig"
+        def shape_ok(q, kc, vc, allow_pad_heads=False):
+            return True
+        fake.qsa_sparse_paged_attention = orig_attn
+        fake._qsa_sparse_paged_attention_sm70_xqa_page4 = lambda *a, **kw: None
+        fake._qsa_xqa_page4_shape_supported = shape_ok
+        fake._qsa_output_gate = lambda *a, **kw: None
+
+        mod._hook_qsa_ops(fake)
+        self.assertIs(fake.qsa_sparse_paged_attention, orig_attn)
+        self.assertEqual(_features._STATE.get(mod.HOOK, [None])[0], "tree")
+
+    def test_qsa_head_pad_forwards_extra_kwargs(self):
+        from yuzuri_1cat.hooks import qsa_sm70_head_pad as mod
+
+        seen = {}
+        fake = types.ModuleType("fake_qsa_ops_legacy")
+        def orig_attn(*args, **kwargs):
+            seen.update(kwargs)
+            return args[7] if len(args) > 7 else kwargs.get("output")
+        def shape_ok(q, kc, vc):
+            return False
+        fake.qsa_sparse_paged_attention = orig_attn
+        fake._qsa_sparse_paged_attention_sm70_xqa_page4 = lambda *a, **kw: None
+        fake._qsa_xqa_page4_shape_supported = shape_ok
+        fake._qsa_output_gate = lambda *a, **kw: None
+
+        mod._hook_qsa_ops(fake)
+        self.assertTrue(getattr(fake.qsa_sparse_paged_attention, "_yuzuri_head_pad_wrapped", False))
+        q = torch.zeros((2, 6, 256), dtype=torch.float16)
+        out = torch.zeros_like(q)
+        fake.qsa_sparse_paged_attention(
+            q, None, None, None, None, None, 1.0,
+            output=out, k_scale_cache="ks", v_scale_cache="vs",
+        )
+        self.assertEqual(seen.get("k_scale_cache"), "ks"); self.assertEqual(seen.get("v_scale_cache"), "vs")
+
+    def test_p12_kv_esc_per_block_scales_with_block_size(self):
+        from yuzuri_1cat.hooks import p12_kv
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("YUZURI_1CAT_P12_KV_ESC_PER_BLOCK", None)
+            impl16 = types.SimpleNamespace()
+            *_, esc16 = p12_kv._ensure_layer_rings(impl16, torch.device("cpu"), 2, 1, block_size=16)
+            self.assertEqual(esc16, 32)
+            impl2048 = types.SimpleNamespace()
+            *_, esc2048 = p12_kv._ensure_layer_rings(impl2048, torch.device("cpu"), 2, 1, block_size=2048)
+            self.assertEqual(esc2048, 4096)
+
+        with mock.patch.dict(os.environ, {"YUZURI_1CAT_P12_KV_ESC_PER_BLOCK": "64"}):
+            impl_ov = types.SimpleNamespace()
+            *_, esc_ov = p12_kv._ensure_layer_rings(impl_ov, torch.device("cpu"), 2, 1, block_size=2048)
+            self.assertEqual(esc_ov, 64)
+
+    def test_v2_overflow_keeps_indexer_on_gpu_and_records_layer_n_gpu(self):
+        from yuzuri_1cat.hooks import cpu_overflow_kv as mod
+
+        fake = types.ModuleType("fake_attn_utils_v2")
+        def allocate_host_kv_cache_pool(kv_cache_config, device):
+            return {}
+        def _allocate_kv_cache(kv_cache_config, shared_layers, device):
+            return {}
+        def _reshape_kv_cache(attn_groups, kv_cache_raw_tensors, *args, **kwargs):
+            return {
+                "qsa.main": kv_cache_raw_tensors["qsa.main"].view(torch.float16).view(-1, 2, 4, 1, 8),
+                "qsa.indexer.raw_key_cache": kv_cache_raw_tensors["qsa.indexer.raw_key_cache"].view(torch.float16).view(-1, 4, 8),
+            }
+        def build_attn_metadata(attn_groups, num_reqs, num_tokens, *args, **kwargs):
+            return kwargs["meta_out"]
+
+        fake.allocate_host_kv_cache_pool = allocate_host_kv_cache_pool
+        fake._allocate_kv_cache = _allocate_kv_cache
+        fake._reshape_kv_cache = _reshape_kv_cache
+        fake.build_attn_metadata = build_attn_metadata
+
+        saved_state = dict(mod._STATE)
+        try:
+            with mock.patch.dict(os.environ, {"YUZURI_1CAT_CPU_OVERFLOW_GB": "0.000001"}):
+                with mock.patch.object(mod, "_overflow_bytes", return_value=256 * 10):
+                    with mock.patch.object(mod, "_use_pinned_overflow", return_value=False):
+                        mod._hook_attn_utils_v2(fake)
+                        cfg = types.SimpleNamespace(
+                            num_blocks=20,
+                            kv_cache_tensors=[
+                                types.SimpleNamespace(size=20 * 256, host_backed=False, shared_by=["qsa.main"]),
+                                types.SimpleNamespace(size=20 * 64, host_backed=False, shared_by=["qsa.indexer.raw_key_cache"]),
+                            ],
+                        )
+                        raw = fake._allocate_kv_cache(cfg, {}, torch.device("cpu"))
+                        self.assertIn("qsa.main", mod._STATE["cpu_raw"])
+                        self.assertNotIn("qsa.indexer.raw_key_cache", mod._STATE["cpu_raw"])
+                        self.assertEqual(raw["qsa.indexer.raw_key_cache"].numel(), 20 * 64)
+
+                        caches = fake._reshape_kv_cache(None, raw)
+                        self.assertTrue(hasattr(caches["qsa.main"], "_yuzuri_cpu_overflow"))
+                        self.assertFalse(hasattr(caches["qsa.indexer.raw_key_cache"], "_yuzuri_cpu_overflow"))
+                        ng = mod._STATE["layer_n_gpu"]["qsa.main"]
+                        self.assertEqual(ng, caches["qsa.main"]._yuzuri_n_gpu)
+
+                        # Overflow block sets step_has_overflow=True; unrelated meta dict does not clobber it.
+                        meta_ovf = {"qsa.main": types.SimpleNamespace(block_table=torch.tensor([[0, ng]]))}
+                        fake.build_attn_metadata(None, 1, 4, meta_out=meta_ovf)
+                        self.assertTrue(mod._STATE["step_has_overflow"])
+                        fake.build_attn_metadata(None, 1, 4, meta_out={"other.layer": types.SimpleNamespace(block_table=torch.tensor([[0]]))})
+                        self.assertTrue(mod._STATE["step_has_overflow"])
+        finally:
+            mod._STATE.clear()
+            mod._STATE.update(saved_state)
+
+
+if __name__ == "__main__":
+    unittest.main()

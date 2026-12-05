@@ -11,6 +11,7 @@ identical (<=1 ULP FP16) while unlocking ~8.5-9.4x faster SM70 Tensor-Core QSA p
 """
 from __future__ import annotations
 
+import inspect
 import os
 try:
     import torch
@@ -43,6 +44,16 @@ def _hook_qsa_ops(m) -> None:
     gate_fn = getattr(m, "_qsa_output_gate", None)
     if orig is None or xqa_fn is None or shape_ok is None or getattr(orig, "_yuzuri_head_pad_wrapped", False):
         return
+    try:
+        if "allow_pad_heads" in inspect.signature(shape_ok).parameters:
+            _features.note(
+                HOOK,
+                "tree",
+                "1Cat-vLLM natively supports padded QSA heads and SM70 H_q%4 GPU KV kernels",
+            )
+            return
+    except (TypeError, ValueError):
+        pass
 
     min_rows = int(os.environ.get("YUZURI_1CAT_QSA_HEAD_PAD_MIN_ROWS", "16"))
 
@@ -61,6 +72,7 @@ def _hook_qsa_ops(m) -> None:
         k_scale=1.0,
         v_scale=1.0,
         lse=None,
+        **kwargs,
     ):
         if (
             lse is None
@@ -136,6 +148,7 @@ def _hook_qsa_ops(m) -> None:
             k_scale=k_scale,
             v_scale=v_scale,
             lse=lse,
+            **kwargs,
         )
 
     qsa_sparse_paged_attention._yuzuri_head_pad_wrapped = True

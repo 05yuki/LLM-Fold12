@@ -549,6 +549,7 @@ def _hook_runner(m) -> None:
                     )
                 gpu_t._yuzuri_cpu_overflow = cpu_view
                 gpu_t._yuzuri_n_gpu = n_gpu_k
+                _STATE.setdefault("layer_n_gpu", {})[layer_name] = n_gpu_k
             return kv_caches
 
         return _reshape_kv_cache_tensors
@@ -794,20 +795,43 @@ def _hook_attn_utils_v2(m) -> None:
     def _make_alloc_v2(orig):
         def _allocate_kv_cache(kv_cache_config, shared_layers, device):
             ob = _overflow_bytes()
-            total_bytes = sum(t.size for t in kv_cache_config.kv_cache_tensors if not t.host_backed)
-            n_gpu, n_cpu = compute_split(kv_cache_config.num_blocks, total_bytes, ob)
-            if n_cpu <= 0:
+            active_tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_backed]
+            total_bytes = sum(t.size for t in active_tensors)
+            if total_bytes <= ob or kv_cache_config.num_blocks <= 1:
                 return orig(kv_cache_config, shared_layers, device)
+
+            # Keep QSA indexer (compressed_key_cache, raw_key_cache) and Mamba/PLE state caches 100% GPU-resident;
+            # only split large attention KV caches into the 2-tier GPU + CPU pinned pool.
+            def _is_gpu_pinned_indexer(t):
+                return any(
+                    ("raw_key_cache" in ln or "compressed_key_cache" in ln)
+                    for ln in t.shared_by
+                )
+
+            keep_gpu_tensors = [t for t in active_tensors if _is_gpu_pinned_indexer(t)]
+            split_tensors = [t for t in active_tensors if not _is_gpu_pinned_indexer(t)]
+            keep_gpu_bytes = sum(t.size for t in keep_gpu_tensors)
+            split_total = sum(t.size for t in split_tensors)
+            gpu_budget_total = max(0, total_bytes - ob)
+            gpu_for_split = max(0, gpu_budget_total - keep_gpu_bytes)
+            if split_total <= 0 or gpu_for_split >= split_total:
+                return orig(kv_cache_config, shared_layers, device)
+
+            num_blocks = kv_cache_config.num_blocks
+            n_gpu = max(1, min(num_blocks - 1, int(num_blocks * gpu_for_split // split_total)))
+            n_cpu = num_blocks - n_gpu
 
             _STATE["n_gpu"] = n_gpu
             _STATE["n_cpu"] = n_cpu
             _STATE["cpu_raw"] = {}
+            _STATE["layer_n_gpu"] = {}
 
             kv_cache_raw_tensors = m.allocate_host_kv_cache_pool(kv_cache_config, device)
-            num_blocks = kv_cache_config.num_blocks
-            for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-                if kv_cache_tensor.host_backed:
-                    continue
+            for kv_cache_tensor in keep_gpu_tensors:
+                gpu_t = torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=device)
+                for layer_name in kv_cache_tensor.shared_by:
+                    kv_cache_raw_tensors[layer_name] = gpu_t
+            for kv_cache_tensor in split_tensors:
                 per_blk = kv_cache_tensor.size // num_blocks
                 gpu_size = per_blk * n_gpu
                 cpu_size = kv_cache_tensor.size - gpu_size
@@ -817,11 +841,12 @@ def _hook_attn_utils_v2(m) -> None:
                     kv_cache_raw_tensors[layer_name] = gpu_t
                     _STATE["cpu_raw"][layer_name] = cpu_t
 
-            gpu_gib = sum(t.size // num_blocks * n_gpu for t in kv_cache_config.kv_cache_tensors if not t.host_backed) / (1 << 30)
-            cpu_gib = sum(t.size - (t.size // num_blocks * n_gpu) for t in kv_cache_config.kv_cache_tensors if not t.host_backed) / (1 << 30)
+            gpu_gib = (keep_gpu_bytes + sum(t.size // num_blocks * n_gpu for t in split_tensors)) / (1 << 30)
+            cpu_gib = sum(t.size - (t.size // num_blocks * n_gpu) for t in split_tensors) / (1 << 30)
             print(
                 f"[yuzuri-1cat] allocated 2-tier KV (v2) on {device}: GPU={n_gpu} blocks "
-                f"({gpu_gib:.2f} GiB) + CPU_pinned={n_cpu} blocks ({cpu_gib:.2f} GiB)",
+                f"({gpu_gib:.2f} GiB, indexer_gpu={keep_gpu_bytes/(1<<30):.2f} GiB) + "
+                f"CPU_pinned={n_cpu} blocks ({cpu_gib:.2f} GiB)",
                 flush=True,
             )
             return kv_cache_raw_tensors
@@ -865,6 +890,7 @@ def _hook_attn_utils_v2(m) -> None:
                     )
                 gpu_t._yuzuri_cpu_overflow = cpu_view
                 gpu_t._yuzuri_n_gpu = n_gpu_k
+                _STATE.setdefault("layer_n_gpu", {})[layer_name] = n_gpu_k
             return kv_caches
 
         return _reshape_kv_cache
@@ -874,14 +900,21 @@ def _hook_attn_utils_v2(m) -> None:
             meta = orig(*args, **kwargs)
             n_gpu = _STATE["n_gpu"]
             has_overflow = False
-            if n_gpu > 0 and isinstance(meta, dict):
-                for md in meta.values():
+            layer_ng = _STATE.get("layer_n_gpu") or {}
+            if n_gpu > 0 and isinstance(meta, dict) and not torch.cuda.is_current_stream_capturing():
+                saw_split = False
+                for lname, md in meta.items():
+                    ng_l = layer_ng.get(lname)
+                    if ng_l is None:
+                        continue
+                    saw_split = True
                     bt = getattr(md, "block_table", None)
                     if bt is not None and bt.numel() > 0:
-                        if bool((bt >= n_gpu).any().item()):
+                        if bool((bt >= ng_l).any().item()):
                             has_overflow = True
                             break
-            _STATE["step_has_overflow"] = has_overflow
+                if saw_split:
+                    _STATE["step_has_overflow"] = has_overflow
             if has_overflow and not _STATE["logged_overflow"]:
                 print(
                     "[yuzuri-1cat] cpu_overflow_kv (v2): emergency CPU overflow active",
@@ -1115,13 +1148,21 @@ def _hook_qwen4_qsa(m) -> None:
         side_metadata = metadata[self.indexer.raw_key_cache.prefix]
 
         # 1. Run GPU indexer (compressed_key_cache stays 100% GPU-resident!)
-        dense = self._use_dense_short_context(num_tokens, side_metadata)
-        self.indexer(
+        dense_decode = self._use_dense_short_context(num_tokens, side_metadata)
+        dense_prefill = (
+            (not dense_decode)
+            and hasattr(self, "_use_dense_short_prefill")
+            and self._use_dense_short_prefill(num_tokens, main_metadata)
+        )
+        dense = dense_decode or dense_prefill
+        selected = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
             select=not dense,
         )
+        if selected is None:
+            selected = self.topk_indices_buffer[:num_tokens]
 
         # 2. Split KV cache write between GPU blocks (< n_gpu) and CPU overflow blocks (>= n_gpu)
         n_gpu = self.kv_cache._yuzuri_n_gpu
@@ -1199,9 +1240,11 @@ def _hook_qwen4_qsa(m) -> None:
         slens = side_metadata.seq_lens
         dev = query.device
 
-        def _stage_and_run(q_s, idx_s, t2r_s, qpos_s, gate_s, out_s, use_dense):
+        import inspect as _insp
+        _has_dsp = "dense_short_prefill" in _insp.signature(impl.forward_qsa).parameters
+        def _stage_and_run(q_s, idx_s, t2r_s, qpos_s, gate_s, out_s, use_dense_dec, use_dense_pf=False):
             n_q = int(q_s.shape[0])
-            if use_dense:
+            if use_dense_dec or use_dense_pf:
                 max_blks = min(int(bt.shape[1]), (int(slens.max().item()) + page_size - 1) // page_size)
                 uniq = torch.unique(bt[:, :max_blks].reshape(-1))
                 uniq = uniq[uniq >= 0]
@@ -1222,12 +1265,14 @@ def _hook_qwen4_qsa(m) -> None:
                 meta_s = copy.copy(main_metadata)
                 meta_s.num_actual_tokens = n_q
                 try:
-                    impl.forward_qsa(
-                        self, q_s, q_s, q_s, self.kv_cache, meta_s, out_s,
+                    _kw = dict(
                         token_to_req=t2r_s, output_gate=gate_s,
                         query_positions=qpos_s, sequence_lengths=slens,
-                        dense_short_context=use_dense,
+                        dense_short_context=use_dense_dec,
                     )
+                    if _has_dsp:
+                        _kw["dense_short_prefill"] = use_dense_pf
+                    impl.forward_qsa(self, q_s, q_s, q_s, self.kv_cache, meta_s, out_s, **_kw)
                 finally:
                     self.topk_indices_buffer = old_top
                 return
@@ -1236,7 +1281,7 @@ def _hook_qwen4_qsa(m) -> None:
             blk_bytes = max(1, 2 * page_size * int(self.kv_cache.shape[3]) * int(self.kv_cache.shape[4]) * self.kv_cache.element_size())
             max_stage_blocks = max(64, max_stage_bytes // blk_bytes)
             # Sub-batch query rows only if unique blocks exceed byte budget (~96 MiB = 3,072 blocks @ page_size=32)
-            if not use_dense and n_uniq > max_stage_blocks and n_q > 256:
+            if not (use_dense_dec or use_dense_pf) and n_uniq > max_stage_blocks and n_q > 256:
                 step_m = max(256, n_q // ((n_uniq + max_stage_blocks - 1) // max_stage_blocks))
                 for s0 in range(0, n_q, step_m):
                     s1 = min(n_q, s0 + step_m)
@@ -1302,23 +1347,26 @@ def _hook_qwen4_qsa(m) -> None:
             meta_s.block_table = staged_bt
             meta_s.num_actual_tokens = n_q
             try:
-                impl.forward_qsa(
-                    self, q_s, q_s, q_s, staged_kv, meta_s, out_s,
+                _kw = dict(
                     token_to_req=t2r_s, output_gate=gate_s,
                     query_positions=qpos_s, sequence_lengths=slens,
-                    dense_short_context=use_dense,
+                    dense_short_context=use_dense_dec,
                 )
+                if _has_dsp:
+                    _kw["dense_short_prefill"] = use_dense_pf
+                impl.forward_qsa(self, q_s, q_s, q_s, staged_kv, meta_s, out_s, **_kw)
             finally:
                 self.topk_indices_buffer = old_top
 
         _stage_and_run(
             query[:num_tokens],
-            self.topk_indices_buffer[:num_tokens],
+            selected,
             t2r,
             qpos,
             output_gate[:num_tokens] if output_gate is not None else None,
             output[:num_tokens],
-            dense,
+            dense_decode,
+            dense_prefill,
         )
         if num_tokens < output.shape[0]:
             output[num_tokens:].zero_()
@@ -1328,3 +1376,88 @@ def _hook_qwen4_qsa(m) -> None:
 
 
 _finder.after_import("vllm.models.qwen4_exp.nvidia.qsa", _hook_qwen4_qsa, hook_name=HOOK)
+
+
+def _hook_v2_model_runner(m) -> None:
+    if _overflow_bytes() <= 0:
+        return
+    cls = getattr(m, "GPUModelRunner", None) or getattr(m, "ModelRunner", None)
+    if cls is None or not hasattr(cls, "_get_uniform_decode_token_count"):
+        return
+    if getattr(cls, "_yuzuri_ovf_v2_mr_wrapped", False):
+        return
+    orig = cls._get_uniform_decode_token_count
+
+    def _get_uniform_decode_token_count(self, scheduler_output, dummy_run=False):
+        n_gpu = _STATE["n_gpu"]
+        has_ovf = False
+        if not dummy_run and n_gpu > 0:
+            bt_mgr = getattr(self, "block_tables", None)
+            req_states = getattr(self, "req_states", None)
+            cpu_bts = getattr(bt_mgr, "cpu_block_tables", None) if bt_mgr is not None else None
+            r2i = getattr(req_states, "req_id_to_index", None) if req_states is not None else None
+            num_blks_obj = getattr(bt_mgr, "num_blocks", None) if bt_mgr is not None else None
+            num_blks_np = getattr(num_blks_obj, "np", num_blks_obj)
+            bpkb = getattr(bt_mgr, "blocks_per_kv_block", None) if bt_mgr is not None else None
+            if cpu_bts and r2i is not None and num_blks_np is not None:
+                req_ids = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+                for rid in req_ids:
+                    ridx = r2i.get(rid)
+                    if ridx is None:
+                        continue
+                    kv_cfg = getattr(self, "kv_cache_config", None)
+                    groups = getattr(kv_cfg, "kv_cache_groups", None) if kv_cfg is not None else None
+                    split_layers = _STATE.get("cpu_raw") or {}
+                    for gi, cbt in enumerate(cpu_bts):
+                        if groups is not None and gi < len(groups) and split_layers:
+                            glayers = getattr(groups[gi], "layer_names", None) or ()
+                            if glayers and not any(ln in split_layers for ln in glayers):
+                                continue
+                        nb = int(num_blks_np[gi, ridx])
+                        scale = int(bpkb[gi]) if bpkb is not None and gi < len(bpkb) else 1
+                        if nb > 0 and int(cbt[ridx, :nb].max()) >= n_gpu * scale:
+                            has_ovf = True
+                            break
+                    if has_ovf:
+                        break
+        _STATE["step_has_overflow"] = has_ovf
+        if has_ovf and not _STATE["logged_overflow"]:
+            print("[yuzuri-1cat] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
+            _STATE["logged_overflow"] = True
+        return orig(self, scheduler_output, dummy_run)
+
+    cls._get_uniform_decode_token_count = _get_uniform_decode_token_count
+    cls._yuzuri_ovf_v2_mr_wrapped = True
+
+
+def _hook_v2_cudagraph(m) -> None:
+    if _overflow_bytes() <= 0:
+        return
+    cls = getattr(m, "CudaGraphManager", None)
+    if cls is None or not hasattr(cls, "dispatch"):
+        return
+    if getattr(cls, "_yuzuri_ovf_v2_cg_wrapped", False):
+        return
+    from vllm.config import CUDAGraphMode
+    orig_dispatch = cls.dispatch
+
+    def dispatch(self, num_reqs, num_tokens, uniform_token_count):
+        desc = orig_dispatch(self, num_reqs, num_tokens, uniform_token_count)
+        if _STATE["step_has_overflow"] and desc.cg_mode == CUDAGraphMode.FULL:
+            if getattr(self, "_graphs_captured", False) and 0 < num_tokens < len(self._candidates):
+                for cand in self._candidates[num_tokens]:
+                    if cand.cg_mode != CUDAGraphMode.FULL and m._is_compatible(
+                        cand, num_reqs, num_tokens, uniform_token_count
+                    ):
+                        return cand
+            return m.BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=num_reqs
+            )
+        return desc
+
+    cls.dispatch = dispatch
+    cls._yuzuri_ovf_v2_cg_wrapped = True
+
+
+_finder.after_import("vllm.v1.worker.gpu.model_runner", _hook_v2_model_runner, hook_name=HOOK)
+_finder.after_import("vllm.v1.worker.gpu.cudagraph_utils", _hook_v2_cudagraph, hook_name=HOOK)

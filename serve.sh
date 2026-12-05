@@ -79,10 +79,14 @@ if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
   if [[ "${TEXT_ONLY:-1}" == "0" ]]; then _VIS_FLAG="--vision"; fi
   _PLAN_JSON="$(python3 "$ROOT/tools/plan_launch.py" --model "$MODEL" --tp "$TP" --max-model-len "${CTX:-32768}" --max-num-seqs "${SEQS:-1}" --mtp "${MTP:-0}" $_VIS_FLAG --json 2>/dev/null || true)"
   if [[ -n "$_PLAN_JSON" ]]; then
-    read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_VMM _P_OVF _P_CGMODE _P_CGSIZES _P_MEM_MAX _P_MEM_MIN _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d[\"gpu_memory_utilization\"], d[\"max_num_batched_tokens\"], d.get(\"vllm_v2_cudagraph_mem_mib\",64), int(d[\"p12_embed_uva\"]), int(d[\"on_demand_vision\"]), int(d.get(\"vmm_lend_mtp\", False)), d.get(\"cpu_overflow_gib\", 0), d.get(\"cudagraph_mode\",\"FULL_DECODE_ONLY\"), json.dumps(d.get(\"cudagraph_capture_sizes\",[1,2,4,8]), separators=(\",\",\":\")), d.get(\"mem_max_gib\", 48), d.get(\"mem_min_free_gib\", 8), d.get(\"vllm_cache_root\") or \"-\")" "$_PLAN_JSON")
+    read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_VMM _P_OVF _P_KB _P_QSTAGE _P_CGMODE _P_CGSIZES _P_MEM_MAX _P_MEM_MIN _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d[\"gpu_memory_utilization\"], d[\"max_num_batched_tokens\"], d.get(\"vllm_v2_cudagraph_mem_mib\",64), int(d[\"p12_embed_uva\"]), int(d[\"on_demand_vision\"]), int(d.get(\"vmm_lend_mtp\", False)), d.get(\"cpu_overflow_gib\", 0), d.get(\"gemm_attn_kb\", 1024), d.get(\"qsa_stage_mib\", 0), d.get(\"cudagraph_mode\",\"FULL_DECODE_ONLY\"), json.dumps(d.get(\"cudagraph_capture_sizes\",[1,2,4,8]), separators=(\",\",\":\")), d.get(\"mem_max_gib\", 48), d.get(\"mem_min_free_gib\", 8), d.get(\"vllm_cache_root\") or \"-\")" "$_PLAN_JSON")
     UTIL="${UTIL:-$_P_UTIL}"
     CHUNK="${CHUNK:-$_P_BT}"
     OVERFLOW_KV_GB="${OVERFLOW_KV_GB:-$_P_OVF}"
+    export YUZURI_1CAT_GEMM_ATTN_KB="${YUZURI_1CAT_GEMM_ATTN_KB:-$_P_KB}"
+    if [[ "${_P_QSTAGE:-0}" -gt 0 ]]; then
+      export YUZURI_1CAT_QSA_STAGE_MIB="${YUZURI_1CAT_QSA_STAGE_MIB:-$_P_QSTAGE}"
+    fi
     export VLLM_V2_CUDAGRAPH_MEM_MIB="${VLLM_V2_CUDAGRAPH_MEM_MIB:-$_P_CGM}"
     export YUZURI_1CAT_P12_EMBED_UVA="${YUZURI_1CAT_P12_EMBED_UVA:-$_P_EMB}"
     export YUZURI_1CAT_ON_DEMAND_VISION="${YUZURI_1CAT_ON_DEMAND_VISION:-$_P_VIS}"
@@ -155,6 +159,10 @@ fi
 export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"
 export YUZURI_1CAT_P12_MOE="${YUZURI_1CAT_P12_MOE:-$IS_MOE}"
 export YUZURI_1CAT_P12_PLE="${YUZURI_1CAT_P12_PLE:-$IS_PLE}"
+if [[ "$YUZURI_1CAT_P12_PLE" == "1" ]]; then
+  export VLLM_PLE_CPU_OFFLOAD="${VLLM_PLE_CPU_OFFLOAD:-0}"
+  export VLLM_PLE_DISK_OFFLOAD="${VLLM_PLE_DISK_OFFLOAD:-0}"
+fi
 export YUZURI_1CAT_P12_LIB="$ROOT/csrc/libp12_v2.so"
 export YUZURI_1CAT_P12_MOE_LIB="$ROOT/csrc/libp12_moe.so"
 export YUZURI_1CAT_P12_KV_LIB="$ROOT/csrc/libp12_kv.so"
@@ -179,6 +187,7 @@ if [[ "$CC" -lt 80 ]]; then
     ATTN="${ATTN:-TRITON_ATTN}"
   fi
   export YUZURI_1CAT_SM70_FP8_DECODE="${YUZURI_1CAT_SM70_FP8_DECODE:-1}"
+  export VLLM_SM70_ADMISSION_MODE="${VLLM_SM70_ADMISSION_MODE:-warn}"
   if [[ "$HAS_OVERFLOW" == "1" ]]; then
     if [[ "${P12_KV:-0}" == "1" ]]; then
       echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
@@ -225,10 +234,14 @@ fi
 
 MTP="${MTP:-0}"
 if [[ "$MTP" -gt 0 ]]; then
+  _SPEC_ATTN=""
+  if [[ "${YUZURI_1CAT_P12_KV:-0}" == "1" && -n "${ATTN:-}" ]]; then
+    _SPEC_ATTN=",\"attention_backend\":\"${ATTN}\""
+  fi
   if [[ -n "${MTP_MODEL:-}" ]]; then
-    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"model\":\"$MTP_MODEL\",\"num_speculative_tokens\":$MTP}")
+    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"model\":\"$MTP_MODEL\",\"num_speculative_tokens\":$MTP${_SPEC_ATTN}}")
   else
-    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+    EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP${_SPEC_ATTN}}")
   fi
 fi
 

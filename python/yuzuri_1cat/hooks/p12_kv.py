@@ -193,9 +193,12 @@ def _kv_cache_pool_key(key_cache, value_cache) -> tuple:
     return (int(key_cache.data_ptr()), int(value_cache.data_ptr()), tuple(key_cache.shape), key_cache.device)
 
 
-def _ensure_layer_rings(impl, device, num_blocks: int, num_kv_heads: int, cache_key: tuple | None = None):
+def _ensure_layer_rings(
+    impl, device, num_blocks: int, num_kv_heads: int, cache_key: tuple | None = None, block_size: int = 16
+):
     import torch
-    esc_per_block = int(os.environ.get("YUZURI_1CAT_P12_KV_ESC_PER_BLOCK", "32"))
+    env_esc = os.environ.get("YUZURI_1CAT_P12_KV_ESC_PER_BLOCK")
+    esc_per_block = int(env_esc) if env_esc is not None else max(32, int(block_size) * 2)
     total_bh = max(1, int(num_blocks) * int(num_kv_heads))
     pool_cap = total_bh * esc_per_block
     rings = _KV_CACHE_POOLS.get(cache_key) if cache_key is not None else getattr(impl, "_p12_kv_rings", None)
@@ -419,6 +422,7 @@ def _hook_triton_attn(m) -> None:
                 k_pool, k_blk_cur, k_drop, v_pool, v_blk_cur, v_drop, _, esc_per_block = _ensure_layer_rings(
                     self, kv_cache.device, num_blocks, num_kv_heads,
                     cache_key=_kv_cache_pool_key(key_cache, value_cache),
+                    block_size=block_size,
                 )
                 stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)
                 elem_b = key_cache.element_size()
@@ -490,6 +494,7 @@ def _hook_triton_attn(m) -> None:
             k_ring, _, _, v_ring, _, _, ring_cap, _ = _ensure_layer_rings(
                 self, kv_cache.device, num_blocks, num_kv_heads,
                 cache_key=_kv_cache_pool_key(key_cache, value_cache),
+                block_size=block_size,
             )
             elem_b = key_cache.element_size()
             stream = ctypes.c_void_p(torch.cuda.current_stream(kv_cache.device).cuda_stream)

@@ -15,6 +15,19 @@ def register() -> None:
     """Entry point invoked by `vllm.plugins.load_general_plugins()`."""
     if os.environ.get("YUZURI_1CAT", "").strip() == "0":
         return
+    # 1Cat-vLLM 1.6+ SM70 preflight admission estimates raw BF16 weights before p12 folds them by ~25%.
+    if (
+        os.environ.get("YUZURI_1CAT_P12_LINEAR", "1") != "0"
+        or os.environ.get("YUZURI_1CAT_P12_MOE", "1") != "0"
+    ):
+        os.environ.setdefault("VLLM_SM70_ADMISSION_MODE", "warn")
+    # 1Cat-vLLM 1.6+ auto-enables FP8/GGUF-only disk PLE offload on SM70; p12_ple handles BF16 PLE in pinned RAM.
+    if os.environ.get("YUZURI_1CAT_P12_PLE", "1") != "0" and (
+        os.environ.get("YUZURI_1CAT_P12_LINEAR", "1") != "0"
+        or os.environ.get("YUZURI_1CAT_P12_PLE") == "1"
+    ):
+        os.environ.setdefault("VLLM_PLE_CPU_OFFLOAD", "0")
+        os.environ.setdefault("VLLM_PLE_DISK_OFFLOAD", "0")
     from yuzuri_1cat import _finder
 
     _finder.install()

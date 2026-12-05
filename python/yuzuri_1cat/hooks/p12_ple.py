@@ -32,11 +32,15 @@ _features.register(
 
 _LIB = None
 
-_DTYPE_TO_CODE = {
-    torch.bfloat16: 0,
-    torch.float16: 1,
-    torch.float32: 2,
-}
+_DTYPE_TO_CODE = (
+    {
+        torch.bfloat16: 0,
+        torch.float16: 1,
+        torch.float32: 2,
+    }
+    if torch is not None
+    else {}
+)
 _CODE_TO_DTYPE = {v: k for k, v in _DTYPE_TO_CODE.items()}
 _TABLES: dict[str, "P12PackedEmbeddingTable"] = {}
 _OP_REGISTERED = False
