@@ -177,5 +177,103 @@ class Test1CatMainCompat(unittest.TestCase):
             ovf._STATE.update(old_state)
 
 
+    def test_split_full_cg_dispatch_and_eagle_multistep_bypass(self):
+        import types
+        import yuzuri_1cat.hooks.cpu_overflow_kv as mod
+
+        class FakeMode:
+            FULL = "FULL"
+            PIECEWISE = "PIECEWISE"
+            NONE = "NONE"
+
+        class FakeDesc:
+            def __init__(self, cg_mode, num_tokens, num_reqs=1):
+                self.cg_mode = cg_mode
+                self.num_tokens = num_tokens
+                self.num_reqs = num_reqs
+            def __eq__(self, o):
+                return (self.cg_mode, self.num_tokens, self.num_reqs) == (o.cg_mode, o.num_tokens, o.num_reqs)
+            def __hash__(self):
+                return hash((self.cg_mode, self.num_tokens, self.num_reqs))
+
+        class FakeMgr:
+            def __init__(self):
+                self._graphs_captured = True
+                self._candidates = []
+                self._yuzuri_split_graphs = {}
+
+            def dispatch(self, num_reqs, num_tokens, uniform_token_count):
+                return FakeDesc(FakeMode.FULL, num_tokens, num_reqs)
+
+            def capture(self, *a, **k):
+                return {}
+
+            def run_fullgraph(self, desc):
+                return "ORIG_FULL"
+
+        fake_mod = types.SimpleNamespace(
+            CudaGraphManager=FakeMgr,
+            ModelCudaGraphManager=None,
+            BatchExecutionDescriptor=FakeDesc,
+            _is_compatible=lambda *a, **k: False,
+        )
+        import sys
+        saved_cfg = sys.modules.get("vllm.config")
+        sys.modules["vllm.config"] = types.SimpleNamespace(CUDAGraphMode=FakeMode)
+        old_ob = mod._overflow_bytes
+        old_ovf = mod._STATE["step_has_overflow"]
+        try:
+            mod._overflow_bytes = lambda: 1 << 30
+            mod._hook_v2_cudagraph(fake_mod)
+            mgr = FakeMgr()
+            d4 = FakeDesc(FakeMode.FULL, 4, 1)
+            mgr.dispatch = FakeMgr.dispatch.__get__(mgr, FakeMgr)
+            # Without split graph, overflow downgrades FULL -> NONE
+            mod._STATE["step_has_overflow"] = True
+            res_no_split = mgr.dispatch(1, 4, 4)
+            self.assertEqual(res_no_split.cg_mode, FakeMode.NONE)
+            # With split graph registered for d4, overflow keeps FULL so run_fullgraph replays split segments
+            FakeMgr.dispatch = FakeMgr.dispatch
+            d_ret = FakeDesc(FakeMode.FULL, 4, 1)
+            mgr._yuzuri_split_graphs[d_ret] = ([], [])
+            orig_d = FakeMgr.__dict__["dispatch"]
+            # Override underlying orig_dispatch return by subclassing
+            class SubMgr(FakeMgr):
+                pass
+            sm = SubMgr()
+            sm._yuzuri_split_graphs[d_ret] = ([], [])
+            FakeDesc.__eq__ = lambda a, b: (a.cg_mode, a.num_tokens, a.num_reqs) == (b.cg_mode, b.num_tokens, b.num_reqs)
+            FakeDesc.__hash__ = lambda a: hash((a.cg_mode, a.num_tokens, a.num_reqs))
+            res_split = sm.dispatch(1, 4, 4)
+            self.assertEqual(res_split.cg_mode, FakeMode.FULL)
+
+            # EagleSpeculator multistep bypass restores attributes even across overflow
+            seen = []
+            class FakeSpec:
+                def __init__(self):
+                    self.multistep_cudagraph_manager = "MS"
+                    self.adaptive_multistep_managers = {2: "AD"}
+                def multi_step_decode(self):
+                    seen.append((self.multistep_cudagraph_manager, dict(self.adaptive_multistep_managers)))
+
+            mod._hook_eagle_speculator(types.SimpleNamespace(EagleSpeculator=FakeSpec))
+            sp = FakeSpec()
+            mod._STATE["step_has_overflow"] = True
+            sp.multi_step_decode()
+            self.assertEqual(seen[-1], (None, {}))
+            self.assertEqual(sp.multistep_cudagraph_manager, "MS")
+            self.assertEqual(sp.adaptive_multistep_managers, {2: "AD"})
+            mod._STATE["step_has_overflow"] = False
+            sp.multi_step_decode()
+            self.assertEqual(seen[-1], ("MS", {2: "AD"}))
+        finally:
+            mod._overflow_bytes = old_ob
+            mod._STATE["step_has_overflow"] = old_ovf
+            if saved_cfg is None:
+                sys.modules.pop("vllm.config", None)
+            else:
+                sys.modules["vllm.config"] = saved_cfg
+
+
 if __name__ == "__main__":
     unittest.main()

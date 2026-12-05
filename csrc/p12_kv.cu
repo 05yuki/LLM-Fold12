@@ -1254,6 +1254,97 @@ __global__ void p12_qsa_span_copy_gpu_kernel(
     }
 }
 
+__global__ void p12_qsa_write_gpu_slots_kernel(
+    const uint8_t* __restrict__ src_k,
+    const uint8_t* __restrict__ src_v,
+    uint8_t* __restrict__ gpu_kv,
+    const int64_t* __restrict__ slots,
+    int n_tok,
+    int64_t gpu_slot_limit,
+    int page_size,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t tok_bytes
+) {
+    int t = blockIdx.x;
+    if (t >= n_tok) return;
+    int64_t s = slots[t];
+    if (s < 0 || s >= gpu_slot_limit) return;
+    int64_t blk = s / page_size;
+    int64_t off = s % page_size;
+    uint8_t* dst = gpu_kv + (size_t)blk * blk_bytes + (size_t)off * tok_bytes;
+    const uint8_t* sk = src_k + (size_t)t * tok_bytes;
+    const uint8_t* sv = src_v + (size_t)t * tok_bytes;
+    if ((tok_bytes & 15u) == 0u) {
+        size_t n16 = tok_bytes >> 4;
+        const int4* sk4 = reinterpret_cast<const int4*>(sk);
+        const int4* sv4 = reinterpret_cast<const int4*>(sv);
+        int4* dk4 = reinterpret_cast<int4*>(dst);
+        int4* dv4 = reinterpret_cast<int4*>(dst + kv_plane_bytes);
+        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            dk4[i] = sk4[i];
+            dv4[i] = sv4[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < tok_bytes; i += blockDim.x) {
+            dst[i] = sk[i];
+            dst[kv_plane_bytes + i] = sv[i];
+        }
+    }
+}
+
+__global__ void p12_qsa_span_update_kernel(
+    const uint8_t* __restrict__ stage_kv,
+    const uint8_t* __restrict__ gpu_kv,
+    uint8_t* __restrict__ hot_kv,
+    const int32_t* __restrict__ cpu_dst_slots,
+    const int32_t* __restrict__ gpu_src_pspans,
+    const int32_t* __restrict__ gpu_dst_slots,
+    int n_cpu_miss,
+    int n_gpu_miss,
+    int spans_per_block,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes
+) {
+    int idx = blockIdx.x;
+    size_t n16 = span_bytes >> 4;
+    if (idx < n_cpu_miss) {
+        int slot = cpu_dst_slots[idx];
+        int blk = slot / spans_per_block;
+        int off = slot % spans_per_block;
+        uint8_t* dst_base = hot_kv + (size_t)blk * blk_bytes + (size_t)off * span_bytes;
+        const uint8_t* src_base = stage_kv + (size_t)idx * (span_bytes << 1);
+        const int4* sk4 = reinterpret_cast<const int4*>(src_base);
+        const int4* sv4 = reinterpret_cast<const int4*>(src_base + span_bytes);
+        int4* dk4 = reinterpret_cast<int4*>(dst_base);
+        int4* dv4 = reinterpret_cast<int4*>(dst_base + kv_plane_bytes);
+        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            dk4[i] = sk4[i];
+            dv4[i] = sv4[i];
+        }
+        return;
+    }
+    int g = idx - n_cpu_miss;
+    if (g >= n_gpu_miss) return;
+    int src_p = gpu_src_pspans[g];
+    int src_blk = src_p / spans_per_block;
+    int src_off = src_p % spans_per_block;
+    int dst_s = gpu_dst_slots[g];
+    int dst_blk = dst_s / spans_per_block;
+    int dst_off = dst_s % spans_per_block;
+    const uint8_t* src_base = gpu_kv + (size_t)src_blk * blk_bytes + (size_t)src_off * span_bytes;
+    uint8_t* dst_base = hot_kv + (size_t)dst_blk * blk_bytes + (size_t)dst_off * span_bytes;
+    const int4* sk4 = reinterpret_cast<const int4*>(src_base);
+    const int4* sv4 = reinterpret_cast<const int4*>(src_base + kv_plane_bytes);
+    int4* dk4 = reinterpret_cast<int4*>(dst_base);
+    int4* dv4 = reinterpret_cast<int4*>(dst_base + kv_plane_bytes);
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        dk4[i] = sk4[i];
+        dv4[i] = sv4[i];
+    }
+}
+
 extern "C" {
 
 void p12_qsa_span_invalidate(
@@ -1460,6 +1551,286 @@ int p12_qsa_span_copy_gpu_cuda(
         span_bytes
     );
     return p12_kv_check_launch("p12_qsa_span_copy_gpu_cuda");
+}
+
+int p12_qsa_decode_step_bt(
+    const int64_t* wr_slots,
+    const uint8_t* wr_k,
+    const uint8_t* wr_v,
+    int n_wr,
+    const int32_t* idx_in,
+    int n_q,
+    int k_w,
+    const int32_t* bt_cpu,
+    int bt_rows,
+    int bt_cols,
+    int bt_stride,
+    const int32_t* t2r_in,
+    int page_size,
+    int span_size,
+    int spans_per_block,
+    int n_gpu,
+    int n_cpu,
+    int n_gpu_spans,
+    int max_pspans,
+    int n_slots,
+    int32_t* pspan_to_slot,
+    int32_t* slot_to_pspan,
+    uint32_t* slot_stamp,
+    uint32_t step_id,
+    int32_t* clock_hand_io,
+    uint8_t* cpu_kv,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes,
+    size_t tok_bytes,
+    uint8_t* pin_kv_out,
+    int32_t* meta_out,
+    int32_t* pspan_tmp,
+    int32_t* scratch_miss_pspans,
+    int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src,
+    int32_t* scratch_gpu_dst,
+    int32_t* out_counts
+) {
+    // Phase 0: write overflow KV tokens directly into cpu_kv and invalidate written spans.
+    if (n_wr > 0 && wr_slots != nullptr) {
+        for (int w = 0; w < n_wr; ++w) {
+            int64_t s = wr_slots[w];
+            if (s < 0) continue;
+            int64_t blk = s / page_size;
+            int64_t off = s % page_size;
+            int64_t b_cpu = blk - n_gpu;
+            if (b_cpu >= 0 && b_cpu < n_cpu && wr_k != nullptr && wr_v != nullptr) {
+                uint8_t* dst = cpu_kv + (size_t)b_cpu * blk_bytes + (size_t)off * tok_bytes;
+                memcpy(dst, wr_k + (size_t)w * tok_bytes, tok_bytes);
+                memcpy(dst + kv_plane_bytes, wr_v + (size_t)w * tok_bytes, tok_bytes);
+            }
+            int64_t p64 = s / span_size;
+            if (p64 >= 0 && p64 < max_pspans) {
+                int32_t p = (int32_t)p64;
+                int32_t slot = pspan_to_slot[p];
+                if (slot >= 0 && slot < n_slots) {
+                    slot_to_pspan[slot] = -1;
+                }
+                pspan_to_slot[p] = -1;
+            }
+        }
+    }
+
+    int n_elems = n_q * k_w;
+    int n_miss = 0;
+    int n_protected = 0;
+
+    bool pow2_layout = ((page_size & (page_size - 1)) == 0) && ((span_size & (span_size - 1)) == 0);
+    int page_shift = 0, span_shift = 0;
+    int page_mask = page_size - 1;
+    int span_mask = span_size - 1;
+    if (pow2_layout) {
+        for (int t = page_size; t > 1; t >>= 1) page_shift++;
+        for (int t = span_size; t > 1; t >>= 1) span_shift++;
+    }
+
+    // Phase 1: compute physical span from bt_cpu + idx_in, protect hits, collect unique misses.
+    for (int q = 0; q < n_q; ++q) {
+        int req = (bt_rows == 1 || t2r_in == nullptr) ? 0 : t2r_in[q];
+        if (req < 0) req = 0;
+        else if (req >= bt_rows) req = bt_rows - 1;
+        const int32_t* bt_row = bt_cpu + (size_t)req * bt_stride;
+        int base = q * k_w;
+        for (int c = 0; c < k_w; ++c) {
+            int i = base + c;
+            int32_t tok = idx_in[i];
+            int32_t p = -1;
+            if (tok >= 0 && bt_cols > 0) {
+                int32_t lblk = pow2_layout ? (tok >> page_shift) : (tok / page_size);
+                if (lblk >= bt_cols) lblk = bt_cols - 1;
+                int32_t pblk = bt_row[lblk];
+                if (pblk >= 0) {
+                    int32_t in_blk = pow2_layout ? ((tok & page_mask) >> span_shift)
+                                                 : ((tok % page_size) / span_size);
+                    p = pblk * spans_per_block + in_blk;
+                }
+            }
+            pspan_tmp[i] = p;
+            if (p < 0 || p >= max_pspans) continue;
+            int32_t s = pspan_to_slot[p];
+            if (s >= 0) {
+                if (slot_stamp[s] != step_id) {
+                    slot_stamp[s] = step_id;
+                    n_protected++;
+                }
+            } else if (s == -1) {
+                if (n_miss >= n_slots) {
+                    for (int j = 0; j < n_miss; ++j) pspan_to_slot[scratch_miss_pspans[j]] = -1;
+                    return -1;
+                }
+                pspan_to_slot[p] = -2;
+                scratch_miss_pspans[n_miss++] = p;
+            }
+        }
+    }
+
+    if (n_protected + n_miss > n_slots) {
+        for (int j = 0; j < n_miss; ++j) pspan_to_slot[scratch_miss_pspans[j]] = -1;
+        return -1;
+    }
+
+    // Phase 2: Second-Chance Clock eviction and slot assignment.
+    int32_t hand = *clock_hand_io;
+    if (hand < 0 || hand >= n_slots) hand = 0;
+    int n_cpu_miss = 0;
+    int n_gpu_miss = 0;
+    int32_t* cpu_dst_out = meta_out + n_elems;
+
+    for (int j = 0; j < n_miss; ++j) {
+        for (;;) {
+            uint32_t st = slot_stamp[hand];
+            if (st == step_id) {
+                hand++;
+                if (hand >= n_slots) hand = 0;
+                continue;
+            }
+            if (st != 0 && st + 1 >= step_id) {
+                slot_stamp[hand] = 0;
+                hand++;
+                if (hand >= n_slots) hand = 0;
+                continue;
+            }
+            break;
+        }
+        int32_t old_p = slot_to_pspan[hand];
+        if (old_p >= 0 && old_p < max_pspans) {
+            pspan_to_slot[old_p] = -1;
+        }
+        int32_t p = scratch_miss_pspans[j];
+        slot_to_pspan[hand] = p;
+        pspan_to_slot[p] = hand;
+        slot_stamp[hand] = step_id;
+        if (p >= n_gpu_spans) {
+            scratch_cpu_miss_pspans[n_cpu_miss] = p;
+            cpu_dst_out[n_cpu_miss] = hand;
+            n_cpu_miss++;
+        } else {
+            scratch_gpu_src[n_gpu_miss] = p;
+            scratch_gpu_dst[n_gpu_miss] = hand;
+            n_gpu_miss++;
+        }
+        hand++;
+        if (hand >= n_slots) hand = 0;
+    }
+    *clock_hand_io = hand;
+
+    if (n_gpu_miss > 0) {
+        memcpy(meta_out + n_elems + n_cpu_miss, scratch_gpu_src, (size_t)n_gpu_miss * sizeof(int32_t));
+        memcpy(meta_out + n_elems + n_cpu_miss + n_gpu_miss, scratch_gpu_dst, (size_t)n_gpu_miss * sizeof(int32_t));
+    }
+
+    // Phase 3: remap logical indices -> compact hot_kv indices.
+    if (pow2_layout) {
+        for (int i = 0; i < n_elems; ++i) {
+            int32_t p = pspan_tmp[i];
+            if (p < 0 || p >= max_pspans) {
+                meta_out[i] = -1;
+            } else {
+                meta_out[i] = (pspan_to_slot[p] << span_shift) + (idx_in[i] & span_mask);
+            }
+        }
+    } else {
+        for (int i = 0; i < n_elems; ++i) {
+            int32_t p = pspan_tmp[i];
+            if (p < 0 || p >= max_pspans) {
+                meta_out[i] = -1;
+            } else {
+                meta_out[i] = pspan_to_slot[p] * span_size + (idx_in[i] % span_size);
+            }
+        }
+    }
+
+    // Phase 4: gather CPU miss spans into contiguous interleaved pinned buffer [n_cpu_miss, 2, span_bytes].
+    if (n_cpu_miss > 0) {
+        size_t pair_bytes = span_bytes << 1;
+        for (int m = 0; m < n_cpu_miss; ++m) {
+            int32_t rel = scratch_cpu_miss_pspans[m] - n_gpu_spans;
+            int32_t b_cpu = rel / spans_per_block;
+            int32_t off_s = rel % spans_per_block;
+            const uint8_t* blk_base = cpu_kv + (size_t)b_cpu * blk_bytes;
+            const uint8_t* src_k = blk_base + (size_t)off_s * span_bytes;
+            const uint8_t* src_v = blk_base + kv_plane_bytes + (size_t)off_s * span_bytes;
+            uint8_t* dst_m = pin_kv_out + (size_t)m * pair_bytes;
+            memcpy(dst_m, src_k, span_bytes);
+            memcpy(dst_m + span_bytes, src_v, span_bytes);
+        }
+    }
+
+    out_counts[0] = n_cpu_miss;
+    out_counts[1] = n_gpu_miss;
+    return 0;
+}
+
+int p12_qsa_write_gpu_slots_cuda(
+    const void* src_k,
+    const void* src_v,
+    void* gpu_kv,
+    const int64_t* slots,
+    int n_tok,
+    int64_t gpu_slot_limit,
+    int page_size,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t tok_bytes,
+    void* stream_ptr
+) {
+    if (n_tok <= 0) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    p12_qsa_write_gpu_slots_kernel<<<n_tok, 128, 0, st>>>(
+        reinterpret_cast<const uint8_t*>(src_k),
+        reinterpret_cast<const uint8_t*>(src_v),
+        reinterpret_cast<uint8_t*>(gpu_kv),
+        slots,
+        n_tok,
+        gpu_slot_limit,
+        page_size,
+        blk_bytes,
+        kv_plane_bytes,
+        tok_bytes
+    );
+    return p12_kv_check_launch("p12_qsa_write_gpu_slots_cuda");
+}
+
+int p12_qsa_span_update_cuda(
+    const void* stage_kv,
+    const void* gpu_kv,
+    void* hot_kv,
+    const int32_t* cpu_dst_slots,
+    const int32_t* gpu_src_pspans,
+    const int32_t* gpu_dst_slots,
+    int n_cpu_miss,
+    int n_gpu_miss,
+    int spans_per_block,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes,
+    void* stream_ptr
+) {
+    int total = n_cpu_miss + n_gpu_miss;
+    if (total <= 0) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    p12_qsa_span_update_kernel<<<total, 128, 0, st>>>(
+        reinterpret_cast<const uint8_t*>(stage_kv),
+        reinterpret_cast<const uint8_t*>(gpu_kv),
+        reinterpret_cast<uint8_t*>(hot_kv),
+        cpu_dst_slots,
+        gpu_src_pspans,
+        gpu_dst_slots,
+        n_cpu_miss,
+        n_gpu_miss,
+        spans_per_block,
+        blk_bytes,
+        kv_plane_bytes,
+        span_bytes
+    );
+    return p12_kv_check_launch("p12_qsa_span_update_cuda");
 }
 
 } // extern "C"

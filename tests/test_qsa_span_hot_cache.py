@@ -182,3 +182,120 @@ class TestQsaSpanHotCache(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQsaSpanHotCacheFused(unittest.TestCase):
+    def test_qsa_span_decode_step_fused_bit_exact(self):
+        import numpy as np
+        import torch
+        from yuzuri_1cat.hooks.cpu_overflow_kv import _QsaSpanHotCache, _load_qsa_span_lib
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        lib = _load_qsa_span_lib()
+        assert lib is not None and hasattr(lib, "p12_qsa_decode_step_bt")
+
+        dev = torch.device("cuda:0")
+        page_size = 32
+        n_gpu = 8
+        n_cpu = 16
+        H, D = 1, 256
+        gpu_kv = torch.randn((n_gpu, 2, page_size, H, D), dtype=torch.float16, device=dev)
+        cpu_kv = torch.randn((n_cpu, 2, page_size, H, D), dtype=torch.float16)
+
+        # 2 requests with distinct block tables (mix of GPU and CPU blocks)
+        bt_np = np.zeros((2, 16), dtype=np.int32)
+        bt_np[0, :12] = np.array([0, 1, 8, 9, 2, 10, 11, 3, 12, 13, 14, 15], dtype=np.int32)
+        bt_np[1, :12] = np.array([4, 16, 17, 5, 18, 19, 6, 20, 21, 7, 22, 23], dtype=np.int32)
+
+        hc = _QsaSpanHotCache(
+            dev=dev, dtype=torch.float16, page_size=page_size,
+            num_kv_heads=H, head_dim=D, n_gpu=n_gpu, n_cpu=n_cpu,
+            hot_spans_target=256,
+        )
+
+        def _ref_kv(req_i: int, tok: int):
+            pblk = int(bt_np[req_i, tok // page_size])
+            off = tok % page_size
+            if pblk < n_gpu:
+                return gpu_kv[pblk, 0, off].cpu(), gpu_kv[pblk, 1, off].cpu()
+            return cpu_kv[pblk - n_gpu, 0, off], cpu_kv[pblk - n_gpu, 1, off]
+
+        # Step 1: initial read with no writes, 2 requests (n_q=4, k_w=64)
+        torch.manual_seed(123)
+        t2r = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=dev)
+        idx = torch.randint(0, 12 * page_size, (4, 64), dtype=torch.int32, device=dev)
+        idx[0, 0] = -1
+        idx[3, -1] = -1
+        compact, hot_bt = hc.decode_step_fused(
+            gpu_kv, cpu_kv, bt_np, 2, 12, t2r, idx, None, None, None, lib
+        )
+        torch.cuda.synchronize()
+        assert compact is not None and hot_bt.shape[0] == 2
+        hot_cpu = hc.hot_kv.cpu()
+        comp_cpu = compact.cpu()
+        idx_cpu = idx.cpu()
+        for q in range(4):
+            req_i = int(t2r[q].item())
+            for c in range(64):
+                tok = int(idx_cpu[q, c].item())
+                ci = int(comp_cpu[q, c].item())
+                if tok < 0:
+                    assert ci == -1
+                else:
+                    rk, rv = _ref_kv(req_i, tok)
+                    hk = hot_cpu[ci // page_size, 0, ci % page_size]
+                    hv = hot_cpu[ci // page_size, 1, ci % page_size]
+                    assert torch.equal(hk, rk) and torch.equal(hv, rv)
+
+        # Step 2: write 4 new tokens (2 GPU slots + 2 CPU overflow slots) into spans ALREADY cached,
+        # then immediately read those exact tokens in the SAME fused step!
+        wr_slots_list = [
+            int(bt_np[0, 0]) * page_size + 3,   # GPU slot
+            int(bt_np[0, 2]) * page_size + 5,   # CPU overflow slot
+            int(bt_np[1, 0]) * page_size + 7,   # GPU slot
+            int(bt_np[1, 1]) * page_size + 11,  # CPU overflow slot
+        ]
+        wr_slots = torch.tensor(wr_slots_list, dtype=torch.int64, device=dev)
+        wr_k = torch.randn((4, H, D), dtype=torch.float16, device=dev)
+        wr_v = torch.randn((4, H, D), dtype=torch.float16, device=dev)
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        err = lib.p12_qsa_write_gpu_slots_cuda(
+            wr_k.data_ptr(), wr_v.data_ptr(), gpu_kv.data_ptr(), wr_slots.data_ptr(),
+            4, n_gpu * page_size, page_size, hc.blk_bytes, hc.kv_plane_bytes, hc.tok_bytes, stream_ptr
+        )
+        assert err == 0
+
+        # Ensure the freshly written tokens are included in idx2
+        idx2 = idx.clone()
+        idx2[0, 1] = 0 * page_size + 3
+        idx2[1, 1] = 2 * page_size + 5
+        idx2[2, 1] = 0 * page_size + 7
+        idx2[3, 1] = 1 * page_size + 11
+        compact2, _ = hc.decode_step_fused(
+            gpu_kv, cpu_kv, bt_np, 2, 12, t2r, idx2, wr_slots, wr_k, wr_v, lib
+        )
+        torch.cuda.synchronize()
+        assert compact2 is not None
+        hot_cpu2 = hc.hot_kv.cpu()
+        comp_cpu2 = compact2.cpu()
+        idx_cpu2 = idx2.cpu()
+        wr_k_cpu = wr_k.cpu()
+        wr_v_cpu = wr_v.cpu()
+        # Verify underlying gpu_kv & cpu_kv were updated AND hot_kv returns bit-exact new values!
+        for w_i, (q_i, tok_w) in enumerate([(0, 3), (1, 2 * page_size + 5), (2, 7), (3, 1 * page_size + 11)]):
+            req_i = int(t2r[q_i].item())
+            rk, rv = _ref_kv(req_i, tok_w)
+            assert torch.equal(rk, wr_k_cpu[w_i]) and torch.equal(rv, wr_v_cpu[w_i])
+        for q in range(4):
+            req_i = int(t2r[q].item())
+            for c in range(64):
+                tok = int(idx_cpu2[q, c].item())
+                ci = int(comp_cpu2[q, c].item())
+                if tok < 0:
+                    assert ci == -1
+                else:
+                    rk, rv = _ref_kv(req_i, tok)
+                    hk = hot_cpu2[ci // page_size, 0, ci % page_size]
+                    hv = hot_cpu2[ci // page_size, 1, ci % page_size]
+                    assert torch.equal(hk, rk) and torch.equal(hv, rv)
