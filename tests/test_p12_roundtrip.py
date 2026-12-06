@@ -489,5 +489,64 @@ class TestP12ProductionCUDA(unittest.TestCase):
         p12_linear._hook_sm70_uva_embedding(uva_mod)
         self.assertEqual(uva_mod._MIN_AUTO_OFFLOAD_BYTES, 128 << 20)
 
+
+    def test_l2_persistence_api_safe_across_arches(self):
+        """p12_l2_persist_* API and pin_hot_state_l2 work cleanly on sm_80+ and no-op safely on sm_70/75."""
+        from yuzuri_1cat.hooks import p12_linear
+
+        torch = self.torch
+        lib = p12_linear._lib()
+        dev_idx = self.dev.index if self.dev.index is not None else 0
+        max_l2 = int(lib.p12_l2_persist_max_bytes(dev_idx))
+        buf = torch.randn((256, 256), device=self.dev, dtype=torch.float16)
+        ok = p12_linear.pin_hot_state_l2(buf, hit_ratio=1.0)
+        maj = torch.cuda.get_device_capability(self.dev)[0]
+        if maj >= 8 and max_l2 > 0:
+            self.assertTrue(ok)
+        else:
+            self.assertFalse(ok)
+        lib.p12_l2_persist_reset(ctypes.c_void_p(torch.cuda.current_stream(self.dev).cuda_stream))
+
+    def test_p12_cache_parallel_preadv_and_async_h2d_bit_exact(self):
+        """Parallel preadv load_tensors and double-buffered async H2D load_tensors_to_device
+        stay bit-exact across consecutive multi-chunk files (>32 MiB)."""
+        import tempfile
+        from yuzuri_1cat import _p12_cache
+
+        torch = self.torch
+        torch.manual_seed(999)
+        with tempfile.TemporaryDirectory() as tmpd:
+            prev = os.environ.get("YUZURI_1CAT_P12_CACHE_DIR")
+            os.environ["YUZURI_1CAT_P12_CACHE_DIR"] = tmpd
+            try:
+                # Two consecutive >36 MiB payloads to exercise cross-chunk & cross-file event sync!
+                for tag in ("f1", "f2"):
+                    t_big = torch.randint(0, 256, (38 << 20,), dtype=torch.uint8)
+                    t_small = torch.randn((512, 16), dtype=torch.float32)
+                    saved = _p12_cache.save_tensors(tag, {"big": t_big, "small": t_small, "empty": None}, {"tag": tag})
+                    self.assertTrue(saved)
+
+                    # Parallel CPU load
+                    res_cpu = _p12_cache.load_tensors(tag, pin_memory=False)
+                    self.assertIsNotNone(res_cpu)
+                    self.assertTrue(torch.equal(res_cpu[0]["big"], t_big))
+                    self.assertTrue(torch.equal(res_cpu[0]["small"], t_small))
+                    self.assertIsNone(res_cpu[0]["empty"])
+                    self.assertEqual(res_cpu[1]["tag"], tag)
+
+                    # Double-buffered async H2D GPU load
+                    res_gpu = _p12_cache.load_tensors_to_device(tag, self.dev)
+                    self.assertIsNotNone(res_gpu)
+                    torch.cuda.synchronize(self.dev)
+                    self.assertTrue(torch.equal(res_gpu[0]["big"].cpu(), t_big))
+                    self.assertTrue(torch.equal(res_gpu[0]["small"].cpu(), t_small))
+                    self.assertIsNone(res_gpu[0]["empty"])
+                _p12_cache.release_h2d_staging()
+            finally:
+                if prev is None:
+                    os.environ.pop("YUZURI_1CAT_P12_CACHE_DIR", None)
+                else:
+                    os.environ["YUZURI_1CAT_P12_CACHE_DIR"] = prev
+
 if __name__ == "__main__":
     unittest.main()

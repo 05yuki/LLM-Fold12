@@ -75,6 +75,335 @@ def _alloc_cpu_overflow(cpu_size: int, pinned: bool):
         return torch.zeros(cpu_size, dtype=torch.int8, device="cpu", pin_memory=True)
     return torch.empty(cpu_size, dtype=torch.int8, device="cpu")
 
+
+def _p12_ovf_tok_bytes(elem_dim: int) -> int:
+    return ((int(elem_dim) + (int(elem_dim) // 2) + 4) + 15) & ~15
+
+
+def _cpu_ovf_p12_enabled() -> bool:
+    return os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_P12", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _cpu_ovf_shm_enabled() -> bool:
+    return os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_SHM", "auto").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _get_tp_kv_sharing_info():
+    """Return (tp_rank, tp_size, kv_rep, pair_id, is_leader, cpu_group, src_rank) for replicated KV."""
+    try:
+        import torch.distributed as dist
+        if not dist.is_initialized():
+            return 0, 1, 1, 0, True, None, 0
+        from vllm.distributed import get_tp_group
+        tp_grp = get_tp_group()
+        tp_size = int(tp_grp.world_size)
+        tp_rank = int(tp_grp.rank_in_group)
+        if tp_size <= 1:
+            return tp_rank, tp_size, 1, 0, True, None, 0
+        from vllm.config import get_current_vllm_config
+        vcfg = get_current_vllm_config()
+        tot_kvh = int(vcfg.model_config.get_total_num_kv_heads())
+        if tot_kvh <= 0 or tp_size <= tot_kvh or (tp_size % tot_kvh) != 0:
+            return tp_rank, tp_size, 1, 0, True, None, 0
+        kv_rep = tp_size // tot_kvh
+        pair_id = tp_rank // kv_rep
+        is_leader = (tp_rank % kv_rep) == 0
+        cpu_group = getattr(tp_grp, "cpu_group", None)
+        src_rank = int(tp_grp.ranks[0])
+        return tp_rank, tp_size, kv_rep, pair_id, is_leader, cpu_group, src_rank
+    except Exception:
+        return 0, 1, 1, 0, True, None, 0
+
+
+def _shm_avail_bytes() -> int:
+    try:
+        st = os.statvfs("/dev/shm")
+        return int(st.f_bavail) * int(st.f_frsize)
+    except Exception:
+        return 0
+
+
+def _shmem_has_thp() -> bool:
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "r", encoding="utf-8") as f:
+            txt = f.read()
+        return "[never]" not in txt and "[deny]" not in txt
+    except Exception:
+        return False
+
+
+def _host_avail_bytes() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 0
+
+
+class _AlignedShmRegion:
+    """Owns a 2 MiB VA-aligned shared mmap created via p12_shm_mmap_aligned."""
+
+    __slots__ = ("ptr", "length", "_lib", "_buf")
+
+    def __init__(self, ptr: int, length: int, lib) -> None:
+        self.ptr = int(ptr)
+        self.length = int(length)
+        self._lib = lib
+        self._buf = None
+
+    def as_int8_tensor(self):
+        import ctypes
+        import torch
+        if self._buf is None:
+            self._buf = (ctypes.c_char * self.length).from_address(self.ptr)
+        return torch.frombuffer(self._buf, dtype=torch.int8)
+
+    def close(self) -> None:
+        ptr = self.ptr
+        length = self.length
+        lib = self._lib
+        self.ptr = 0
+        self.length = 0
+        self._buf = None
+        self._lib = None
+        if ptr and length and lib is not None:
+            try:
+                lib.p12_shm_munmap(ptr, length)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _map_shared_shm(fd: int, total_bytes: int, lib=None):
+    import mmap as _mmap
+    if lib is not None and hasattr(lib, "p12_shm_mmap_aligned") and hasattr(lib, "p12_shm_munmap"):
+        ptr = lib.p12_shm_mmap_aligned(int(fd), int(total_bytes), 1)
+        if ptr:
+            return _AlignedShmRegion(int(ptr), int(total_bytes), lib)
+    return _mmap.mmap(fd, total_bytes, _mmap.MAP_SHARED, _mmap.PROT_READ | _mmap.PROT_WRITE)
+
+
+def _send_shm_fds(conn, fds: list) -> None:
+    import array
+    import socket
+    chunk = 64
+    for i in range(0, len(fds), chunk):
+        sub = fds[i : i + chunk]
+        conn.sendmsg([b"F"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", sub))])
+
+
+def _recv_shm_fds(sock, count: int) -> list:
+    import array
+    import socket
+    out = []
+    itemsize = array.array("i").itemsize
+    while len(out) < count:
+        need = min(64, count - len(out))
+        fds = array.array("i")
+        msg, ancdata, _, _ = sock.recvmsg(16, socket.CMSG_SPACE(need * itemsize))
+        if not msg and not ancdata:
+            raise RuntimeError(f"SCM_RIGHTS peer closed early ({len(out)}/{count} fds)")
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % itemsize)])
+        out.extend(fds.tolist())
+    return out
+
+
+def _sync_shm_write_py(kv_cache, lib=None) -> None:
+    role = int(getattr(kv_cache, "_yuzuri_shm_role", 0))
+    if role == 0:
+        return
+    hdr = getattr(kv_cache, "_yuzuri_shm_hdr", None)
+    seq_t = getattr(kv_cache, "_yuzuri_shm_seq", None)
+    if hdr is None or seq_t is None:
+        return
+    if lib is None:
+        lib = _load_qsa_span_lib()
+    if lib is None:
+        return
+    seq = int(seq_t[0].item()) + 1
+    seq_t[0] = seq
+    if role == 1:
+        lib.p12_shm_publish(hdr.data_ptr(), seq)
+    elif role == 2:
+        lib.p12_shm_wait(hdr.data_ptr(), seq)
+
+
+_P12_PREFILL_PACK_CACHE: dict = {}
+_P12_PREFILL_UNPACK_CACHE: dict = {}
+
+
+def _write_cpu_overflow_slots(kv_cache, cpu_kv, b_cpu, o_cpu, k_src, v_src, page_size: int, lib=None) -> None:
+    """Unified CPU overflow slot writer handling GPU-accelerated p12 compression and 2-rank shm."""
+    import torch
+    role = int(getattr(kv_cache, "_yuzuri_shm_role", 0))
+    if role == 2:
+        _sync_shm_write_py(kv_cache, lib)
+        return
+    if getattr(kv_cache, "_yuzuri_cpu_p12", False):
+        if lib is None:
+            lib = _load_qsa_span_lib()
+        b_i64 = b_cpu.to("cpu", dtype=torch.int64).contiguous()
+        o_i64 = o_cpu.to("cpu", dtype=torch.int64).contiguous()
+        n_tok = int(b_i64.numel())
+        edim = int(kv_cache._yuzuri_cpu_p12_elem_dim)
+        p12_tok_b = int(kv_cache._yuzuri_cpu_p12_tok_bytes)
+        is_bf16 = 1 if kv_cache.dtype == torch.bfloat16 else 0
+        if (
+            n_tok >= 16
+            and k_src.device.type == "cuda"
+            and v_src.device.type == "cuda"
+            and hasattr(lib, "p12_ovf_pack_tokens_cuda")
+            and hasattr(lib, "p12_ovf_scatter_packed_cpu")
+        ):
+            dev = k_src.device
+            k_g = k_src.to(dtype=kv_cache.dtype).contiguous()
+            v_g = v_src.to(dtype=kv_cache.dtype).contiguous()
+            need_rows = n_tok * 2
+            ckey = (dev.index or 0, p12_tok_b)
+            entry = _P12_PREFILL_PACK_CACHE.get(ckey)
+            if entry is None or entry[0].shape[0] < need_rows:
+                cap = max(need_rows, 4096)
+                entry = (
+                    torch.empty((cap, p12_tok_b), dtype=torch.uint8, device=dev),
+                    torch.empty((cap, p12_tok_b), dtype=torch.uint8, pin_memory=True),
+                )
+                _P12_PREFILL_PACK_CACHE[ckey] = entry
+            gpu_p12, pin_p12 = entry
+            st_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+            err = lib.p12_ovf_pack_tokens_cuda(
+                k_g.data_ptr(), v_g.data_ptr(), gpu_p12.data_ptr(),
+                n_tok, edim, p12_tok_b, is_bf16, st_ptr,
+            )
+            if err != 0:
+                raise RuntimeError(f"p12_ovf_pack_tokens_cuda failed with CUDA error {err}")
+            pin_view = pin_p12[:need_rows]
+            pin_view.copy_(gpu_p12[:need_rows], non_blocking=False)
+            lib.p12_ovf_scatter_packed_cpu(
+                pin_view.data_ptr(), cpu_kv.data_ptr(),
+                b_i64.data_ptr(), o_i64.data_ptr(),
+                n_tok, int(page_size), p12_tok_b,
+            )
+        else:
+            k_cpu = k_src.to("cpu", dtype=kv_cache.dtype).contiguous() if k_src.device.type != "cpu" else k_src.to(dtype=kv_cache.dtype).contiguous()
+            v_cpu = v_src.to("cpu", dtype=kv_cache.dtype).contiguous() if v_src.device.type != "cpu" else v_src.to(dtype=kv_cache.dtype).contiguous()
+            lib.p12_ovf_pack_slots_cpu(
+                k_cpu.data_ptr(),
+                v_cpu.data_ptr(),
+                cpu_kv.data_ptr(),
+                b_i64.data_ptr(),
+                o_i64.data_ptr(),
+                n_tok,
+                int(page_size),
+                edim,
+                p12_tok_b,
+                is_bf16,
+            )
+    else:
+        k_cpu = k_src.to("cpu", dtype=kv_cache.dtype).contiguous() if k_src.device.type != "cpu" else k_src.to(dtype=kv_cache.dtype).contiguous()
+        v_cpu = v_src.to("cpu", dtype=kv_cache.dtype).contiguous() if v_src.device.type != "cpu" else v_src.to(dtype=kv_cache.dtype).contiguous()
+        cpu_kv[b_cpu, 0, o_cpu] = k_cpu
+        cpu_kv[b_cpu, 1, o_cpu] = v_cpu
+    if role == 1:
+        _sync_shm_write_py(kv_cache, lib)
+
+
+def _read_cpu_overflow_blocks(kv_cache, cpu_kv, c_ids, dst_buf, page_size: int, lib=None) -> None:
+    """Unified CPU overflow block reader handling p12 decompression into CPU FP16/BF16 staging buffer."""
+    import torch
+    if getattr(kv_cache, "_yuzuri_cpu_p12", False):
+        if lib is None:
+            lib = _load_qsa_span_lib()
+        ids_i64 = c_ids.to("cpu", dtype=torch.int64).contiguous()
+        lib.p12_ovf_unpack_blocks_cpu(
+            cpu_kv.data_ptr(),
+            dst_buf.data_ptr(),
+            ids_i64.data_ptr(),
+            int(ids_i64.numel()),
+            int(page_size),
+            int(kv_cache._yuzuri_cpu_p12_elem_dim),
+            int(kv_cache._yuzuri_cpu_p12_tok_bytes),
+            1 if kv_cache.dtype == torch.bfloat16 else 0,
+        )
+    else:
+        torch.index_select(cpu_kv, 0, c_ids, out=dst_buf)
+
+
+def _stage_cpu_overflow_blocks_to_gpu(kv_cache, cpu_kv, c_ids, dst_gpu, pin_buf, page_size: int, lib=None) -> None:
+    """Double-buffered chunked p12 gather -> async H2D (-21.9% PCIe) -> GPU unpack into dst_gpu."""
+    import torch
+    n_c = int(c_ids.numel())
+    if n_c <= 0:
+        return
+    if not getattr(kv_cache, "_yuzuri_cpu_p12", False):
+        torch.index_select(cpu_kv, 0, c_ids, out=pin_buf[:n_c])
+        dst_gpu.copy_(pin_buf[:n_c], non_blocking=False)
+        return
+    if lib is None:
+        lib = _load_qsa_span_lib()
+    if lib is None or not hasattr(lib, "p12_ovf_unpack_blocks_cuda") or not hasattr(lib, "p12_ovf_gather_blocks_cpu"):
+        _read_cpu_overflow_blocks(kv_cache, cpu_kv, c_ids, pin_buf[:n_c], page_size, lib)
+        dst_gpu.copy_(pin_buf[:n_c], non_blocking=False)
+        return
+
+    dev = dst_gpu.device
+    edim = int(kv_cache._yuzuri_cpu_p12_elem_dim)
+    p12_tok_b = int(kv_cache._yuzuri_cpu_p12_tok_bytes)
+    p12_blk_b = 2 * int(page_size) * p12_tok_b
+    is_bf16 = 1 if kv_cache.dtype == torch.bfloat16 else 0
+    chunk_blks = 128  # 2 x 128 x 25.6 KiB = 6.4 MiB total GPU ring (2x fewer launches)
+    ckey = (dev.index or 0, p12_blk_b)
+    ring = _P12_PREFILL_UNPACK_CACHE.get(ckey)
+    if ring is None:
+        cbytes = chunk_blks * p12_blk_b
+        ring = (
+            [torch.empty((cbytes,), dtype=torch.uint8, pin_memory=True) for _ in range(2)],
+            [torch.empty((cbytes,), dtype=torch.uint8, device=dev) for _ in range(2)],
+            [torch.cuda.Event() for _ in range(2)],
+        )
+        _P12_PREFILL_UNPACK_CACHE[ckey] = ring
+    pins, gpus, evs = ring
+    ids_i64 = c_ids.to("cpu", dtype=torch.int64).contiguous()
+    stream = torch.cuda.current_stream(dev)
+    st_ptr = int(stream.cuda_stream)
+    slot = 0
+    for off in range(0, n_c, chunk_blks):
+        cnt = min(chunk_blks, n_c - off)
+        nbytes = cnt * p12_blk_b
+        evs[slot].synchronize()
+        lib.p12_ovf_gather_blocks_cpu(
+            cpu_kv.data_ptr(),
+            pins[slot].data_ptr(),
+            ids_i64.data_ptr() + off * 8,
+            cnt,
+            p12_blk_b,
+        )
+        gpus[slot][:nbytes].copy_(pins[slot][:nbytes], non_blocking=True)
+        err = lib.p12_ovf_unpack_blocks_cuda(
+            gpus[slot].data_ptr(),
+            dst_gpu[off].data_ptr(),
+            cnt,
+            int(page_size),
+            edim,
+            p12_tok_b,
+            is_bf16,
+            st_ptr,
+        )
+        if err != 0:
+            raise RuntimeError(f"p12_ovf_unpack_blocks_cuda failed with CUDA error {err}")
+        evs[slot].record(stream)
+        slot ^= 1
+
 def compute_split(num_blocks: int, total_bytes: int, overflow_bytes: int) -> tuple[int, int]:
     """Deterministically split num_blocks into (n_gpu, n_cpu) from total_bytes and overflow_bytes."""
     if overflow_bytes <= 0 or num_blocks <= 4 or total_bytes <= 0:
@@ -851,49 +1180,235 @@ def _hook_attn_utils_v2(m) -> None:
             _STATE["cpu_raw"] = {}
             _STATE["unified_raw"] = {}
             _STATE["layer_n_gpu"] = {}
+            _STATE["cpu_p12_meta"] = {}
+            _STATE["shm_meta"] = {}
 
             _span_cache_on = os.environ.get("YUZURI_1CAT_QSA_SPAN_CACHE", "1") != "0"
             _hot_spans_cfg = int(os.environ.get("YUZURI_1CAT_QSA_HOT_SPANS", "2304"))
             _layer_bs = {}
+            _layer_spec_info = {}
             _non_attn_layers = set()
             for _g in getattr(kv_cache_config, "kv_cache_groups", ()) or ():
                 _spec = getattr(_g, "kv_cache_spec", None)
                 _spec_name = type(_spec).__name__ if _spec is not None else ""
                 _is_non_attn = ("Mamba" in _spec_name or "Linear" in _spec_name or "SSM" in _spec_name)
                 _bs = int(getattr(_spec, "block_size", 0) or 0)
+                _sub_specs = getattr(_spec, "kv_cache_specs", None)
+                _kvh_top = int(getattr(_spec, "num_kv_heads", 0) or 0)
+                _hd_top = int(getattr(_spec, "head_size", 0) or 0)
+                _dt_top = getattr(_spec, "dtype", None)
                 for _ln in getattr(_g, "layer_names", ()) or ():
-                    if _is_non_attn or "linear_attn" in _ln or "mamba" in _ln:
+                    if _is_non_attn or "linear_attn" in _ln or "mamba" in _ln or ".ple" in _ln:
                         _non_attn_layers.add(_ln)
-                    elif _bs > 0:
-                        _layer_bs[_ln] = _bs
+                        continue
+                    _sub = _sub_specs.get(_ln) if isinstance(_sub_specs, dict) else None
+                    if _sub is None and isinstance(_sub_specs, dict) and _sub_specs:
+                        _sub = next(iter(_sub_specs.values()))
+                    _kvh = int(getattr(_sub, "num_kv_heads", 0) or 0) or _kvh_top
+                    _hd = int(getattr(_sub, "head_size", 0) or 0) or _hd_top
+                    _dt = getattr(_sub, "dtype", None) or _dt_top
+                    _bs_l = _bs or int(getattr(_sub, "block_size", 0) or 0)
+                    if _bs_l > 0:
+                        _layer_bs[_ln] = _bs_l
+                        if _kvh > 0 and _hd > 0 and _dt is not None:
+                            _layer_spec_info[_ln] = (_bs_l, _kvh * _hd, _dt)
             _slib_hp = _load_qsa_span_lib()
             _pin_ovf = _use_pinned_overflow(ob)
+            _p12_ok = _cpu_ovf_p12_enabled() and _slib_hp is not None and hasattr(_slib_hp, "p12_qsa_bridge_cuda_ext")
+            _tp_rank, _tp_size, _kv_rep, _pair_id, _is_leader, _cpu_grp, _src_rank = _get_tp_kv_sharing_info()
+            _want_shm = (
+                _cpu_ovf_shm_enabled()
+                and _kv_rep > 1
+                and _cpu_grp is not None
+                and _slib_hp is not None
+                and hasattr(_slib_hp, "p12_shm_publish")
+            )
+
+            _split_plans = []
+            _shm_pair_bytes = 0
+            for _ti, kv_cache_tensor in enumerate(split_tensors):
+                per_blk = kv_cache_tensor.size // num_blocks
+                gpu_size = per_blk * n_gpu
+                cpu_size = kv_cache_tensor.size - gpu_size
+                _is_qsa_kv = (
+                    keep_idx
+                    and _span_cache_on
+                    and per_blk > 0
+                    and any(
+                        (_ln not in _non_attn_layers and "linear_attn" not in _ln and "mamba" not in _ln and ".ple" not in _ln)
+                        for _ln in kv_cache_tensor.shared_by
+                    )
+                )
+                _bs0 = 32
+                _elem_dim = 0
+                _dt0 = None
+                if _is_qsa_kv:
+                    for _ln in kv_cache_tensor.shared_by:
+                        if _ln in _non_attn_layers or "linear_attn" in _ln or "mamba" in _ln or ".ple" in _ln:
+                            continue
+                        if _ln in _layer_bs:
+                            _bs0 = _layer_bs[_ln]
+                        if _ln in _layer_spec_info:
+                            _bs0, _elem_dim, _dt0 = _layer_spec_info[_ln]
+                            break
+                _tok_kv_raw = 2 * _elem_dim * 2 if _elem_dim > 0 else 0
+                _use_p12 = (
+                    _is_qsa_kv
+                    and _p12_ok
+                    and _elem_dim > 0
+                    and (_elem_dim % 16) == 0
+                    and _dt0 in (torch.float16, torch.bfloat16)
+                    and _tok_kv_raw > 0
+                    and (per_blk % _tok_kv_raw) == 0
+                )
+                _p12_tok_b = _p12_ovf_tok_bytes(_elem_dim) if _use_p12 else 0
+                _toks_per_vllm_blk = (per_blk // _tok_kv_raw) if _use_p12 else 0
+                _actual_cpu_size = (n_cpu * 2 * _toks_per_vllm_blk * _p12_tok_b) if _use_p12 else cpu_size
+                _use_shm = _want_shm and _is_qsa_kv
+                if _use_shm:
+                    _shm_pair_bytes += _actual_cpu_size + 64
+                _split_plans.append((kv_cache_tensor, per_blk, gpu_size, _actual_cpu_size, _is_qsa_kv, _bs0, _use_p12, _elem_dim, _p12_tok_b, _use_shm))
+
+            _n_pairs = max(1, _tp_size // max(1, _kv_rep))
+            _shm_force = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_SHM", "auto").strip().lower() in ("1", "true", "yes", "force")
+            if _want_shm and _shm_pair_bytes > 0:
+                _need_shm = _shm_pair_bytes * _n_pairs
+                _avail_shm = _shm_avail_bytes()
+                _need_priv = _shm_pair_bytes * _tp_size
+                _host_avail = _host_avail_bytes()
+                # If kernel tmpfs lacks 2 MiB THP (shmem_enabled=never), prefer private MADV_HUGEPAGE
+                # whenever private p12 fits safely with >= 10 GiB headroom (e.g. 512K), and auto-switch
+                # to 2-rank /dev/shm when private allocation would pressure RAM (e.g. 640K-1M).
+                _priv_fits = (
+                    (not _shm_force)
+                    and (not _shmem_has_thp())
+                    and _host_avail > 0
+                    and (_need_priv + (10 << 30)) < _host_avail
+                )
+                _use_memfd = hasattr(os, "memfd_create")
+                if _use_memfd:
+                    _shm_cap_ok = (_host_avail <= 0) or (_need_shm < int(_host_avail * 0.92))
+                else:
+                    _shm_cap_ok = (_avail_shm > 0) and (_need_shm < int(_avail_shm * 0.92))
+                if _priv_fits or (not _shm_cap_ok):
+                    _want_shm = False
+                    _split_plans = [(*row[:-1], False) for row in _split_plans]
+
+            _shm_paths = {}
+            _shm_mmaps = {}
+            _shm_use_aligned = (
+                _slib_hp is not None
+                and hasattr(_slib_hp, "p12_shm_mmap_aligned")
+                and hasattr(_slib_hp, "p12_shm_munmap")
+            )
+            if _want_shm and _shm_pair_bytes > 0:
+                import socket as _socket
+                import time as _time
+                import torch.distributed as _dist
+                _tok_box = [f"{os.getpid()}_{_time.time_ns()}" if _tp_rank == 0 else ""]
+                _dist.broadcast_object_list(_tok_box, src=_src_rank, group=_cpu_grp)
+                _tok = _tok_box[0]
+                _align_2m = (2 << 20)
+                _shm_rows = [
+                    (_ti, (((row[3] + 64) + _align_2m - 1) & ~(_align_2m - 1)) if _shm_use_aligned else (row[3] + 64))
+                    for _ti, row in enumerate(_split_plans)
+                    if row[-1]
+                ]
+                _use_memfd_now = hasattr(os, "memfd_create") and hasattr(_socket, "AF_UNIX")
+                if _use_memfd_now:
+                    # Kernel-internal shm_mnt (memfd_create) obeys shmem_enabled=[advise] directly
+                    # for 100% 2 MiB PMD mapping, bypasses /dev/shm mount options/quotas, and never
+                    # leaves files behind on crash.
+                    _sock_addr = chr(0) + f"yuzuri_kv_{_tok}_p{_pair_id}"
+                    _srv = None
+                    _open_fds = []
+                    if _is_leader:
+                        _srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                        _srv.settimeout(60.0)
+                        _srv.bind(_sock_addr)
+                        _srv.listen(max(1, _kv_rep - 1))
+                        for _ti, _map_b in _shm_rows:
+                            _fd = os.memfd_create(f"yuzuri_kv_p{_pair_id}_t{_ti}", 0)
+                            os.ftruncate(_fd, _map_b)
+                            _shm_mmaps[_ti] = _map_shared_shm(_fd, _map_b, _slib_hp)
+                            _open_fds.append(_fd)
+                    _dist.barrier(group=_cpu_grp)
+                    if _is_leader:
+                        try:
+                            for _ in range(max(0, _kv_rep - 1)):
+                                _conn, _ = _srv.accept()
+                                try:
+                                    _conn.settimeout(60.0)
+                                    _send_shm_fds(_conn, _open_fds)
+                                    _conn.recv(1)
+                                finally:
+                                    _conn.close()
+                        finally:
+                            _srv.close()
+                            for _fd in _open_fds:
+                                try:
+                                    os.close(_fd)
+                                except OSError:
+                                    pass
+                    else:
+                        _cli = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                        _cli.settimeout(60.0)
+                        try:
+                            _cli.connect(_sock_addr)
+                            _rfds = _recv_shm_fds(_cli, len(_shm_rows))
+                            _cli.sendall(b"A")
+                        finally:
+                            _cli.close()
+                        for (_ti, _map_b), _fd in zip(_shm_rows, _rfds):
+                            try:
+                                _shm_mmaps[_ti] = _map_shared_shm(_fd, _map_b, _slib_hp)
+                            finally:
+                                os.close(_fd)
+                    _dist.barrier(group=_cpu_grp)
+                else:
+                    if _is_leader:
+                        for _ti, _map_b in _shm_rows:
+                            _sp = f"/dev/shm/yuzuri_kv_{_tok}_p{_pair_id}_t{_ti}"
+                            _fd = os.open(_sp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                            try:
+                                os.ftruncate(_fd, _map_b)
+                                _mm = _map_shared_shm(_fd, _map_b, _slib_hp)
+                            finally:
+                                os.close(_fd)
+                            _shm_paths[_ti] = _sp
+                            _shm_mmaps[_ti] = _mm
+                    _dist.barrier(group=_cpu_grp)
+                    if not _is_leader:
+                        for _ti, _map_b in _shm_rows:
+                            _sp = f"/dev/shm/yuzuri_kv_{_tok}_p{_pair_id}_t{_ti}"
+                            _fd = os.open(_sp, os.O_RDWR)
+                            try:
+                                _mm = _map_shared_shm(_fd, _map_b, _slib_hp)
+                            finally:
+                                os.close(_fd)
+                            _shm_mmaps[_ti] = _mm
+                    _dist.barrier(group=_cpu_grp)
+                    if _is_leader:
+                        for _sp in _shm_paths.values():
+                            try:
+                                os.unlink(_sp)
+                            except OSError:
+                                pass
+                _STATE.setdefault("_shm_keepalive", []).extend(_shm_mmaps.values())
 
             kv_cache_raw_tensors = m.allocate_host_kv_cache_pool(kv_cache_config, device)
             for kv_cache_tensor in keep_gpu_tensors:
                 gpu_t = torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=device)
                 for layer_name in kv_cache_tensor.shared_by:
                     kv_cache_raw_tensors[layer_name] = gpu_t
-            for kv_cache_tensor in split_tensors:
-                per_blk = kv_cache_tensor.size // num_blocks
-                gpu_size = per_blk * n_gpu
-                cpu_size = kv_cache_tensor.size - gpu_size
+
+            _phys_cpu_bytes = 0
+            _any_p12 = False
+            _any_shm = False
+            _any_shm_2m = False
+            for _ti, (kv_cache_tensor, per_blk, gpu_size, _actual_cpu_size, _is_qsa_kv, _bs0, _use_p12, _elem_dim, _p12_tok_b, _use_shm) in enumerate(_split_plans):
                 hot_vllm = 0
-                _is_qsa_kv = (
-                    keep_idx
-                    and _span_cache_on
-                    and per_blk > 0
-                    and any(
-                        (_ln not in _non_attn_layers and "linear_attn" not in _ln and "mamba" not in _ln)
-                        for _ln in kv_cache_tensor.shared_by
-                    )
-                )
                 if _is_qsa_kv:
-                    _bs0 = 32
-                    for _ln in kv_cache_tensor.shared_by:
-                        if _ln in _layer_bs:
-                            _bs0 = _layer_bs[_ln]
-                            break
                     _max_hb = max(1, (10 << 20) // per_blk)
                     hot_vllm = max(1, min(_max_hb, (_hot_spans_cfg * 4 + _bs0 - 1) // _bs0))
                 if hot_vllm > 0:
@@ -902,21 +1417,60 @@ def _hook_attn_utils_v2(m) -> None:
                 else:
                     backing = None
                     gpu_t = torch.zeros(gpu_size, dtype=torch.int8, device=device)
-                cpu_t = _alloc_cpu_overflow(cpu_size, _pin_ovf)
-                if not _pin_ovf and _slib_hp is not None and hasattr(_slib_hp, "p12_qsa_advise_hugepage"):
-                    _slib_hp.p12_qsa_advise_hugepage(cpu_t.data_ptr(), cpu_size)
+                hdr_t = None
+                if _use_shm and _ti in _shm_mmaps:
+                    _mm_obj = _shm_mmaps[_ti]
+                    if isinstance(_mm_obj, _AlignedShmRegion):
+                        _full_shm = _mm_obj.as_int8_tensor()
+                    else:
+                        _full_shm = torch.frombuffer(_mm_obj, dtype=torch.int8)
+                        if _slib_hp is not None and hasattr(_slib_hp, "p12_qsa_advise_hugepage"):
+                            _slib_hp.p12_qsa_advise_hugepage(_full_shm.data_ptr(), _actual_cpu_size + 64)
+                    hdr_t = _full_shm[:64]
+                    cpu_t = _full_shm[64 : 64 + _actual_cpu_size]
+                    cpu_t._yuzuri_shm_owner = _mm_obj
+                    hdr_t._yuzuri_shm_owner = _mm_obj
+                    _any_shm = True
+                    if (_full_shm.data_ptr() & ((2 << 20) - 1)) == 0:
+                        _any_shm_2m = True
+                    if _is_leader:
+                        _phys_cpu_bytes += _actual_cpu_size
+                else:
+                    cpu_t = _alloc_cpu_overflow(_actual_cpu_size, _pin_ovf)
+                    if not _pin_ovf and _slib_hp is not None and hasattr(_slib_hp, "p12_qsa_advise_hugepage"):
+                        _slib_hp.p12_qsa_advise_hugepage(cpu_t.data_ptr(), _actual_cpu_size)
+                    _phys_cpu_bytes += _actual_cpu_size
+                if _use_p12:
+                    _any_p12 = True
                 for layer_name in kv_cache_tensor.shared_by:
                     kv_cache_raw_tensors[layer_name] = gpu_t
-                    _STATE["cpu_raw"][layer_name] = cpu_t
-                    if backing is not None:
-                        _STATE["unified_raw"][layer_name] = (backing, hot_vllm)
+                    _is_non_attn_ln = (
+                        layer_name in _non_attn_layers
+                        or "linear_attn" in layer_name
+                        or "mamba" in layer_name
+                        or ".ple" in layer_name
+                    )
+                    if not _is_non_attn_ln:
+                        _STATE["cpu_raw"][layer_name] = cpu_t
+                        if backing is not None:
+                            _STATE["unified_raw"][layer_name] = (backing, hot_vllm)
+                        if _use_p12:
+                            _STATE["cpu_p12_meta"][layer_name] = (_elem_dim, _p12_tok_b)
+                        if hdr_t is not None:
+                            _STATE["shm_meta"][layer_name] = (hdr_t, 1 if _is_leader else 2)
 
             gpu_gib = (keep_gpu_bytes + sum(t.size // num_blocks * n_gpu for t in split_tensors)) / (1 << 30)
-            cpu_gib = sum(t.size - (t.size // num_blocks * n_gpu) for t in split_tensors) / (1 << 30)
+            cpu_gib = _phys_cpu_bytes / (1 << 30)
+            _extra_tag = ""
+            if _any_p12:
+                _extra_tag += ", p12=1"
+            if _any_shm:
+                _a2m_s = ",2M" if _any_shm_2m else ""
+                _extra_tag += f", shm_rep={_kv_rep}({'leader' if _is_leader else 'follower'}{_a2m_s})"
             print(
                 f"[yuzuri-1cat] allocated 2-tier KV (v2) on {device}: GPU={n_gpu} blocks "
                 f"({gpu_gib:.2f} GiB, indexer_gpu={keep_gpu_bytes/(1<<30):.2f} GiB) + "
-                f"CPU_pinned={n_cpu} blocks ({cpu_gib:.2f} GiB)",
+                f"CPU_overflow={n_cpu} blocks ({cpu_gib:.2f} GiB phys{_extra_tag})",
                 flush=True,
             )
             return kv_cache_raw_tensors
@@ -948,18 +1502,32 @@ def _hook_attn_utils_v2(m) -> None:
                 n_gpu_k = n_gpu * ratio
                 n_cpu_k = n_cpu * ratio
                 _STATE["n_gpu_kernel"] = max(_STATE.get("n_gpu_kernel", 0), n_gpu_k)
-                cpu_shape = list(gpu_t.shape)
-                cpu_shape[blk_dim] = n_cpu_k
-                cpu_shape = tuple(cpu_shape)
-                cpu_typed = cpu_raw.view(gpu_t.dtype)
-                if gpu_t.is_contiguous():
-                    cpu_view = cpu_typed.view(cpu_shape)
+                _p12_info = (_STATE.get("cpu_p12_meta") or {}).get(layer_name)
+                if _p12_info is not None and blk_dim == 0 and gpu_t.is_contiguous() and gpu_t.ndim >= 3:
+                    _p12_edim, _p12_tok_b = _p12_info
+                    cpu_view = cpu_raw.view(torch.uint8).view(n_cpu_k, 2, int(gpu_t.shape[2]), _p12_tok_b)
+                    gpu_t._yuzuri_cpu_p12 = True
+                    gpu_t._yuzuri_cpu_p12_elem_dim = _p12_edim
+                    gpu_t._yuzuri_cpu_p12_tok_bytes = _p12_tok_b
                 else:
-                    cpu_view = torch.as_strided(
-                        cpu_typed, size=cpu_shape, stride=gpu_t.stride()
-                    )
+                    cpu_shape = list(gpu_t.shape)
+                    cpu_shape[blk_dim] = n_cpu_k
+                    cpu_shape = tuple(cpu_shape)
+                    cpu_typed = cpu_raw.view(gpu_t.dtype)
+                    if gpu_t.is_contiguous():
+                        cpu_view = cpu_typed.view(cpu_shape)
+                    else:
+                        cpu_view = torch.as_strided(
+                            cpu_typed, size=cpu_shape, stride=gpu_t.stride()
+                        )
                 gpu_t._yuzuri_cpu_overflow = cpu_view
                 gpu_t._yuzuri_n_gpu = n_gpu_k
+                _shm_info = (_STATE.get("shm_meta") or {}).get(layer_name)
+                if _shm_info is not None:
+                    _hdr_t, _shm_role = _shm_info
+                    gpu_t._yuzuri_shm_hdr = _hdr_t
+                    gpu_t._yuzuri_shm_role = _shm_role
+                    gpu_t._yuzuri_shm_seq = torch.zeros(1, dtype=torch.int64)
                 _STATE.setdefault("layer_n_gpu", {})[layer_name] = n_gpu_k
                 _uni_entry = (_STATE.get("unified_raw") or {}).get(layer_name)
                 if _uni_entry is not None and blk_dim == 0 and gpu_t.is_contiguous():
@@ -1258,6 +1826,77 @@ def _load_qsa_span_lib():
         if hasattr(lib, "p12_qsa_bridge_cuda_direct"):
             lib.p12_qsa_bridge_cuda_direct.argtypes = lib.p12_qsa_bridge_cuda.argtypes
             lib.p12_qsa_bridge_cuda_direct.restype = c_i
+        c_u64 = ctypes.c_uint64
+        if hasattr(lib, "p12_shm_publish"):
+            lib.p12_shm_publish.argtypes = [c_vp, c_u64]
+            lib.p12_shm_publish.restype = None
+        if hasattr(lib, "p12_shm_wait"):
+            lib.p12_shm_wait.argtypes = [c_vp, c_u64]
+            lib.p12_shm_wait.restype = None
+        if hasattr(lib, "p12_shm_mmap_aligned"):
+            lib.p12_shm_mmap_aligned.argtypes = [c_i, c_sz, c_i]
+            lib.p12_shm_mmap_aligned.restype = c_vp
+        if hasattr(lib, "p12_shm_munmap"):
+            lib.p12_shm_munmap.argtypes = [c_vp, c_sz]
+            lib.p12_shm_munmap.restype = None
+        if hasattr(lib, "p12_ovf_pack_slots_cpu"):
+            lib.p12_ovf_pack_slots_cpu.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_i,
+            ]
+            lib.p12_ovf_pack_slots_cpu.restype = None
+        if hasattr(lib, "p12_ovf_unpack_blocks_cpu"):
+            lib.p12_ovf_unpack_blocks_cpu.argtypes = [
+                c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_i,
+            ]
+            lib.p12_ovf_unpack_blocks_cpu.restype = None
+        if hasattr(lib, "p12_ovf_gather_blocks_cpu"):
+            lib.p12_ovf_gather_blocks_cpu.argtypes = [c_vp, c_vp, c_vp, c_i, c_sz]
+            lib.p12_ovf_gather_blocks_cpu.restype = None
+        if hasattr(lib, "p12_ovf_scatter_packed_cpu"):
+            lib.p12_ovf_scatter_packed_cpu.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i]
+            lib.p12_ovf_scatter_packed_cpu.restype = None
+        if hasattr(lib, "p12_ovf_pack_tokens_cuda"):
+            lib.p12_ovf_pack_tokens_cuda.argtypes = [c_vp, c_vp, c_vp, c_i, c_i, c_i, c_i, c_vp]
+            lib.p12_ovf_pack_tokens_cuda.restype = c_i
+        if hasattr(lib, "p12_ovf_unpack_blocks_cuda"):
+            lib.p12_ovf_unpack_blocks_cuda.argtypes = [c_vp, c_vp, c_i, c_i, c_i, c_i, c_i, c_vp]
+            lib.p12_ovf_unpack_blocks_cuda.restype = c_i
+        if hasattr(lib, "p12_qsa_span_update_p12_cuda"):
+            lib.p12_qsa_span_update_p12_cuda.argtypes = [
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_i, c_i, c_i, c_i, c_i, c_i,
+                c_sz, c_sz, c_sz, c_sz, c_sz, c_vp,
+            ]
+            lib.p12_qsa_span_update_p12_cuda.restype = c_i
+        if hasattr(lib, "p12_qsa_decode_step_bt_ext"):
+            lib.p12_qsa_decode_step_bt_ext.argtypes = [
+                c_vp, c_vp, c_vp, c_i,
+                c_vp, c_i, c_i,
+                c_vp, c_i, c_i, c_i, c_vp,
+                c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i,
+                c_vp, c_vp, c_vp, c_u32, c_vp,
+                c_vp, c_sz, c_sz, c_sz, c_sz, c_sz,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_i, c_i, c_i, c_vp, c_i, c_vp,
+            ]
+            lib.p12_qsa_decode_step_bt_ext.restype = c_i
+        if hasattr(lib, "p12_qsa_bridge_cuda_ext"):
+            lib.p12_qsa_bridge_cuda_ext.argtypes = [
+                c_vp, c_vp, c_vp, c_i,
+                c_vp, c_i, c_i, c_vp,
+                c_vp, c_i, c_i, c_i,
+                c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i,
+                c_vp, c_vp, c_vp, c_u32, c_vp,
+                c_vp, c_vp, c_vp,
+                c_sz, c_sz, c_sz, c_sz,
+                c_sz, c_sz, c_sz, c_sz,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_vp, c_vp,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_vp,
+                c_i, c_i, c_i, c_vp, c_i, c_vp,
+            ]
+            lib.p12_qsa_bridge_cuda_ext.restype = c_i
         _QSA_SPAN_LIB = lib
     except Exception as exc:
         logger.warning("Failed to load QSA span hot-cache helpers: %s", exc)
@@ -1472,6 +2111,12 @@ class _QsaSpanHotCache:
     def step(self, gpu_kv, cpu_kv, bt, t2r_s, idx_s, lib):
         """Update GPU hot cache for sparse decode and return (compact_idx_2d, hot_bt) or None on fallback."""
         import torch
+        if getattr(gpu_kv, "_yuzuri_cpu_p12", False) or getattr(gpu_kv, "_yuzuri_shm_role", 0) != 0:
+            bt_cpu = bt.to("cpu", dtype=torch.int32).contiguous()
+            return self.decode_step_fused(
+                gpu_kv, cpu_kv, bt_cpu, int(bt_cpu.shape[0]), int(bt_cpu.shape[1]),
+                t2r_s, idx_s, None, None, None, lib,
+            )
 
         n_q, k_w = int(idx_s.shape[0]), int(idx_s.shape[1])
         n_elems = n_q * k_w
@@ -1636,57 +2281,129 @@ class _QsaSpanHotCache:
             bt_stride = int(bt_cpu.shape[1])
             bt_ptr = int(bt_cpu.ctypes.data) if hasattr(bt_cpu, "ctypes") else int(bt_cpu.data_ptr())
             stream_ptr = int(torch.cuda.current_stream(self.dev).cuda_stream)
-            _br_fn = lib.p12_qsa_bridge_cuda_direct if (self.unified and hasattr(lib, 'p12_qsa_bridge_cuda_direct')) else lib.p12_qsa_bridge_cuda
-            rc = _br_fn(
-                wr_slots_gpu.data_ptr() if n_wr > 0 else 0,
-                wr_k_gpu.data_ptr() if n_wr > 0 else 0,
-                wr_v_gpu.data_ptr() if n_wr > 0 else 0,
-                n_wr,
-                idx_s.data_ptr(),
-                n_q,
-                k_w,
-                t2r_s.data_ptr() if (bt_rows > 1 and t2r_s is not None) else 0,
-                bt_ptr,
-                bt_rows,
-                bt_cols,
-                bt_stride,
-                self.page_size,
-                self.span_size,
-                self.spans_per_block,
-                self.n_gpu,
-                self.n_cpu,
-                self.n_gpu_spans,
-                self.max_pspans,
-                self.n_slots,
-                self._p_p2s,
-                self._p_s2p,
-                self._p_stamp,
-                self.step_id,
-                self._p_hand,
-                gpu_kv.data_ptr(),
-                cpu_kv.data_ptr(),
-                self._p_hot,
-                self.blk_bytes,
-                self.kv_plane_bytes,
-                self.span_bytes,
-                self.tok_bytes,
-                pin["wr_slots"].data_ptr(),
-                pin["wr_k"].data_ptr(),
-                pin["wr_v"].data_ptr(),
-                pin["idx_in"].data_ptr(),
-                pin["t2r_in"].data_ptr(),
-                pin["kv_out"].data_ptr(),
-                pin["meta_out"].data_ptr(),
-                gpu_st["stage_kv"].data_ptr(),
-                gpu_st["meta"].data_ptr(),
-                self._p_ptmp,
-                self._p_smiss,
-                self._p_scmiss,
-                self._p_sgsrc,
-                self._p_sgdst,
-                self._p_outc,
-                stream_ptr,
-            )
+            _cpu_p12 = bool(getattr(gpu_kv, "_yuzuri_cpu_p12", False))
+            _shm_role = int(getattr(gpu_kv, "_yuzuri_shm_role", 0))
+            if (_cpu_p12 or _shm_role != 0) and hasattr(lib, "p12_qsa_bridge_cuda_ext"):
+                _p12_edim = int(getattr(gpu_kv, "_yuzuri_cpu_p12_elem_dim", 0)) if _cpu_p12 else 0
+                _c_tok = int(getattr(gpu_kv, "_yuzuri_cpu_p12_tok_bytes", self.tok_bytes)) if _cpu_p12 else self.tok_bytes
+                _c_spn = self.span_size * _c_tok
+                _c_pln = self.page_size * _c_tok
+                _c_blk = _c_pln * 2
+                _is_bf16 = 1 if gpu_kv.dtype == torch.bfloat16 else 0
+                _shm_hdr = getattr(gpu_kv, "_yuzuri_shm_hdr", None)
+                _shm_seq = getattr(gpu_kv, "_yuzuri_shm_seq", None)
+                rc = lib.p12_qsa_bridge_cuda_ext(
+                    wr_slots_gpu.data_ptr() if n_wr > 0 else 0,
+                    wr_k_gpu.data_ptr() if n_wr > 0 else 0,
+                    wr_v_gpu.data_ptr() if n_wr > 0 else 0,
+                    n_wr,
+                    idx_s.data_ptr(),
+                    n_q,
+                    k_w,
+                    t2r_s.data_ptr() if (bt_rows > 1 and t2r_s is not None) else 0,
+                    bt_ptr,
+                    bt_rows,
+                    bt_cols,
+                    bt_stride,
+                    self.page_size,
+                    self.span_size,
+                    self.spans_per_block,
+                    self.n_gpu,
+                    self.n_cpu,
+                    self.n_gpu_spans,
+                    self.max_pspans,
+                    self.n_slots,
+                    self._p_p2s,
+                    self._p_s2p,
+                    self._p_stamp,
+                    self.step_id,
+                    self._p_hand,
+                    gpu_kv.data_ptr(),
+                    cpu_kv.data_ptr(),
+                    self._p_hot,
+                    self.blk_bytes,
+                    self.kv_plane_bytes,
+                    self.span_bytes,
+                    self.tok_bytes,
+                    _c_blk,
+                    _c_pln,
+                    _c_spn,
+                    _c_tok,
+                    pin["wr_slots"].data_ptr(),
+                    pin["wr_k"].data_ptr(),
+                    pin["wr_v"].data_ptr(),
+                    pin["idx_in"].data_ptr(),
+                    pin["t2r_in"].data_ptr(),
+                    pin["kv_out"].data_ptr(),
+                    pin["meta_out"].data_ptr(),
+                    gpu_st["stage_kv"].data_ptr(),
+                    gpu_st["meta"].data_ptr(),
+                    self._p_ptmp,
+                    self._p_smiss,
+                    self._p_scmiss,
+                    self._p_sgsrc,
+                    self._p_sgdst,
+                    self._p_outc,
+                    stream_ptr,
+                    1 if self.unified else 0,
+                    _p12_edim,
+                    _is_bf16,
+                    _shm_hdr.data_ptr() if _shm_hdr is not None else 0,
+                    _shm_role,
+                    _shm_seq.data_ptr() if _shm_seq is not None else 0,
+                )
+            else:
+                _br_fn = lib.p12_qsa_bridge_cuda_direct if (self.unified and hasattr(lib, 'p12_qsa_bridge_cuda_direct')) else lib.p12_qsa_bridge_cuda
+                rc = _br_fn(
+                    wr_slots_gpu.data_ptr() if n_wr > 0 else 0,
+                    wr_k_gpu.data_ptr() if n_wr > 0 else 0,
+                    wr_v_gpu.data_ptr() if n_wr > 0 else 0,
+                    n_wr,
+                    idx_s.data_ptr(),
+                    n_q,
+                    k_w,
+                    t2r_s.data_ptr() if (bt_rows > 1 and t2r_s is not None) else 0,
+                    bt_ptr,
+                    bt_rows,
+                    bt_cols,
+                    bt_stride,
+                    self.page_size,
+                    self.span_size,
+                    self.spans_per_block,
+                    self.n_gpu,
+                    self.n_cpu,
+                    self.n_gpu_spans,
+                    self.max_pspans,
+                    self.n_slots,
+                    self._p_p2s,
+                    self._p_s2p,
+                    self._p_stamp,
+                    self.step_id,
+                    self._p_hand,
+                    gpu_kv.data_ptr(),
+                    cpu_kv.data_ptr(),
+                    self._p_hot,
+                    self.blk_bytes,
+                    self.kv_plane_bytes,
+                    self.span_bytes,
+                    self.tok_bytes,
+                    pin["wr_slots"].data_ptr(),
+                    pin["wr_k"].data_ptr(),
+                    pin["wr_v"].data_ptr(),
+                    pin["idx_in"].data_ptr(),
+                    pin["t2r_in"].data_ptr(),
+                    pin["kv_out"].data_ptr(),
+                    pin["meta_out"].data_ptr(),
+                    gpu_st["stage_kv"].data_ptr(),
+                    gpu_st["meta"].data_ptr(),
+                    self._p_ptmp,
+                    self._p_smiss,
+                    self._p_scmiss,
+                    self._p_sgsrc,
+                    self._p_sgdst,
+                    self._p_outc,
+                    stream_ptr,
+                )
             if rc != 0:
                 if rc == -1:
                     return None
@@ -1730,47 +2447,106 @@ class _QsaSpanHotCache:
 
         bt_stride = int(bt_cpu.shape[1])
         bt_ptr = int(bt_cpu.ctypes.data) if hasattr(bt_cpu, "ctypes") else int(bt_cpu.data_ptr())
-        _bt_fn = lib.p12_qsa_decode_step_bt_direct if (self.unified and hasattr(lib, 'p12_qsa_decode_step_bt_direct')) else lib.p12_qsa_decode_step_bt
-        rc = _bt_fn(
-            pin["wr_slots"].data_ptr() if n_wr > 0 else 0,
-            pin["wr_k"].data_ptr() if n_wr > 0 else 0,
-            pin["wr_v"].data_ptr() if n_wr > 0 else 0,
-            n_wr,
-            idx_cpu.data_ptr(),
-            n_q,
-            k_w,
-            bt_ptr,
-            bt_rows,
-            bt_cols,
-            bt_stride,
-            t2r_ptr,
-            self.page_size,
-            self.span_size,
-            self.spans_per_block,
-            self.n_gpu,
-            self.n_cpu,
-            self.n_gpu_spans,
-            self.max_pspans,
-            self.n_slots,
-            self.pspan_to_slot.data_ptr(),
-            self.slot_to_pspan.data_ptr(),
-            self.slot_stamp.data_ptr(),
-            self.step_id,
-            self.clock_hand.data_ptr(),
-            cpu_kv.data_ptr(),
-            self.blk_bytes,
-            self.kv_plane_bytes,
-            self.span_bytes,
-            self.tok_bytes,
-            pin["kv_out"].data_ptr(),
-            pin["meta_out"].data_ptr(),
-            self.pspan_tmp.data_ptr(),
-            self.scratch_miss.data_ptr(),
-            self.scratch_cpu_miss.data_ptr(),
-            self.scratch_gpu_src.data_ptr(),
-            self.scratch_gpu_dst.data_ptr(),
-            self.out_counts.data_ptr(),
-        )
+        _cpu_p12 = bool(getattr(gpu_kv, "_yuzuri_cpu_p12", False))
+        _shm_role = int(getattr(gpu_kv, "_yuzuri_shm_role", 0))
+        _p12_edim = int(getattr(gpu_kv, "_yuzuri_cpu_p12_elem_dim", 0)) if _cpu_p12 else 0
+        _c_tok = int(getattr(gpu_kv, "_yuzuri_cpu_p12_tok_bytes", self.tok_bytes)) if _cpu_p12 else self.tok_bytes
+        _c_spn = self.span_size * _c_tok
+        _c_pln = self.page_size * _c_tok
+        _c_blk = _c_pln * 2
+        _is_bf16 = 1 if gpu_kv.dtype == torch.bfloat16 else 0
+        if (_cpu_p12 or _shm_role != 0) and hasattr(lib, "p12_qsa_decode_step_bt_ext"):
+            _shm_hdr = getattr(gpu_kv, "_yuzuri_shm_hdr", None)
+            _shm_seq = getattr(gpu_kv, "_yuzuri_shm_seq", None)
+            rc = lib.p12_qsa_decode_step_bt_ext(
+                pin["wr_slots"].data_ptr() if n_wr > 0 else 0,
+                pin["wr_k"].data_ptr() if (n_wr > 0 and _shm_role != 2) else 0,
+                pin["wr_v"].data_ptr() if (n_wr > 0 and _shm_role != 2) else 0,
+                n_wr,
+                idx_cpu.data_ptr(),
+                n_q,
+                k_w,
+                bt_ptr,
+                bt_rows,
+                bt_cols,
+                bt_stride,
+                t2r_ptr,
+                self.page_size,
+                self.span_size,
+                self.spans_per_block,
+                self.n_gpu,
+                self.n_cpu,
+                self.n_gpu_spans,
+                self.max_pspans,
+                self.n_slots,
+                self.pspan_to_slot.data_ptr(),
+                self.slot_to_pspan.data_ptr(),
+                self.slot_stamp.data_ptr(),
+                self.step_id,
+                self.clock_hand.data_ptr(),
+                cpu_kv.data_ptr(),
+                _c_blk,
+                _c_pln,
+                _c_spn,
+                _c_tok,
+                self.tok_bytes,
+                pin["kv_out"].data_ptr(),
+                pin["meta_out"].data_ptr(),
+                self.pspan_tmp.data_ptr(),
+                self.scratch_miss.data_ptr(),
+                self.scratch_cpu_miss.data_ptr(),
+                self.scratch_gpu_src.data_ptr(),
+                self.scratch_gpu_dst.data_ptr(),
+                self.out_counts.data_ptr(),
+                1 if self.unified else 0,
+                _p12_edim,
+                _is_bf16,
+                _shm_hdr.data_ptr() if _shm_hdr is not None else 0,
+                _shm_role,
+                _shm_seq.data_ptr() if _shm_seq is not None else 0,
+            )
+        else:
+            _bt_fn = lib.p12_qsa_decode_step_bt_direct if (self.unified and hasattr(lib, 'p12_qsa_decode_step_bt_direct')) else lib.p12_qsa_decode_step_bt
+            rc = _bt_fn(
+                pin["wr_slots"].data_ptr() if n_wr > 0 else 0,
+                pin["wr_k"].data_ptr() if n_wr > 0 else 0,
+                pin["wr_v"].data_ptr() if n_wr > 0 else 0,
+                n_wr,
+                idx_cpu.data_ptr(),
+                n_q,
+                k_w,
+                bt_ptr,
+                bt_rows,
+                bt_cols,
+                bt_stride,
+                t2r_ptr,
+                self.page_size,
+                self.span_size,
+                self.spans_per_block,
+                self.n_gpu,
+                self.n_cpu,
+                self.n_gpu_spans,
+                self.max_pspans,
+                self.n_slots,
+                self.pspan_to_slot.data_ptr(),
+                self.slot_to_pspan.data_ptr(),
+                self.slot_stamp.data_ptr(),
+                self.step_id,
+                self.clock_hand.data_ptr(),
+                cpu_kv.data_ptr(),
+                self.blk_bytes,
+                self.kv_plane_bytes,
+                self.span_bytes,
+                self.tok_bytes,
+                pin["kv_out"].data_ptr(),
+                pin["meta_out"].data_ptr(),
+                self.pspan_tmp.data_ptr(),
+                self.scratch_miss.data_ptr(),
+                self.scratch_cpu_miss.data_ptr(),
+                self.scratch_gpu_src.data_ptr(),
+                self.scratch_gpu_dst.data_ptr(),
+                self.out_counts.data_ptr(),
+            )
         if rc != 0:
             return None
 
@@ -1785,30 +2561,60 @@ class _QsaSpanHotCache:
         meta_gpu = gpu_st["meta"]
         meta_gpu[:meta_len].copy_(pin["meta_out"][:meta_len], non_blocking=True)
         if n_cpu_miss > 0:
-            gpu_st["stage_kv"][:n_cpu_miss].copy_(pin["kv_out"][:n_cpu_miss], non_blocking=True)
+            if _cpu_p12:
+                _nb = n_cpu_miss * (_c_spn << 1)
+                gpu_st["stage_kv"].view(torch.uint8).reshape(-1)[:_nb].copy_(
+                    pin["kv_out"].view(torch.uint8).reshape(-1)[:_nb], non_blocking=True
+                )
+            else:
+                gpu_st["stage_kv"][:n_cpu_miss].copy_(pin["kv_out"][:n_cpu_miss], non_blocking=True)
 
         if n_cpu_miss > 0 or n_gpu_miss > 0:
             base_ptr = int(meta_gpu.data_ptr())
             cpu_dst_ptr = base_ptr + n_elems * 4
             gpu_src_ptr = base_ptr + (n_elems + n_cpu_miss) * 4
             gpu_dst_ptr = base_ptr + (n_elems + n_cpu_miss + n_gpu_miss) * 4
-            err = lib.p12_qsa_span_update_cuda(
-                gpu_st["stage_kv"].data_ptr(),
-                gpu_kv.data_ptr(),
-                self.hot_kv.data_ptr(),
-                cpu_dst_ptr,
-                gpu_src_ptr,
-                gpu_dst_ptr,
-                n_cpu_miss,
-                n_gpu_miss,
-                self.spans_per_block,
-                self.blk_bytes,
-                self.kv_plane_bytes,
-                self.span_bytes,
-                stream_ptr,
-            )
-            if err != 0:
-                raise RuntimeError(f"p12_qsa_span_update_cuda failed with CUDA error {err}")
+            if _cpu_p12:
+                err = lib.p12_qsa_span_update_p12_cuda(
+                    gpu_st["stage_kv"].data_ptr(),
+                    gpu_kv.data_ptr(),
+                    self.hot_kv.data_ptr(),
+                    cpu_dst_ptr,
+                    gpu_src_ptr,
+                    gpu_dst_ptr,
+                    n_cpu_miss,
+                    n_gpu_miss,
+                    self.spans_per_block,
+                    self.span_size,
+                    _p12_edim,
+                    _is_bf16,
+                    _c_spn,
+                    _c_tok,
+                    self.blk_bytes,
+                    self.kv_plane_bytes,
+                    self.span_bytes,
+                    stream_ptr,
+                )
+                if err != 0:
+                    raise RuntimeError(f"p12_qsa_span_update_p12_cuda failed with CUDA error {err}")
+            else:
+                err = lib.p12_qsa_span_update_cuda(
+                    gpu_st["stage_kv"].data_ptr(),
+                    gpu_kv.data_ptr(),
+                    self.hot_kv.data_ptr(),
+                    cpu_dst_ptr,
+                    gpu_src_ptr,
+                    gpu_dst_ptr,
+                    n_cpu_miss,
+                    n_gpu_miss,
+                    self.spans_per_block,
+                    self.blk_bytes,
+                    self.kv_plane_bytes,
+                    self.span_bytes,
+                    stream_ptr,
+                )
+                if err != 0:
+                    raise RuntimeError(f"p12_qsa_span_update_cuda failed with CUDA error {err}")
 
         pin["event"].record(stream)
         pin["recorded"] = True
@@ -2430,13 +3236,14 @@ def _hook_qwen4_qsa(m) -> None:
                     _tkv[:, 1],
                     _tidx[:num_tokens],
                 )
-                _tcpu = _tpin[:, :num_tokens]
-                _tcpu.copy_(_tkv[0, :, :num_tokens], non_blocking=False)
-                for _i, _s in enumerate(s_list):
-                    _b = (_s // page_size) - n_gpu
-                    _o = _s % page_size
-                    cpu_kv[_b, 0, _o].copy_(_tcpu[0, _i])
-                    cpu_kv[_b, 1, _o].copy_(_tcpu[1, _i])
+                if getattr(self.kv_cache, "_yuzuri_shm_role", 0) == 2:
+                    _sync_shm_write_py(self.kv_cache)
+                else:
+                    _tcpu = _tpin[:, :num_tokens]
+                    _tcpu.copy_(_tkv[0, :, :num_tokens], non_blocking=False)
+                    _b_t = torch.tensor([(_s // page_size) - n_gpu for _s in s_list], dtype=torch.int64)
+                    _o_t = torch.tensor([_s % page_size for _s in s_list], dtype=torch.int64)
+                    _write_cpu_overflow_slots(self.kv_cache, cpu_kv, _b_t, _o_t, _tcpu[0], _tcpu[1], page_size)
             elif not any_ovf:
                 key_cache, value_cache = self.kv_cache.unbind(1)
                 torch.ops._C.qsa_prep_sm70_out(
@@ -2467,32 +3274,33 @@ def _hook_qwen4_qsa(m) -> None:
                     value_cache,
                     gpu_slots,
                 )
-                ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
-                n_ovf = int(ovf_idx.numel())
-                tmp_kv = torch.empty(
-                    (1, 2, n_ovf, self.num_kv_heads, self.head_dim),
-                    dtype=self.kv_cache.dtype,
-                    device=query.device,
-                )
-                tmp_q = query.new_empty((n_ovf, self.num_heads, self.head_dim))
-                torch.ops._C.qsa_prep_sm70_out(
-                    query[:num_tokens].index_select(0, ovf_idx),
-                    text_positions[:num_tokens].index_select(0, ovf_idx).to(torch.int64),
-                    self.rotary_emb.cos_sin_cache,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self.q_norm.variance_epsilon,
-                    tmp_q,
-                    tmp_kv[:, 0],
-                    tmp_kv[:, 1],
-                    torch.arange(n_ovf, dtype=torch.int64, device=query.device),
-                )
-                ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
-                b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
-                o_cpu = ovf_slots_cpu % page_size
-                tmp_cpu = tmp_kv[0].cpu()
-                cpu_kv[b_cpu, 0, o_cpu] = tmp_cpu[0]
-                cpu_kv[b_cpu, 1, o_cpu] = tmp_cpu[1]
+                if getattr(self.kv_cache, "_yuzuri_shm_role", 0) == 2:
+                    _sync_shm_write_py(self.kv_cache)
+                else:
+                    ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
+                    n_ovf = int(ovf_idx.numel())
+                    tmp_kv = torch.empty(
+                        (1, 2, n_ovf, self.num_kv_heads, self.head_dim),
+                        dtype=self.kv_cache.dtype,
+                        device=query.device,
+                    )
+                    tmp_q = query.new_empty((n_ovf, self.num_heads, self.head_dim))
+                    torch.ops._C.qsa_prep_sm70_out(
+                        query[:num_tokens].index_select(0, ovf_idx),
+                        text_positions[:num_tokens].index_select(0, ovf_idx).to(torch.int64),
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        tmp_q,
+                        tmp_kv[:, 0],
+                        tmp_kv[:, 1],
+                        torch.arange(n_ovf, dtype=torch.int64, device=query.device),
+                    )
+                    ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
+                    b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
+                    o_cpu = ovf_slots_cpu % page_size
+                    _write_cpu_overflow_slots(self.kv_cache, cpu_kv, b_cpu, o_cpu, tmp_kv[0, 0], tmp_kv[0, 1], page_size)
             query = key = value = prepared
         elif query.dim() == 2:
             ovf_mask = slots >= gpu_slot_limit
@@ -2514,32 +3322,33 @@ def _hook_qwen4_qsa(m) -> None:
                 gpu_slots,
             )
             if has_ovf_write:
-                ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
-                n_ovf = int(ovf_idx.numel())
-                tmp_kv = torch.empty(
-                    (1, 2, n_ovf, self.num_kv_heads, self.head_dim),
-                    dtype=self.kv_cache.dtype,
-                    device=query.device,
-                )
-                tmp_q = query.new_empty((n_ovf, self.num_heads, self.head_dim))
-                torch.ops._C.qsa_prep_sm70_out(
-                    query[:num_tokens].index_select(0, ovf_idx),
-                    text_positions[:num_tokens].index_select(0, ovf_idx).to(torch.int64),
-                    self.rotary_emb.cos_sin_cache,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self.q_norm.variance_epsilon,
-                    tmp_q,
-                    tmp_kv[:, 0],
-                    tmp_kv[:, 1],
-                    torch.arange(n_ovf, dtype=torch.int64, device=query.device),
-                )
-                ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
-                b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
-                o_cpu = ovf_slots_cpu % page_size
-                tmp_cpu = tmp_kv[0].cpu()
-                cpu_kv[b_cpu, 0, o_cpu] = tmp_cpu[0]
-                cpu_kv[b_cpu, 1, o_cpu] = tmp_cpu[1]
+                if getattr(self.kv_cache, "_yuzuri_shm_role", 0) == 2:
+                    _sync_shm_write_py(self.kv_cache)
+                else:
+                    ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
+                    n_ovf = int(ovf_idx.numel())
+                    tmp_kv = torch.empty(
+                        (1, 2, n_ovf, self.num_kv_heads, self.head_dim),
+                        dtype=self.kv_cache.dtype,
+                        device=query.device,
+                    )
+                    tmp_q = query.new_empty((n_ovf, self.num_heads, self.head_dim))
+                    torch.ops._C.qsa_prep_sm70_out(
+                        query[:num_tokens].index_select(0, ovf_idx),
+                        text_positions[:num_tokens].index_select(0, ovf_idx).to(torch.int64),
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        tmp_q,
+                        tmp_kv[:, 0],
+                        tmp_kv[:, 1],
+                        torch.arange(n_ovf, dtype=torch.int64, device=query.device),
+                    )
+                    ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
+                    b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
+                    o_cpu = ovf_slots_cpu % page_size
+                    _write_cpu_overflow_slots(self.kv_cache, cpu_kv, b_cpu, o_cpu, tmp_kv[0, 0], tmp_kv[0, 1], page_size)
             query = key = value = prepared
         else:
             ovf_mask = slots >= gpu_slot_limit
@@ -2556,8 +3365,13 @@ def _hook_qwen4_qsa(m) -> None:
                 ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
                 b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
                 o_cpu = ovf_slots_cpu % page_size
-                cpu_kv[b_cpu, 0, o_cpu] = key.index_select(0, ovf_idx).cpu()
-                cpu_kv[b_cpu, 1, o_cpu] = value.index_select(0, ovf_idx).cpu()
+                if getattr(self.kv_cache, "_yuzuri_shm_role", 0) == 2:
+                    _sync_shm_write_py(self.kv_cache)
+                else:
+                    _write_cpu_overflow_slots(
+                        self.kv_cache, cpu_kv, b_cpu, o_cpu,
+                        key.index_select(0, ovf_idx), value.index_select(0, ovf_idx), page_size,
+                    )
 
         # 2b. Maintain 4-token-span GPU hot-cache coherency on every KV write
         _span_key = (query.device.index or 0, self.layer_name)
@@ -2570,7 +3384,7 @@ def _hook_qwen4_qsa(m) -> None:
                 if _slib is not None:
                     if slots_cpu_small is not None:
                         _layer_hot.invalidate_slots_cpu(slots_cpu_small, _slib)
-                    elif has_ovf_write and n_ovf == num_tokens and ovf_slots_cpu is not None:
+                    elif has_ovf_write and ovf_slots_cpu is not None and int(ovf_slots_cpu.numel()) == num_tokens:
                         _layer_hot.invalidate_slots_cpu(ovf_slots_cpu, _slib)
                     else:
                         _layer_hot.invalidate_slots_cpu(slots.to("cpu", dtype=torch.int64), _slib)
@@ -2760,8 +3574,7 @@ def _hook_qwen4_qsa(m) -> None:
                     )
                     _PIN_STAGE_CACHE[skey] = p_buf
                 c_ids = (uniq[n_g:] - n_gpu).to("cpu", dtype=torch.int64)
-                torch.index_select(cpu_kv, 0, c_ids, out=p_buf[:n_c])
-                staged_kv[n_g:].copy_(p_buf[:n_c], non_blocking=False)
+                _stage_cpu_overflow_blocks_to_gpu(self.kv_cache, cpu_kv, c_ids, staged_kv[n_g:], p_buf, page_size)
 
             # Build remapped block_table mapping each p in uniq -> 0..n_uniq-1
             max_id = int(uniq.max().item()) + 1
@@ -2848,14 +3661,12 @@ def _hook_qwen4_qsa(m) -> None:
             ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
             b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
             o_cpu = ovf_slots_cpu % page_size
-            if n_ovf == n_tok:
-                k_cpu = key[:n_tok].to("cpu", dtype=cpu_kv.dtype)
-                v_cpu = value[:n_tok].to("cpu", dtype=cpu_kv.dtype)
+            if getattr(kv_cache, "_yuzuri_shm_role", 0) == 2:
+                _sync_shm_write_py(kv_cache)
             else:
-                k_cpu = key[:n_tok].index_select(0, ovf_idx).to("cpu", dtype=cpu_kv.dtype)
-                v_cpu = value[:n_tok].index_select(0, ovf_idx).to("cpu", dtype=cpu_kv.dtype)
-            cpu_kv[b_cpu, 0, o_cpu] = k_cpu
-            cpu_kv[b_cpu, 1, o_cpu] = v_cpu
+                k_sel = key[:n_tok] if n_ovf == n_tok else key[:n_tok].index_select(0, ovf_idx)
+                v_sel = value[:n_tok] if n_ovf == n_tok else value[:n_tok].index_select(0, ovf_idx)
+                _write_cpu_overflow_slots(kv_cache, cpu_kv, b_cpu, o_cpu, k_sel, v_sel, page_size)
             _lh = _QSA_SPAN_CACHE.get(
                 (kv_cache.device.index or 0, getattr(layer, "layer_name", ""))
             )

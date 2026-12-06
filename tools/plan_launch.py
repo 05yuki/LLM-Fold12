@@ -166,6 +166,31 @@ def _inspect_model(model_dir: Path) -> dict:
     }
 
 
+
+_UNSAFE_CACHE_FS = frozenset({"ntfs", "ntfs3", "fuseblk", "vfat", "exfat", "msdos"})
+
+
+def _fs_type_for_path(path: Path) -> str:
+    """Return Linux mount fstype for path by longest prefix in /proc/mounts (no target I/O)."""
+    try:
+        target = str(Path(path).expanduser().resolve(strict=False))
+        best_len = -1
+        best_fs = ""
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp, fstype = parts[1].replace("\040", " "), parts[2].lower()
+                if target == mp or (mp == "/" and target.startswith("/")) or target.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > best_len:
+                        best_len = len(mp)
+                        best_fs = fstype
+        return best_fs
+    except Exception:
+        return ""
+
+
 def plan(
     model_dir: str,
     tp: int,
@@ -292,9 +317,18 @@ def plan(
     if kv_main_eff_gib > gpu_kv_cap:
         # 2-tier GPU-first + CPU demand-paged overflow (raw FP16 KV; p12-KV off)
         kv_gpu_target = max(0.30, min(0.55, gpu_kv_cap))
-        raw_ovf = max(0.5, (kv_main_raw_gib + kv_pinned_gib - kv_gpu_target) * 1.08)
+        ovf_pad = 1.02 if (m["has_qsa"] and max_model_len >= 524288) else 1.08
+        raw_ovf = max(0.5, (kv_main_raw_gib + kv_pinned_gib - kv_gpu_target) * ovf_pad)
         if host_avail_gib > 0:
-            host_ovf_cap = max(0.5, (mem_max_gib - ple_host_gib - 6.0) / max(1, tp))
+            # QSA CPU overflow packs KV into p12 (0.78125x) and shares replicated KV heads
+            # across TP ranks via anonymous /dev/shm (e.g. kv_rep=2 on Qwen4 TP=4 -> 0.391x RAM).
+            if m["has_qsa"]:
+                kv_rep = (tp // m["global_kv_heads"]) if (m["global_kv_heads"] > 0 and tp > m["global_kv_heads"] and (tp % m["global_kv_heads"]) == 0) else 1
+                p12_ovf_ratio = 0.78125 if ((g_kv_heads_tp * m["global_head_dim"]) % 16 == 0) else 1.0
+                eff_host_ranks = (max(1, tp) / kv_rep) * p12_ovf_ratio
+            else:
+                eff_host_ranks = float(max(1, tp))
+            host_ovf_cap = max(0.5, (mem_max_gib - ple_host_gib - 6.0) / eff_host_ranks)
             raw_ovf = min(raw_ovf, host_ovf_cap)
         cpu_overflow_gib = round(raw_ovf, 2)
         gpu_kv_budget = kv_gpu_target + kv_pinned_gib
@@ -336,7 +370,11 @@ def plan(
     root_free_gib = shutil.disk_usage("/").free / (1 << 30)
     cache_root = None
     if root_free_gib < 15.0:
-        cache_root = str(Path(model_dir).parent / ".vllm-cache")
+        cand_parent = Path(model_dir).parent
+        # Concurrent 4-rank torch.compile cache writes on Linux ntfs3 can hit kernel
+        # ntfs_extend_mft / ntfs_look_free_mft D-state deadlock; keep cache on POSIX fs.
+        if _fs_type_for_path(cand_parent) not in _UNSAFE_CACHE_FS:
+            cache_root = str(cand_parent / ".vllm-cache")
 
     qsa_stage_mib = 200 if (m["has_qsa"] and cpu_overflow_gib > 0) else 0
 

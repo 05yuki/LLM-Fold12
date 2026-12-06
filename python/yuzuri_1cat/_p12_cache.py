@@ -13,6 +13,7 @@ Safety:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -175,12 +176,106 @@ def pin_exact_host_slab(slab) -> bool:
     return False
 
 
+_IO_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+_IO_WORKERS = max(1, min(8, int(os.environ.get("YUZURI_1CAT_P12_CACHE_WORKERS", "4"))))
+_PARALLEL_CHUNK_BYTES = 16 << 20   # 16 MiB per parallel preadv slice
+_STAGE_CHUNK_BYTES = 16 << 20      # 32 MiB x 2 double-buffered pinned H2D staging per GPU
+_H2D_STAGING: dict[int, tuple] = {}
+
+
+def _get_io_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _IO_POOL
+    if _IO_POOL is None:
+        _IO_POOL = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_IO_WORKERS, thread_name_prefix="p12_io"
+        )
+    return _IO_POOL
+
+
+def _fadvise_safe(fd: int, offset: int, length: int, advice_name: str) -> None:
+    adv = getattr(os, advice_name, None)
+    if adv is None or not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        os.posix_fadvise(fd, offset, length, adv)
+    except OSError:
+        pass
+
+
+def _preadv_exact(fd: int, mv: memoryview, file_off: int) -> None:
+    want = len(mv)
+    done = 0
+    if hasattr(os, "preadv"):
+        while done < want:
+            n = os.preadv(fd, [mv[done:]], file_off + done)
+            if n <= 0:
+                raise EOFError(f"short preadv at off={file_off + done} ({done}/{want})")
+            done += n
+    else:
+        while done < want:
+            chunk = os.pread(fd, want - done, file_off + done)
+            if not chunk:
+                raise EOFError(f"short pread at off={file_off + done} ({done}/{want})")
+            mv[done : done + len(chunk)] = chunk
+            done += len(chunk)
+
+
+def _read_slices_parallel(fd: int, slices: list[tuple[memoryview, int]]) -> None:
+    """Zero-copy parallel preadv into target memoryviews (saturates NVMe queue depth)."""
+    if not slices:
+        return
+    total = sum(len(mv) for mv, _ in slices)
+    if _IO_WORKERS <= 1 or total < _PARALLEL_CHUNK_BYTES:
+        for mv, off in slices:
+            _preadv_exact(fd, mv, off)
+        return
+    work: list[tuple[memoryview, int]] = []
+    for mv, off in slices:
+        nb = len(mv)
+        if nb <= _PARALLEL_CHUNK_BYTES:
+            work.append((mv, off))
+        else:
+            pos = 0
+            while pos < nb:
+                end = min(nb, pos + _PARALLEL_CHUNK_BYTES)
+                work.append((mv[pos:end], off + pos))
+                pos = end
+    if len(work) <= 1:
+        _preadv_exact(fd, work[0][0], work[0][1])
+        return
+    pool = _get_io_pool()
+    futs = [pool.submit(_preadv_exact, fd, mv, off) for mv, off in work]
+    for fut in futs:
+        fut.result()
+
+
+def _get_h2d_staging(dev: torch.device):
+    dev_idx = dev.index if dev.index is not None else 0
+    entry = _H2D_STAGING.get(dev_idx)
+    if entry is None:
+        buf0 = torch.empty(_STAGE_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
+        buf1 = torch.empty(_STAGE_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
+        mv0 = memoryview(buf0.numpy())
+        mv1 = memoryview(buf1.numpy())
+        stream = torch.cuda.Stream(device=dev)
+        ev0 = torch.cuda.Event()
+        ev1 = torch.cuda.Event()
+        entry = ((buf0, buf1), (mv0, mv1), stream, (ev0, ev1))
+        _H2D_STAGING[dev_idx] = entry
+    return entry
+
+
+def release_h2d_staging() -> None:
+    """Release reusable pinned H2D double-buffer staging tensors."""
+    _H2D_STAGING.clear()
+
+
 def load_tensors(
     name: str,
     *,
     pin_memory: bool = False,
 ) -> tuple[dict[str, torch.Tensor | None], dict[str, Any]] | None:
-    """Load tensors + metadata from disk cache. Returns None on cache miss or version mismatch."""
+    """Load tensors + metadata from disk cache via parallel zero-copy preadv. Returns None on miss."""
     p = _paths(name)
     if p is None:
         return None
@@ -195,62 +290,140 @@ def load_tensors(
         if bin_p.stat().st_size != total_bytes:
             return None
         out: dict[str, torch.Tensor | None] = {}
+        slices: list[tuple[memoryview, int]] = []
+        slab = None
         if pin_memory:
             # Pack all non-empty tensors into one exact-size slab and register via
             # cudaHostRegisterMapped to avoid PyTorch CachingHostAllocator power-of-2
             # rounding (which wastes ~20 GiB across 4 TP workers on large PLE tables).
             align = 256
-            offsets: list[tuple[dict, int, int]] = []
             off = 0
+            layout: list[tuple[dict, int]] = []
             for ent in manifest["tensors"]:
                 if ent.get("none") or int(ent["nbytes"]) == 0:
                     continue
                 nb = int(ent["nbytes"])
-                offsets.append((ent, off, nb))
+                layout.append((ent, off))
                 off = (off + nb + align - 1) & ~(align - 1)
             slab = torch.empty(off, dtype=torch.uint8, device="cpu") if off > 0 else None
-            with open(bin_p, "rb") as f:
-                for ent in manifest["tensors"]:
-                    k = ent["name"]
-                    if ent.get("none"):
-                        out[k] = None
-                        continue
-                    dt = _NAME_DTYPE[ent["dtype"]]
-                    shape = tuple(ent["shape"])
-                    nb = int(ent["nbytes"])
-                    if nb == 0:
-                        out[k] = torch.empty(shape, dtype=dt, device="cpu")
-                        continue
-                    _, o, _ = next(x for x in offsets if x[0]["name"] == k)
-                    raw = slab[o : o + nb]
-                    got = f.readinto(memoryview(raw.numpy()))
-                    if got != nb:
-                        return None
-                    out[k] = raw.view(dt).view(shape)
-            if slab is not None and not pin_exact_host_slab(slab):
-                for k, t in list(out.items()):
-                    if t is not None and t.numel() > 0:
-                        out[k] = t.pin_memory()
+            layout_map = {ent["name"]: o for ent, o in layout}
+            for ent in manifest["tensors"]:
+                k = ent["name"]
+                if ent.get("none"):
+                    out[k] = None
+                    continue
+                dt = _NAME_DTYPE[ent["dtype"]]
+                shape = tuple(ent["shape"])
+                nb = int(ent["nbytes"])
+                if nb == 0:
+                    out[k] = torch.empty(shape, dtype=dt, device="cpu")
+                    continue
+                o = layout_map[k]
+                raw = slab[o : o + nb]
+                slices.append((memoryview(raw.numpy()), int(ent["offset"])))
+                out[k] = raw.view(dt).view(shape)
         else:
-            with open(bin_p, "rb") as f:
-                for ent in manifest["tensors"]:
-                    k = ent["name"]
-                    if ent.get("none"):
-                        out[k] = None
-                        continue
-                    dt = _NAME_DTYPE[ent["dtype"]]
-                    shape = tuple(ent["shape"])
-                    nb = int(ent["nbytes"])
-                    if nb == 0:
-                        out[k] = torch.empty(shape, dtype=dt, device="cpu")
-                        continue
-                    raw = torch.empty(nb, dtype=torch.uint8, device="cpu")
-                    mv = memoryview(raw.numpy())
-                    got = f.readinto(mv)
-                    if got != nb:
-                        return None
-                    out[k] = raw.view(dt).view(shape)
+            for ent in manifest["tensors"]:
+                k = ent["name"]
+                if ent.get("none"):
+                    out[k] = None
+                    continue
+                dt = _NAME_DTYPE[ent["dtype"]]
+                shape = tuple(ent["shape"])
+                nb = int(ent["nbytes"])
+                if nb == 0:
+                    out[k] = torch.empty(shape, dtype=dt, device="cpu")
+                    continue
+                raw = torch.empty(nb, dtype=torch.uint8, device="cpu")
+                slices.append((memoryview(raw.numpy()), int(ent["offset"])))
+                out[k] = raw.view(dt).view(shape)
+
+        fd = os.open(str(bin_p), os.O_RDONLY)
+        try:
+            _fadvise_safe(fd, 0, total_bytes, "POSIX_FADV_SEQUENTIAL")
+            _read_slices_parallel(fd, slices)
+            _fadvise_safe(fd, 0, total_bytes, "POSIX_FADV_DONTNEED")
+        finally:
+            os.close(fd)
+
+        if pin_memory and slab is not None and not pin_exact_host_slab(slab):
+            for k, t in list(out.items()):
+                if t is not None and t.numel() > 0:
+                    out[k] = t.pin_memory()
         return out, dict(manifest.get("meta") or {})
     except Exception as e:
         print(f"[yuzuri-1cat:p12_cache] load {name} failed ({e}); falling back to on-the-fly", flush=True)
+        return None
+
+
+def load_tensors_to_device(
+    name: str,
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor | None], dict[str, Any]] | None:
+    """Stream cached tensors directly onto a CUDA GPU via parallel preadv + double-buffered async H2D."""
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        loaded = load_tensors(name, pin_memory=False)
+        if loaded is None:
+            return None
+        tmap, meta = loaded
+        return {k: (v.to(device) if v is not None else None) for k, v in tmap.items()}, meta
+
+    p = _paths(name)
+    if p is None:
+        return None
+    meta_p, bin_p = p
+    if not (meta_p.is_file() and bin_p.is_file()):
+        return None
+    try:
+        manifest = json.loads(meta_p.read_text(encoding="utf-8"))
+        if int(manifest.get("version", -1)) != FORMAT_VERSION:
+            return None
+        total_bytes = int(manifest["total_bytes"])
+        if bin_p.stat().st_size != total_bytes:
+            return None
+
+        bufs, mvs, copy_stream, evs = _get_h2d_staging(device)
+        out: dict[str, torch.Tensor | None] = {}
+        chunks: list[tuple[torch.Tensor, int, int, int]] = []
+        for ent in manifest["tensors"]:
+            k = ent["name"]
+            if ent.get("none"):
+                out[k] = None
+                continue
+            dt = _NAME_DTYPE[ent["dtype"]]
+            shape = tuple(ent["shape"])
+            nb = int(ent["nbytes"])
+            dst = torch.empty(shape, dtype=dt, device=device)
+            out[k] = dst
+            if nb == 0:
+                continue
+            dst_u8 = dst.view(torch.uint8).reshape(-1)
+            file_base = int(ent["offset"])
+            pos = 0
+            while pos < nb:
+                n = min(_STAGE_CHUNK_BYTES, nb - pos)
+                chunks.append((dst_u8, pos, n, file_base + pos))
+                pos += n
+
+        fd = os.open(str(bin_p), os.O_RDONLY)
+        try:
+            _fadvise_safe(fd, 0, total_bytes, "POSIX_FADV_SEQUENTIAL")
+            for ci, (dst_u8, pos, n, foff) in enumerate(chunks):
+                slot = ci & 1
+                evs[slot].synchronize()
+                _read_slices_parallel(fd, [(mvs[slot][:n], foff)])
+                with torch.cuda.stream(copy_stream):
+                    dst_u8[pos : pos + n].copy_(bufs[slot][:n], non_blocking=True)
+                    evs[slot].record(copy_stream)
+            _fadvise_safe(fd, 0, total_bytes, "POSIX_FADV_DONTNEED")
+        finally:
+            os.close(fd)
+
+        # Ensure caller's current CUDA stream sees all async H2D writes before returning.
+        torch.cuda.current_stream(device).wait_stream(copy_stream)
+        return out, dict(manifest.get("meta") or {})
+    except Exception as e:
+        print(f"[yuzuri-1cat:p12_cache] load_to_device {name} failed ({e}); falling back to on-the-fly", flush=True)
         return None

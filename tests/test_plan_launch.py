@@ -78,5 +78,57 @@ class TestPlanLaunch(unittest.TestCase):
         self.assertLess(r_busy["gpu_memory_utilization"] * 16.0, 14.0)
 
 
+    def test_vllm_cache_root_never_redirects_to_ntfs(self):
+        moe_26b = {
+            "cats": {"gpu_core": 45.6, "embed": 1.38, "ple": 0.0, "mtp": 0.0, "visual": 0.0},
+            "num_layers": 30, "full_layers": 5, "swa_layers": 25, "mtp_kv_layers": 0,
+            "hidden_size": 2816, "intermediate_size": 2112, "moe_intermediate_size": 704,
+            "is_moe": True, "q_heads": 16, "kv_heads": 8, "global_kv_heads": 2,
+            "head_dim": 256, "global_head_dim": 512, "sliding_window": 1024,
+            "tie_word_embeddings": True, "has_vision": False, "has_ple": False,
+            "has_mtp": False, "has_qsa": False, "has_hybrid": False,
+            "indexer_kv_heads": 0, "indexer_head_dim": 0, "indexer_compress_ratio": 1,
+            "has_custom_code": False, "has_compat_chat_template": False,
+        }
+        import shutil as _shutil
+        from collections import namedtuple
+        DU = namedtuple("usage", "total used free")
+        low_root = DU(200 << 30, 190 << 30, 10 << 30)
+        with mock.patch.object(_shutil, "disk_usage", return_value=low_root):
+            with mock.patch.object(pl, "_fs_type_for_path", return_value="ntfs3"):
+                r_ntfs = self._run_plan(moe_26b, ctx=32768)
+            with mock.patch.object(pl, "_fs_type_for_path", return_value="ext4"):
+                r_ext4 = self._run_plan(moe_26b, ctx=32768)
+        self.assertIsNone(r_ntfs["vllm_cache_root"])
+        self.assertIsNotNone(r_ext4["vllm_cache_root"])
+
+
+    def test_fs_type_for_path_parses_proc_mounts(self):
+        fake_mounts = (
+            "/dev/sda2 / ext4 rw,relatime 0 0\n"
+            "/dev/nvme0n1p2 /media/yuki/82D0E962D0E95D43 ntfs3 rw,relatime 0 0\n"
+        )
+        with mock.patch("builtins.open", mock.mock_open(read_data=fake_mounts)):
+            self.assertEqual(pl._fs_type_for_path(Path("/media/yuki/82D0E962D0E95D43/LLMmodels")), "ntfs3")
+            self.assertEqual(pl._fs_type_for_path(Path("/home/yuki/models")), "ext4")
+
+
+    def test_qsa_1m_plans_full_overflow_on_78g_host(self):
+        qsa_moe = {
+            "cats": {"gpu_core": 64.28, "embed": 0.95, "ple": 38.19, "mtp": 1.60, "visual": 0.83},
+            "num_layers": 40, "full_layers": 10, "swa_layers": 0, "mtp_kv_layers": 1,
+            "hidden_size": 2048, "intermediate_size": 0, "moe_intermediate_size": 512,
+            "is_moe": True, "q_heads": 16, "kv_heads": 2, "global_kv_heads": 2,
+            "head_dim": 256, "global_head_dim": 256, "sliding_window": 0,
+            "tie_word_embeddings": False, "has_vision": True, "has_ple": True,
+            "has_mtp": True, "has_qsa": True, "has_hybrid": True,
+            "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4,
+            "has_custom_code": True, "has_compat_chat_template": True,
+        }
+        r1m = self._run_plan(qsa_moe, host_mem=(78.2, 69.2), tp=4, ctx=1048576, mtp=3)
+        self.assertGreater(r1m["cpu_overflow_gib"], 11.5)
+        self.assertGreaterEqual(r1m["gpu_memory_utilization"], 0.92)
+
+
 if __name__ == "__main__":
     unittest.main()

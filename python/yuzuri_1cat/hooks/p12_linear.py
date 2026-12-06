@@ -187,6 +187,15 @@ def _lib():
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
+        if hasattr(_LIB, "p12_l2_persist_max_bytes"):
+            _LIB.p12_l2_persist_max_bytes.restype = ctypes.c_size_t
+            _LIB.p12_l2_persist_max_bytes.argtypes = [ctypes.c_int]
+        if hasattr(_LIB, "p12_l2_persist_pin"):
+            _LIB.p12_l2_persist_pin.restype = ctypes.c_int
+            _LIB.p12_l2_persist_pin.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_float, ctypes.c_void_p]
+        if hasattr(_LIB, "p12_l2_persist_reset"):
+            _LIB.p12_l2_persist_reset.restype = None
+            _LIB.p12_l2_persist_reset.argtypes = [ctypes.c_void_p]
         if hasattr(_LIB, "gemma4_qkv_norm_rope_h16_m"):
             _LIB.gemma4_qkv_norm_rope_h16_m.restype = None
             _LIB.gemma4_qkv_norm_rope_h16_m.argtypes = [
@@ -1404,4 +1413,95 @@ _finder.after_import("vllm.model_executor.models.qwen2", _make_swiglu_mlp_hook("
 _finder.after_import("vllm.model_executor.models.qwen3", _make_swiglu_mlp_hook("Qwen3MLP"), hook_name=HOOK)
 _finder.after_import("vllm.model_executor.layers.vocab_parallel_embedding", _hook_lm_head, hook_name=HOOK)
 _finder.after_import("vllm.model_executor.layers.sm70_uva_embedding", _hook_sm70_uva_embedding, hook_name=HOOK)
+
+_L2_PINNED_DEVS: set[int] = set()
+
+
+def pin_hot_state_l2(tensor, hit_ratio: float = 1.0) -> bool:
+    """Pin a hot GPU state buffer (e.g. GDN/Mamba recurrent state) in L2 on sm_80+ (no-op on sm_70/75)."""
+    import torch
+
+    if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda or tensor.numel() == 0:
+        return False
+    dev = tensor.device
+    dev_idx = dev.index if dev.index is not None else 0
+    lib = _lib()
+    if not hasattr(lib, "p12_l2_persist_max_bytes") or not hasattr(lib, "p12_l2_persist_pin"):
+        return False
+    max_l2 = int(lib.p12_l2_persist_max_bytes(dev_idx))
+    if max_l2 <= 0:
+        return False
+    storage = tensor.untyped_storage()
+    base_ptr = int(storage.data_ptr())
+    nbytes = int(storage.nbytes())
+    if base_ptr == 0 or nbytes <= 0:
+        return False
+    stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    ok = bool(lib.p12_l2_persist_pin(ctypes.c_void_p(base_ptr), nbytes, float(hit_ratio), stream))
+    if ok and dev_idx not in _L2_PINNED_DEVS:
+        _L2_PINNED_DEVS.add(dev_idx)
+        print(
+            f"[yuzuri-1cat:p12_linear] pinned recurrent state in L2 on {dev}: "
+            f"buf={nbytes / (1 << 20):.1f} MiB, l2_persist_max={max_l2 / (1 << 20):.1f} MiB",
+            flush=True,
+        )
+    return ok
+
+
+def _pin_mamba_states_from_kv_caches(kv_caches) -> None:
+    if not isinstance(kv_caches, dict):
+        return
+    # Collect unique CUDA backing storages of Mamba/GDN state_tensors (list/tuple of tensors per layer).
+    best_tensor = None
+    best_bytes = 0
+    for val in kv_caches.values():
+        if isinstance(val, (list, tuple)) and val:
+            t0 = val[0]
+            if hasattr(t0, "is_cuda") and t0.is_cuda and t0.numel() > 0:
+                nb = int(t0.untyped_storage().nbytes())
+                if nb > best_bytes:
+                    best_bytes = nb
+                    best_tensor = t0
+    if best_tensor is not None:
+        pin_hot_state_l2(best_tensor, hit_ratio=1.0)
+
+
+def _hook_l2_persist_v2(m) -> None:
+    if not _enabled() or not hasattr(m, "_reshape_kv_cache"):
+        return
+
+    def _make_reshape(orig):
+        def _reshape_kv_cache(*args, **kwargs):
+            kv_caches = orig(*args, **kwargs)
+            try:
+                _pin_mamba_states_from_kv_caches(kv_caches)
+            except Exception:
+                pass
+            return kv_caches
+
+        return _reshape_kv_cache
+
+    _seam.wrap(m, "_reshape_kv_cache", ["attn_groups", "kv_cache_raw_tensors", "..."], _make_reshape)
+
+
+def _hook_l2_persist_v1(m) -> None:
+    cls = getattr(m, "GPUModelRunner", None)
+    if not _enabled() or cls is None or not hasattr(cls, "_reshape_kv_cache_tensors"):
+        return
+
+    def _make_reshape(orig):
+        def _reshape_kv_cache_tensors(self, *args, **kwargs):
+            kv_caches = orig(self, *args, **kwargs)
+            try:
+                _pin_mamba_states_from_kv_caches(kv_caches)
+            except Exception:
+                pass
+            return kv_caches
+
+        return _reshape_kv_cache_tensors
+
+    _seam.wrap(cls, "_reshape_kv_cache_tensors", ["self", "..."], _make_reshape)
+
 _finder.after_import("vllm.models.qwen4_exp.nvidia.sm70_mtp_head", _hook_sm70_mtp_head, hook_name=HOOK)
+_finder.after_import("vllm.v1.worker.gpu.attn_utils", _hook_l2_persist_v2, hook_name=HOOK)
+_finder.after_import("vllm.v1.worker.gpu_model_runner", _hook_l2_persist_v1, hook_name=HOOK)

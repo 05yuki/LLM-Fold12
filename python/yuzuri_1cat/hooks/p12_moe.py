@@ -579,11 +579,13 @@ def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
         E_, H_, N_ = int(st_info["E"]), int(st_info["H"]), int(st_info["N"])
         shp = (E_, 2 * N_, H_) if prefix == "w13" else (E_, H_, N_)
     ckey = f"moe_r{rank_idx}_L{layer_idx}_{prefix}_{shp[0]}x{shp[1]}x{shp[2]}"
-    loaded = _p12_cache.load_tensors(ckey, pin_memory=False) if _p12_cache.has_cache(ckey) else None
+    cache_hit = False
+    loaded = _p12_cache.load_tensors_to_device(ckey, dev) if _p12_cache.has_cache(ckey) else None
     if loaded is not None:
         tmap, meta = loaded
-        p = {k: tmap[k].to(device=dev, non_blocking=False) for k in keys}
+        p = {k: tmap[k] for k in keys}
         p["n_esc"] = int(meta.get("n_esc", 0))
+        cache_hit = True
     else:
         p = pack_moe_gpu(param.data, dev)
         if _p12_cache.cache_dir() is not None:
@@ -596,7 +598,8 @@ def _pack_one_tensor(layer, prefix: str, param, dev) -> None:
     _TOT["packed"] += packed_b
     _TOT["esc"] += p["n_esc"]
     param.data = torch.empty(0, dtype=torch.float16, device=dev)
-    torch.cuda.empty_cache()
+    if not cache_hit:
+        torch.cuda.empty_cache()
 
 
 def _dispatch_shared_experts(shared_experts, se_in, out, order_enum=None):

@@ -23,6 +23,8 @@
 #include <string.h>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sched.h>
+#include <unistd.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -1354,6 +1356,348 @@ __global__ void __launch_bounds__(128, 4) p12_qsa_span_update_kernel(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// QSA CPU Overflow p12 Compression + 2-Rank Shared-Memory Synchronization
+// ---------------------------------------------------------------------------
+// Inline fixed-size p12 token record (16-byte aligned, no external escape ring):
+//   packed_tok_bytes(D) = ((D + D/2 + 4) + 15) & ~15  (e.g. D=256 -> 400 B vs 512 B FP16, -21.9%)
+//     [0 .. D-1]         : sm[D]   (sign bit 7 + 7-bit BF16 mantissa; 0 if code == 15)
+//     [D .. 3*D/2 - 1]   : ex[D/2] (packed 4-bit exponent codes: 0..14 => base + code, 15 => 0.0)
+//     [3*D/2 .. 3*D/2+3] : uint32_t base_exp = max(0, max_exp - 14)
+//     [3*D/2+4 .. end]   : zero padding to 16-byte boundary
+//
+// Because base_exp = max_exp - 14, all significant elements in [max / 16384, max] are encoded
+// with full 7-bit BF16 mantissa and zero overflow escapes; sub-14-bit tail (< 6.1e-5 * max)
+// flushes cleanly to 0.0. Unpacking runs directly on GPU into unified FP16/BF16 hot_kv.
+// ---------------------------------------------------------------------------
+
+static inline uint16_t fp16_to_bf16_rn_cpu(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t f32;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f32 = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3FFu;
+            f32 = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        f32 = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f32 = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    if ((f32 & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((f32 >> 16) | 0x0040u);
+    uint32_t r = f32 + 0x7FFFu + ((f32 >> 16) & 1u);
+    return (uint16_t)(r >> 16);
+}
+
+static inline uint16_t bf16_to_fp16_rn_cpu(uint16_t b) {
+    uint32_t f32 = (uint32_t)b << 16;
+    uint32_t sign = (f32 >> 16) & 0x8000u;
+    uint32_t raw_exp = (f32 >> 23) & 0xFFu;
+    uint32_t mant = (f32 >> 13) & 0x3FFu;
+    if (raw_exp == 0xFFu) {
+        return (uint16_t)(sign | ((b & 0x7Fu) ? 0x7E00u : 0x7C00u));
+    }
+    int32_t exp = (int32_t)raw_exp - 127 + 15;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        uint32_t m = (mant | 0x400u) >> (1 - exp);
+        return (uint16_t)(sign | m);
+    }
+    if (exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+}
+
+static inline void p12_ovf_pack_vec_cpu(
+    const uint16_t* __restrict__ src,
+    uint8_t* __restrict__ dst,
+    int elem_dim,
+    int is_bf16
+) {
+    uint16_t bf_buf[1024];
+    uint16_t* bf = (elem_dim <= 1024) ? bf_buf : new uint16_t[elem_dim];
+    uint32_t max_exp = 0u;
+    if (is_bf16) {
+        for (int i = 0; i < elem_dim; ++i) {
+            uint16_t u = src[i];
+            bf[i] = u;
+            uint32_t e = (u >> 7) & 0xFFu;
+            if ((u & 0x7FFFu) != 0u && e < 0xFFu && e > max_exp) max_exp = e;
+        }
+    } else {
+        for (int i = 0; i < elem_dim; ++i) {
+            uint16_t u = fp16_to_bf16_rn_cpu(src[i]);
+            bf[i] = u;
+            uint32_t e = (u >> 7) & 0xFFu;
+            if ((u & 0x7FFFu) != 0u && e < 0xFFu && e > max_exp) max_exp = e;
+        }
+    }
+    uint32_t base = (max_exp > 14u) ? (max_exp - 14u) : 0u;
+    uint8_t* sm = dst;
+    uint8_t* ex = dst + elem_dim;
+    for (int i = 0; i < elem_dim; i += 2) {
+        uint16_t u0 = bf[i];
+        uint32_t e0 = (u0 >> 7) & 0xFFu;
+        uint32_t c0;
+        if ((u0 & 0x7FFFu) == 0u || e0 < base || e0 >= 0xFFu) {
+            c0 = 15u;
+            sm[i] = 0u;
+        } else {
+            c0 = e0 - base;
+            if (c0 > 14u) c0 = 14u;
+            sm[i] = (uint8_t)(((u0 >> 8) & 0x80u) | (u0 & 0x7Fu));
+        }
+        uint16_t u1 = bf[i + 1];
+        uint32_t e1 = (u1 >> 7) & 0xFFu;
+        uint32_t c1;
+        if ((u1 & 0x7FFFu) == 0u || e1 < base || e1 >= 0xFFu) {
+            c1 = 15u;
+            sm[i + 1] = 0u;
+        } else {
+            c1 = e1 - base;
+            if (c1 > 14u) c1 = 14u;
+            sm[i + 1] = (uint8_t)(((u1 >> 8) & 0x80u) | (u1 & 0x7Fu));
+        }
+        ex[i >> 1] = (uint8_t)(c0 | (c1 << 4));
+    }
+    *reinterpret_cast<uint32_t*>(dst + elem_dim + (elem_dim >> 1)) = base;
+    if (bf != bf_buf) delete[] bf;
+}
+
+static inline void p12_ovf_unpack_vec_cpu(
+    const uint8_t* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int elem_dim,
+    int is_bf16
+) {
+    const uint8_t* sm = src;
+    const uint8_t* ex = src + elem_dim;
+    uint32_t base = *reinterpret_cast<const uint32_t*>(src + elem_dim + (elem_dim >> 1));
+    for (int i = 0; i < elem_dim; ++i) {
+        uint8_t eb = ex[i >> 1];
+        uint32_t code = (i & 1) ? ((uint32_t)eb >> 4) : ((uint32_t)eb & 0xFu);
+        uint16_t bf_u16;
+        if (code == 15u) {
+            bf_u16 = 0u;
+        } else {
+            uint8_t b = sm[i];
+            bf_u16 = (uint16_t)(((uint32_t)(b & 0x80u) << 8) | ((base + code) << 7) | (uint32_t)(b & 0x7Fu));
+        }
+        dst[i] = is_bf16 ? bf_u16 : bf16_to_fp16_rn_cpu(bf_u16);
+    }
+}
+
+static inline void p12_shm_publish_impl(uint64_t* hdr, uint64_t seq) {
+    __atomic_store_n(hdr, seq, __ATOMIC_RELEASE);
+}
+
+static inline void p12_shm_wait_impl(const uint64_t* hdr, uint64_t seq) {
+    unsigned spins = 0;
+    while (__atomic_load_n(hdr, __ATOMIC_ACQUIRE) < seq) {
+        if (++spins < 4096u) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        } else {
+#ifdef __linux__
+            sched_yield();
+#endif
+        }
+    }
+}
+
+template <bool IO_BF16>
+__global__ void __launch_bounds__(256, 4) p12_qsa_span_update_p12_kernel(
+    const uint8_t* __restrict__ stage_p12,
+    const uint8_t* __restrict__ gpu_kv,
+    uint8_t* __restrict__ hot_kv,
+    const int32_t* __restrict__ cpu_dst_slots,
+    const int32_t* __restrict__ gpu_src_pspans,
+    const int32_t* __restrict__ gpu_dst_slots,
+    int n_cpu_miss,
+    int n_gpu_miss,
+    int spans_per_block,
+    int span_size,
+    int elem_dim,
+    size_t cpu_span_bytes,
+    size_t cpu_tok_bytes,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes
+) {
+    int idx = blockIdx.x;
+    if (idx < n_cpu_miss) {
+        int slot = cpu_dst_slots[idx];
+        int blk = slot / spans_per_block;
+        int off = slot % spans_per_block;
+        uint8_t* dst_base = hot_kv + (size_t)blk * blk_bytes + (size_t)off * span_bytes;
+        uint16_t* dst_k = reinterpret_cast<uint16_t*>(dst_base);
+        uint16_t* dst_v = reinterpret_cast<uint16_t*>(dst_base + kv_plane_bytes);
+        const uint8_t* src_base = stage_p12 + (size_t)idx * (cpu_span_bytes << 1);
+        const uint8_t* src_k_span = src_base;
+        const uint8_t* src_v_span = src_base + cpu_span_bytes;
+        int ex_off = elem_dim;
+        int base_off = elem_dim + (elem_dim >> 1);
+        for (int t = 0; t < span_size; ++t) {
+            const uint8_t* vk = src_k_span + (size_t)t * cpu_tok_bytes;
+            const uint8_t* vv = src_v_span + (size_t)t * cpu_tok_bytes;
+            uint32_t bk = *reinterpret_cast<const uint32_t*>(vk + base_off);
+            uint32_t bv = *reinterpret_cast<const uint32_t*>(vv + base_off);
+            uint16_t* dk = dst_k + (size_t)t * (size_t)elem_dim;
+            uint16_t* dv = dst_v + (size_t)t * (size_t)elem_dim;
+            for (int e = threadIdx.x; e < elem_dim; e += blockDim.x) {
+                uint8_t ebk = vk[ex_off + (e >> 1)];
+                uint32_t ck = (e & 1) ? ((uint32_t)ebk >> 4) : ((uint32_t)ebk & 0xFu);
+                dk[e] = decode_p12_smem<IO_BF16>(vk[e], ck, bk);
+                uint8_t ebv = vv[ex_off + (e >> 1)];
+                uint32_t cv = (e & 1) ? ((uint32_t)ebv >> 4) : ((uint32_t)ebv & 0xFu);
+                dv[e] = decode_p12_smem<IO_BF16>(vv[e], cv, bv);
+            }
+        }
+        return;
+    }
+    int g = idx - n_cpu_miss;
+    if (g >= n_gpu_miss) return;
+    size_t n16 = span_bytes >> 4;
+    int src_p = gpu_src_pspans[g];
+    int src_blk = src_p / spans_per_block;
+    int src_off = src_p % spans_per_block;
+    int dst_s = gpu_dst_slots[g];
+    int dst_blk = dst_s / spans_per_block;
+    int dst_off = dst_s % spans_per_block;
+    const uint8_t* src_base = gpu_kv + (size_t)src_blk * blk_bytes + (size_t)src_off * span_bytes;
+    uint8_t* dst_base = hot_kv + (size_t)dst_blk * blk_bytes + (size_t)dst_off * span_bytes;
+    const int4* sk4 = reinterpret_cast<const int4*>(src_base);
+    const int4* sv4 = reinterpret_cast<const int4*>(src_base + kv_plane_bytes);
+    int4* dk4 = reinterpret_cast<int4*>(dst_base);
+    int4* dv4 = reinterpret_cast<int4*>(dst_base + kv_plane_bytes);
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        dk4[i] = sk4[i];
+        dv4[i] = sv4[i];
+    }
+}
+
+
+template <bool IO_BF16>
+__global__ void __launch_bounds__(256, 4) p12_ovf_pack_tokens_kernel(
+    const uint16_t* __restrict__ src_k,
+    const uint16_t* __restrict__ src_v,
+    uint8_t* __restrict__ dst_p12,
+    int n_tok,
+    int elem_dim,
+    int p12_tok_bytes
+) {
+    int kv = blockIdx.x & 1;
+    int tok = blockIdx.x >> 1;
+    if (tok >= n_tok) return;
+    const uint16_t* src = (kv == 0 ? src_k : src_v) + (size_t)tok * (size_t)elem_dim;
+    uint8_t* dst = dst_p12 + (size_t)blockIdx.x * (size_t)p12_tok_bytes;
+
+    // Pass 1: find max BF16 exponent across elem_dim using warp + SMEM reduction
+    __shared__ uint32_t warp_max[8];
+    uint32_t local_max = 0u;
+    for (int e = threadIdx.x; e < elem_dim; e += blockDim.x) {
+        uint16_t u = src[e];
+        uint16_t bf = IO_BF16 ? u : f32_to_bf16_rn(__half2float(__ushort_as_half(u)));
+        uint32_t ex = (bf >> 7) & 0xFFu;
+        if ((bf & 0x7FFFu) != 0u && ex < 0xFFu && ex > local_max) local_max = ex;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        uint32_t other = __shfl_xor_sync(0xffffffffu, local_max, offset);
+        if (other > local_max) local_max = other;
+    }
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    if (lane == 0) warp_max[wid] = local_max;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t m = warp_max[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (warp_max[w] > m) m = warp_max[w];
+        }
+        warp_max[0] = (m > 14u) ? (m - 14u) : 0u;
+        *reinterpret_cast<uint32_t*>(dst + elem_dim + (elem_dim >> 1)) = warp_max[0];
+    }
+    __syncthreads();
+    uint32_t base = warp_max[0];
+
+    // Pass 2: each thread encodes 2 adjacent elements (pair i = 2*e_pair, 2*e_pair+1) so ex writes are conflict-free
+    uint8_t* sm = dst;
+    uint8_t* ex = dst + elem_dim;
+    int half_dim = elem_dim >> 1;
+    for (int j = threadIdx.x; j < half_dim; j += blockDim.x) {
+        int i0 = j << 1;
+        uint16_t u0 = src[i0];
+        uint16_t bf0 = IO_BF16 ? u0 : f32_to_bf16_rn(__half2float(__ushort_as_half(u0)));
+        uint32_t e0 = (bf0 >> 7) & 0xFFu;
+        uint32_t c0;
+        if ((bf0 & 0x7FFFu) == 0u || e0 < base || e0 >= 0xFFu) {
+            c0 = 15u;
+            sm[i0] = 0u;
+        } else {
+            c0 = e0 - base;
+            if (c0 > 14u) c0 = 14u;
+            sm[i0] = (uint8_t)(((bf0 >> 8) & 0x80u) | (bf0 & 0x7Fu));
+        }
+
+        uint16_t u1 = src[i0 + 1];
+        uint16_t bf1 = IO_BF16 ? u1 : f32_to_bf16_rn(__half2float(__ushort_as_half(u1)));
+        uint32_t e1 = (bf1 >> 7) & 0xFFu;
+        uint32_t c1;
+        if ((bf1 & 0x7FFFu) == 0u || e1 < base || e1 >= 0xFFu) {
+            c1 = 15u;
+            sm[i0 + 1] = 0u;
+        } else {
+            c1 = e1 - base;
+            if (c1 > 14u) c1 = 14u;
+            sm[i0 + 1] = (uint8_t)(((bf1 >> 8) & 0x80u) | (bf1 & 0x7Fu));
+        }
+        ex[j] = (uint8_t)(c0 | (c1 << 4));
+    }
+}
+
+template <bool IO_BF16>
+__global__ void __launch_bounds__(256, 4) p12_ovf_unpack_blocks_kernel(
+    const uint8_t* __restrict__ src_p12,
+    uint16_t* __restrict__ dst_kv,
+    int n_blks,
+    int page_size,
+    int elem_dim,
+    int p12_tok_bytes
+) {
+    int kv = blockIdx.x & 1;
+    int bi = blockIdx.x >> 1;
+    if (bi >= n_blks) return;
+    size_t src_plane = (size_t)page_size * (size_t)p12_tok_bytes;
+    size_t dst_plane = (size_t)page_size * (size_t)elem_dim;
+    const uint8_t* sp = src_p12 + (size_t)bi * (src_plane << 1) + (size_t)kv * src_plane;
+    uint16_t* dp = dst_kv + (size_t)bi * (dst_plane << 1) + (size_t)kv * dst_plane;
+    int ex_off = elem_dim;
+    int base_off = elem_dim + (elem_dim >> 1);
+    for (int t = 0; t < page_size; ++t) {
+        const uint8_t* vec = sp + (size_t)t * (size_t)p12_tok_bytes;
+        uint32_t base = *reinterpret_cast<const uint32_t*>(vec + base_off);
+        uint16_t* dst = dp + (size_t)t * (size_t)elem_dim;
+        for (int e = threadIdx.x; e < elem_dim; e += blockDim.x) {
+            uint8_t eb = vec[ex_off + (e >> 1)];
+            uint32_t c = (e & 1) ? ((uint32_t)eb >> 4) : ((uint32_t)eb & 0xFu);
+            dst[e] = decode_p12_smem<IO_BF16>(vec[e], c, base);
+        }
+    }
+}
+
 extern "C" {
 
 void p12_qsa_span_invalidate(
@@ -1652,20 +1996,40 @@ static int p12_qsa_decode_step_bt_impl(
     int32_t* scratch_gpu_src,
     int32_t* scratch_gpu_dst,
     int32_t* out_counts,
-    bool direct_gpu
+    bool direct_gpu,
+    int p12_elem_dim = 0,
+    int is_bf16 = 0,
+    size_t cpu_tok_bytes = 0,
+    uint64_t* shm_hdr = nullptr,
+    int shm_role = 0,
+    uint64_t* shm_seq = nullptr
 ) {
+    size_t c_tok_b = (p12_elem_dim > 0 && cpu_tok_bytes > 0) ? cpu_tok_bytes : tok_bytes;
     // Phase 0: write overflow KV tokens directly into cpu_kv and invalidate written spans.
     if (n_wr > 0 && wr_slots != nullptr) {
+        bool any_ovf_wr = false;
         for (int w = 0; w < n_wr; ++w) {
             int64_t s = wr_slots[w];
             if (s < 0) continue;
             int64_t blk = s / page_size;
             int64_t off = s % page_size;
             int64_t b_cpu = blk - n_gpu;
-            if (b_cpu >= 0 && b_cpu < n_cpu && wr_k != nullptr && wr_v != nullptr) {
-                uint8_t* dst = cpu_kv + (size_t)b_cpu * blk_bytes + (size_t)off * tok_bytes;
-                memcpy(dst, wr_k + (size_t)w * tok_bytes, tok_bytes);
-                memcpy(dst + kv_plane_bytes, wr_v + (size_t)w * tok_bytes, tok_bytes);
+            if (b_cpu >= 0 && b_cpu < n_cpu) {
+                any_ovf_wr = true;
+                if (shm_role != 2 && wr_k != nullptr && wr_v != nullptr) {
+                    uint8_t* dst = cpu_kv + (size_t)b_cpu * blk_bytes + (size_t)off * c_tok_b;
+                    if (p12_elem_dim > 0) {
+                        p12_ovf_pack_vec_cpu(
+                            reinterpret_cast<const uint16_t*>(wr_k + (size_t)w * tok_bytes),
+                            dst, p12_elem_dim, is_bf16);
+                        p12_ovf_pack_vec_cpu(
+                            reinterpret_cast<const uint16_t*>(wr_v + (size_t)w * tok_bytes),
+                            dst + kv_plane_bytes, p12_elem_dim, is_bf16);
+                    } else {
+                        memcpy(dst, wr_k + (size_t)w * tok_bytes, tok_bytes);
+                        memcpy(dst + kv_plane_bytes, wr_v + (size_t)w * tok_bytes, tok_bytes);
+                    }
+                }
             }
             int64_t p64 = s / span_size;
             if ((!direct_gpu || p64 >= n_gpu_spans) && p64 >= 0 && p64 < max_pspans) {
@@ -1675,6 +2039,14 @@ static int p12_qsa_decode_step_bt_impl(
                     slot_to_pspan[slot] = -1;
                 }
                 pspan_to_slot[p] = -1;
+            }
+        }
+        if (any_ovf_wr && shm_hdr != nullptr && shm_seq != nullptr) {
+            uint64_t seq = ++(*shm_seq);
+            if (shm_role == 1) {
+                p12_shm_publish_impl(shm_hdr, seq);
+            } else if (shm_role == 2) {
+                p12_shm_wait_impl(shm_hdr, seq);
             }
         }
     }
@@ -1701,9 +2073,15 @@ static int p12_qsa_decode_step_bt_impl(
         else if (req >= bt_rows) req = bt_rows - 1;
         const int32_t* bt_row = bt_cpu + (size_t)req * bt_stride;
         int base = q * k_w;
-        for (int c = 0; c < k_w; ++c) {
+        int c = 0;
+        while (c < k_w) {
             int i = base + c;
             int32_t tok = idx_in[i];
+            int run = 1;
+            if (pow2_layout && span_size == 4 && c + 3 < k_w && tok >= 0 && (tok & 3) == 0 &&
+                idx_in[i + 1] == tok + 1 && idx_in[i + 2] == tok + 2 && idx_in[i + 3] == tok + 3) {
+                run = 4;
+            }
             int32_t p = -1;
             if (tok >= 0 && bt_cols > 0) {
                 int32_t lblk = pow2_layout ? (tok >> page_shift) : (tok / page_size);
@@ -1716,6 +2094,12 @@ static int p12_qsa_decode_step_bt_impl(
                 }
             }
             pspan_tmp[i] = p;
+            if (run == 4) {
+                pspan_tmp[i + 1] = p;
+                pspan_tmp[i + 2] = p;
+                pspan_tmp[i + 3] = p;
+            }
+            c += run;
             if (p < 0 || p >= max_pspans) continue;
             if (direct_gpu && p < n_gpu_spans) continue;
             int32_t s = pspan_to_slot[p];
@@ -1793,8 +2177,25 @@ static int p12_qsa_decode_step_bt_impl(
     // Phase 3: remap logical indices -> unified_kv (direct_gpu) or compact hot_kv indices.
     if (direct_gpu) {
         if (pow2_layout) {
-            for (int i = 0; i < n_elems; ++i) {
+            int i = 0;
+            while (i < n_elems) {
                 int32_t p = pspan_tmp[i];
+                if (span_size == 4 && i + 3 < n_elems &&
+                    pspan_tmp[i + 1] == p && pspan_tmp[i + 2] == p && pspan_tmp[i + 3] == p &&
+                    (idx_in[i] & 3) == 0 &&
+                    idx_in[i + 1] == idx_in[i] + 1 && idx_in[i + 2] == idx_in[i] + 2 && idx_in[i + 3] == idx_in[i] + 3) {
+                    if (p < 0 || p >= max_pspans) {
+                        meta_out[i] = -1; meta_out[i + 1] = -1; meta_out[i + 2] = -1; meta_out[i + 3] = -1;
+                    } else {
+                        int32_t base_m = (p < n_gpu_spans ? p : (n_gpu_spans + pspan_to_slot[p])) << 2;
+                        meta_out[i] = base_m;
+                        meta_out[i + 1] = base_m + 1;
+                        meta_out[i + 2] = base_m + 2;
+                        meta_out[i + 3] = base_m + 3;
+                    }
+                    i += 4;
+                    continue;
+                }
                 if (p < 0 || p >= max_pspans) {
                     meta_out[i] = -1;
                 } else if (p < n_gpu_spans) {
@@ -1802,6 +2203,7 @@ static int p12_qsa_decode_step_bt_impl(
                 } else {
                     meta_out[i] = ((n_gpu_spans + pspan_to_slot[p]) << span_shift) + (idx_in[i] & span_mask);
                 }
+                ++i;
             }
         } else {
             for (int i = 0; i < n_elems; ++i) {
@@ -1839,6 +2241,14 @@ static int p12_qsa_decode_step_bt_impl(
     if (n_cpu_miss > 0) {
         size_t pair_bytes = span_bytes << 1;
         for (int m = 0; m < n_cpu_miss; ++m) {
+            if (m + 6 < n_cpu_miss) {
+                int32_t nrel6 = scratch_cpu_miss_pspans[m + 6] - n_gpu_spans;
+                int32_t nb6 = nrel6 / spans_per_block;
+                int32_t no6 = nrel6 % spans_per_block;
+                const uint8_t* nb6_k = cpu_kv + (size_t)nb6 * blk_bytes + (size_t)no6 * span_bytes;
+                __builtin_prefetch(nb6_k, 0, 0);
+                __builtin_prefetch(nb6_k + kv_plane_bytes, 0, 0);
+            }
             if (m + 2 < n_cpu_miss) {
                 int32_t nrel = scratch_cpu_miss_pspans[m + 2] - n_gpu_spans;
                 int32_t nb = nrel / spans_per_block;
@@ -2196,6 +2606,405 @@ int p12_qsa_bridge_cuda_direct(
         pin_kv_out, pin_meta_out, gpu_stage_kv, gpu_meta,
         pspan_tmp, scratch_miss_pspans, scratch_cpu_miss_pspans,
         scratch_gpu_src, scratch_gpu_dst, out_counts, stream_ptr, true);
+}
+
+
+void p12_shm_publish(uint64_t* hdr, uint64_t seq) {
+    if (hdr) p12_shm_publish_impl(hdr, seq);
+}
+
+void p12_shm_wait(const uint64_t* hdr, uint64_t seq) {
+    if (hdr) p12_shm_wait_impl(hdr, seq);
+}
+
+void* p12_shm_mmap_aligned(int fd, size_t len, int advise_hugepage) {
+#ifdef __linux__
+    if (fd < 0 || len == 0) return nullptr;
+    constexpr size_t kAlign = 2u << 20;  // 2 MiB PMD alignment for tmpfs THP
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = (pg_l > 0) ? static_cast<size_t>(pg_l) : 4096u;
+    size_t mapped_span = (len + pg - 1u) & ~(pg - 1u);
+    size_t res_len = mapped_span + kAlign;
+    void* res = mmap(nullptr, res_len, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (res == MAP_FAILED) {
+        void* p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return nullptr;
+#ifdef MADV_HUGEPAGE
+        if (advise_hugepage) madvise(p, len, MADV_HUGEPAGE);
+#endif
+        return p;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(res);
+    uintptr_t aligned = (base + kAlign - 1u) & ~(kAlign - 1u);
+    void* p = mmap(reinterpret_cast<void*>(aligned), len,
+                   PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (p == MAP_FAILED) {
+        munmap(res, res_len);
+        p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return nullptr;
+#ifdef MADV_HUGEPAGE
+        if (advise_hugepage) madvise(p, len, MADV_HUGEPAGE);
+#endif
+        return p;
+    }
+    size_t lead = static_cast<size_t>(aligned - base);
+    if (lead > 0) munmap(res, lead);
+    size_t tail_off = lead + mapped_span;
+    if (tail_off < res_len) {
+        munmap(reinterpret_cast<void*>(base + tail_off), res_len - tail_off);
+    }
+#ifdef MADV_HUGEPAGE
+    if (advise_hugepage) {
+        madvise(p, len, MADV_HUGEPAGE);
+    }
+#endif
+    return p;
+#else
+    (void)fd;
+    (void)len;
+    (void)advise_hugepage;
+    return nullptr;
+#endif
+}
+
+void p12_shm_munmap(void* ptr, size_t len) {
+#ifdef __linux__
+    if (ptr != nullptr && len > 0) {
+        munmap(ptr, len);
+    }
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+void p12_ovf_pack_slots_cpu(
+    const void* src_k,
+    const void* src_v,
+    uint8_t* cpu_kv_p12,
+    const int64_t* b_cpu,
+    const int64_t* o_cpu,
+    int n_tok,
+    int page_size,
+    int elem_dim,
+    int p12_tok_bytes,
+    int is_bf16
+) {
+    if (n_tok <= 0) return;
+    size_t plane_bytes = (size_t)page_size * (size_t)p12_tok_bytes;
+    size_t blk_bytes = plane_bytes << 1;
+    const uint16_t* sk = reinterpret_cast<const uint16_t*>(src_k);
+    const uint16_t* sv = reinterpret_cast<const uint16_t*>(src_v);
+    for (int i = 0; i < n_tok; ++i) {
+        int64_t b = b_cpu[i];
+        int64_t o = o_cpu[i];
+        if (b < 0 || o < 0 || o >= page_size) continue;
+        uint8_t* dst = cpu_kv_p12 + (size_t)b * blk_bytes + (size_t)o * (size_t)p12_tok_bytes;
+        p12_ovf_pack_vec_cpu(sk + (size_t)i * (size_t)elem_dim, dst, elem_dim, is_bf16);
+        p12_ovf_pack_vec_cpu(sv + (size_t)i * (size_t)elem_dim, dst + plane_bytes, elem_dim, is_bf16);
+    }
+}
+
+void p12_ovf_unpack_blocks_cpu(
+    const uint8_t* cpu_kv_p12,
+    void* dst_raw,
+    const int64_t* blk_ids,
+    int n_blks,
+    int page_size,
+    int elem_dim,
+    int p12_tok_bytes,
+    int is_bf16
+) {
+    if (n_blks <= 0) return;
+    size_t src_plane = (size_t)page_size * (size_t)p12_tok_bytes;
+    size_t src_blk = src_plane << 1;
+    size_t dst_plane = (size_t)page_size * (size_t)elem_dim;
+    size_t dst_blk = dst_plane << 1;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(dst_raw);
+    for (int bi = 0; bi < n_blks; ++bi) {
+        int64_t b = blk_ids[bi];
+        const uint8_t* sb = cpu_kv_p12 + (size_t)b * src_blk;
+        uint16_t* db = dst + (size_t)bi * dst_blk;
+        for (int t = 0; t < page_size; ++t) {
+            p12_ovf_unpack_vec_cpu(sb + (size_t)t * (size_t)p12_tok_bytes,
+                                   db + (size_t)t * (size_t)elem_dim, elem_dim, is_bf16);
+            p12_ovf_unpack_vec_cpu(sb + src_plane + (size_t)t * (size_t)p12_tok_bytes,
+                                   db + dst_plane + (size_t)t * (size_t)elem_dim, elem_dim, is_bf16);
+        }
+    }
+}
+
+int p12_qsa_span_update_p12_cuda(
+    const void* stage_p12,
+    const void* gpu_kv,
+    void* hot_kv,
+    const int32_t* cpu_dst_slots,
+    const int32_t* gpu_src_pspans,
+    const int32_t* gpu_dst_slots,
+    int n_cpu_miss,
+    int n_gpu_miss,
+    int spans_per_block,
+    int span_size,
+    int elem_dim,
+    int is_bf16,
+    size_t cpu_span_bytes,
+    size_t cpu_tok_bytes,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes,
+    void* stream_ptr
+) {
+    int total = n_cpu_miss + n_gpu_miss;
+    if (total <= 0) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (is_bf16) {
+        p12_qsa_span_update_p12_kernel<true><<<total, 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(stage_p12),
+            reinterpret_cast<const uint8_t*>(gpu_kv),
+            reinterpret_cast<uint8_t*>(hot_kv),
+            cpu_dst_slots, gpu_src_pspans, gpu_dst_slots,
+            n_cpu_miss, n_gpu_miss, spans_per_block, span_size, elem_dim,
+            cpu_span_bytes, cpu_tok_bytes, blk_bytes, kv_plane_bytes, span_bytes);
+    } else {
+        p12_qsa_span_update_p12_kernel<false><<<total, 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(stage_p12),
+            reinterpret_cast<const uint8_t*>(gpu_kv),
+            reinterpret_cast<uint8_t*>(hot_kv),
+            cpu_dst_slots, gpu_src_pspans, gpu_dst_slots,
+            n_cpu_miss, n_gpu_miss, spans_per_block, span_size, elem_dim,
+            cpu_span_bytes, cpu_tok_bytes, blk_bytes, kv_plane_bytes, span_bytes);
+    }
+    return p12_kv_check_launch("p12_qsa_span_update_p12_cuda");
+}
+
+int p12_qsa_decode_step_bt_ext(
+    const int64_t* wr_slots, const uint8_t* wr_k, const uint8_t* wr_v, int n_wr,
+    const int32_t* idx_in, int n_q, int k_w,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride, const int32_t* t2r_in,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io,
+    uint8_t* cpu_kv,
+    size_t cpu_blk_bytes, size_t cpu_plane_bytes, size_t cpu_span_bytes,
+    size_t cpu_tok_bytes, size_t raw_tok_bytes,
+    uint8_t* pin_kv_out, int32_t* meta_out,
+    int32_t* pspan_tmp, int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts,
+    int direct_gpu, int p12_elem_dim, int is_bf16,
+    uint64_t* shm_hdr, int shm_role, uint64_t* shm_seq
+) {
+    return p12_qsa_decode_step_bt_impl(
+        wr_slots, wr_k, wr_v, n_wr, idx_in, n_q, k_w,
+        bt_cpu, bt_rows, bt_cols, bt_stride, t2r_in,
+        page_size, span_size, spans_per_block,
+        n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io,
+        cpu_kv, cpu_blk_bytes, cpu_plane_bytes, cpu_span_bytes, raw_tok_bytes,
+        pin_kv_out, meta_out, pspan_tmp, scratch_miss_pspans, scratch_cpu_miss_pspans,
+        scratch_gpu_src, scratch_gpu_dst, out_counts,
+        direct_gpu != 0, p12_elem_dim, is_bf16, cpu_tok_bytes, shm_hdr, shm_role, shm_seq);
+}
+
+int p12_qsa_bridge_cuda_ext(
+    const void* wr_slots_gpu, const void* wr_k_gpu, const void* wr_v_gpu, int n_wr,
+    const void* idx_gpu, int n_q, int k_w, const void* t2r_gpu,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io,
+    const void* gpu_kv, uint8_t* cpu_kv, void* hot_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes, size_t tok_bytes,
+    size_t cpu_blk_bytes, size_t cpu_plane_bytes, size_t cpu_span_bytes, size_t cpu_tok_bytes,
+    void* pin_wr_slots, void* pin_wr_k, void* pin_wr_v, void* pin_idx, void* pin_t2r,
+    void* pin_kv_out, void* pin_meta_out, void* gpu_stage_kv, void* gpu_meta,
+    int32_t* pspan_tmp, int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts,
+    void* stream_ptr,
+    int direct_gpu, int p12_elem_dim, int is_bf16,
+    uint64_t* shm_hdr, int shm_role, uint64_t* shm_seq
+) {
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cudaError_t err = cudaSuccess;
+    int n_elems = n_q * k_w;
+
+    if (n_wr > 0 && wr_slots_gpu != nullptr) {
+        err = cudaMemcpyAsync(pin_wr_slots, wr_slots_gpu, (size_t)n_wr * sizeof(int64_t), cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+        if (shm_role != 2) {
+            err = cudaMemcpyAsync(pin_wr_k, wr_k_gpu, (size_t)n_wr * tok_bytes, cudaMemcpyDeviceToHost, st);
+            if (err != cudaSuccess) return (int)err;
+            err = cudaMemcpyAsync(pin_wr_v, wr_v_gpu, (size_t)n_wr * tok_bytes, cudaMemcpyDeviceToHost, st);
+            if (err != cudaSuccess) return (int)err;
+        }
+    }
+    const int32_t* t2r_cpu = nullptr;
+    if (bt_rows > 1 && t2r_gpu != nullptr && pin_t2r != nullptr) {
+        err = cudaMemcpyAsync(pin_t2r, t2r_gpu, (size_t)n_q * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+        t2r_cpu = reinterpret_cast<const int32_t*>(pin_t2r);
+    }
+    err = cudaMemcpyAsync(pin_idx, idx_gpu, (size_t)n_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+    if (err != cudaSuccess) return (int)err;
+
+    err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) return (int)err;
+
+    size_t c_blk = (p12_elem_dim > 0) ? cpu_blk_bytes : blk_bytes;
+    size_t c_pln = (p12_elem_dim > 0) ? cpu_plane_bytes : kv_plane_bytes;
+    size_t c_spn = (p12_elem_dim > 0) ? cpu_span_bytes : span_bytes;
+    size_t c_tok = (p12_elem_dim > 0) ? cpu_tok_bytes : tok_bytes;
+
+    int rc = p12_qsa_decode_step_bt_impl(
+        n_wr > 0 ? reinterpret_cast<const int64_t*>(pin_wr_slots) : nullptr,
+        (n_wr > 0 && shm_role != 2) ? reinterpret_cast<const uint8_t*>(pin_wr_k) : nullptr,
+        (n_wr > 0 && shm_role != 2) ? reinterpret_cast<const uint8_t*>(pin_wr_v) : nullptr,
+        n_wr,
+        reinterpret_cast<const int32_t*>(pin_idx), n_q, k_w,
+        bt_cpu, bt_rows, bt_cols, bt_stride, t2r_cpu,
+        page_size, span_size, spans_per_block,
+        n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io,
+        cpu_kv, c_blk, c_pln, c_spn, tok_bytes,
+        reinterpret_cast<uint8_t*>(pin_kv_out),
+        reinterpret_cast<int32_t*>(pin_meta_out),
+        pspan_tmp, scratch_miss_pspans, scratch_cpu_miss_pspans,
+        scratch_gpu_src, scratch_gpu_dst, out_counts,
+        direct_gpu != 0, p12_elem_dim, is_bf16, c_tok, shm_hdr, shm_role, shm_seq
+    );
+    if (rc != 0) return -1;
+
+    int n_cpu_miss = out_counts[0];
+    int n_gpu_miss = out_counts[1];
+    int meta_len = n_elems + n_cpu_miss + 2 * n_gpu_miss;
+
+    err = cudaMemcpyAsync(gpu_meta, pin_meta_out, (size_t)meta_len * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    if (err != cudaSuccess) return (int)err;
+    if (n_cpu_miss > 0) {
+        err = cudaMemcpyAsync(gpu_stage_kv, pin_kv_out, (size_t)n_cpu_miss * (c_spn << 1), cudaMemcpyHostToDevice, st);
+        if (err != cudaSuccess) return (int)err;
+    }
+    int total = n_cpu_miss + n_gpu_miss;
+    if (total > 0) {
+        const int32_t* meta_base = reinterpret_cast<const int32_t*>(gpu_meta);
+        const int32_t* cpu_dst = meta_base + n_elems;
+        const int32_t* gpu_src = meta_base + n_elems + n_cpu_miss;
+        const int32_t* gpu_dst = meta_base + n_elems + n_cpu_miss + n_gpu_miss;
+        if (p12_elem_dim > 0) {
+            return p12_qsa_span_update_p12_cuda(
+                gpu_stage_kv, gpu_kv, hot_kv,
+                cpu_dst, gpu_src, gpu_dst,
+                n_cpu_miss, n_gpu_miss, spans_per_block, span_size, p12_elem_dim, is_bf16,
+                c_spn, c_tok, blk_bytes, kv_plane_bytes, span_bytes, stream_ptr);
+        }
+        p12_qsa_span_update_kernel<<<total, 128, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(gpu_stage_kv),
+            reinterpret_cast<const uint8_t*>(gpu_kv),
+            reinterpret_cast<uint8_t*>(hot_kv),
+            cpu_dst, gpu_src, gpu_dst,
+            n_cpu_miss, n_gpu_miss, spans_per_block,
+            blk_bytes, kv_plane_bytes, span_bytes);
+        return p12_kv_check_launch("p12_qsa_bridge_cuda_ext");
+    }
+    return 0;
+}
+
+
+void p12_ovf_gather_blocks_cpu(
+    const uint8_t* cpu_kv_p12,
+    uint8_t* dst_p12,
+    const int64_t* blk_ids,
+    int n_blks,
+    size_t p12_blk_bytes
+) {
+    for (int i = 0; i < n_blks; ++i) {
+        if (i + 2 < n_blks) {
+            const uint8_t* np = cpu_kv_p12 + (size_t)blk_ids[i + 2] * p12_blk_bytes;
+            for (size_t pf = 0; pf < p12_blk_bytes; pf += 512) __builtin_prefetch(np + pf, 0, 1);
+        }
+        memcpy(dst_p12 + (size_t)i * p12_blk_bytes,
+               cpu_kv_p12 + (size_t)blk_ids[i] * p12_blk_bytes,
+               p12_blk_bytes);
+    }
+}
+
+void p12_ovf_scatter_packed_cpu(
+    const uint8_t* packed_kv,
+    uint8_t* cpu_kv_p12,
+    const int64_t* b_cpu,
+    const int64_t* o_cpu,
+    int n_tok,
+    int page_size,
+    int p12_tok_bytes
+) {
+    size_t plane_bytes = (size_t)page_size * (size_t)p12_tok_bytes;
+    size_t blk_bytes = plane_bytes << 1;
+    for (int i = 0; i < n_tok; ++i) {
+        int64_t b = b_cpu[i];
+        int64_t o = o_cpu[i];
+        if (b < 0 || o < 0 || o >= page_size) continue;
+        uint8_t* dst = cpu_kv_p12 + (size_t)b * blk_bytes + (size_t)o * (size_t)p12_tok_bytes;
+        const uint8_t* src_k = packed_kv + (size_t)(2 * i) * (size_t)p12_tok_bytes;
+        const uint8_t* src_v = src_k + (size_t)p12_tok_bytes;
+        memcpy(dst, src_k, (size_t)p12_tok_bytes);
+        memcpy(dst + plane_bytes, src_v, (size_t)p12_tok_bytes);
+    }
+}
+
+int p12_ovf_pack_tokens_cuda(
+    const void* src_k,
+    const void* src_v,
+    void* dst_p12,
+    int n_tok,
+    int elem_dim,
+    int p12_tok_bytes,
+    int is_bf16,
+    void* stream_ptr
+) {
+    if (n_tok <= 0) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (is_bf16) {
+        p12_ovf_pack_tokens_kernel<true><<<n_tok * 2, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(src_k),
+            reinterpret_cast<const uint16_t*>(src_v),
+            reinterpret_cast<uint8_t*>(dst_p12),
+            n_tok, elem_dim, p12_tok_bytes);
+    } else {
+        p12_ovf_pack_tokens_kernel<false><<<n_tok * 2, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(src_k),
+            reinterpret_cast<const uint16_t*>(src_v),
+            reinterpret_cast<uint8_t*>(dst_p12),
+            n_tok, elem_dim, p12_tok_bytes);
+    }
+    return p12_kv_check_launch("p12_ovf_pack_tokens_cuda");
+}
+
+int p12_ovf_unpack_blocks_cuda(
+    const void* src_p12,
+    void* dst_kv,
+    int n_blks,
+    int page_size,
+    int elem_dim,
+    int p12_tok_bytes,
+    int is_bf16,
+    void* stream_ptr
+) {
+    if (n_blks <= 0) return 0;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (is_bf16) {
+        p12_ovf_unpack_blocks_kernel<true><<<n_blks * 2, 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(src_p12),
+            reinterpret_cast<uint16_t*>(dst_kv),
+            n_blks, page_size, elem_dim, p12_tok_bytes);
+    } else {
+        p12_ovf_unpack_blocks_kernel<false><<<n_blks * 2, 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(src_p12),
+            reinterpret_cast<uint16_t*>(dst_kv),
+            n_blks, page_size, elem_dim, p12_tok_bytes);
+    }
+    return p12_kv_check_launch("p12_ovf_unpack_blocks_cuda");
 }
 
 } // extern "C"

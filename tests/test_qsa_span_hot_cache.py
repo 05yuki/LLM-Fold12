@@ -364,6 +364,222 @@ class TestQsaSpanHotCache(unittest.TestCase):
                     self.assertTrue(torch.equal(hk, rk) and torch.equal(hv, rv))
 
 
+    def test_p12_cpu_overflow_pack_unpack_and_bridge_exact(self):
+        """p12 CPU overflow (-21.9% RAM/PCIe) round-trips through bridge & fallback bit-exact for BF16 range."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from yuzuri_1cat.hooks import cpu_overflow_kv as ovf
+        lib = ovf._load_qsa_span_lib()
+        self.assertIsNotNone(lib)
+        self.assertTrue(hasattr(lib, "p12_qsa_bridge_cuda_ext"))
+
+        dev = torch.device("cuda:0")
+        page_size, n_gpu, n_cpu, kvh, hd = 32, 4, 8, 1, 256
+        edim = kvh * hd
+        p12_tok_b = ovf._p12_ovf_tok_bytes(edim)
+        self.assertEqual(p12_tok_b, 400)
+
+        for dtype in (torch.float16, torch.bfloat16):
+            torch.manual_seed(42)
+            # Generate well-scaled BF16-representable values so p12 round-trip is exact.
+            ref_full = torch.randn((n_cpu, 2, page_size, kvh, hd), dtype=torch.bfloat16)
+            ref_full = ref_full.to(dtype)
+
+            hot_blocks = 8
+            backing = torch.zeros(((n_gpu + hot_blocks) * 2 * page_size * edim,), dtype=dtype, device=dev)
+            gpu_kv = backing[: n_gpu * 2 * page_size * edim].view(n_gpu, 2, page_size, kvh, hd)
+            unified_kv = backing.view(n_gpu + hot_blocks, 2, page_size, kvh, hd)
+            cpu_kv_p12 = torch.zeros((n_cpu, 2, page_size, p12_tok_b), dtype=torch.uint8)
+            gpu_kv._yuzuri_cpu_p12 = True
+            gpu_kv._yuzuri_cpu_p12_elem_dim = edim
+            gpu_kv._yuzuri_cpu_p12_tok_bytes = p12_tok_b
+
+            # Pack all n_cpu blocks via Python unified writer
+            b_ids = torch.arange(n_cpu, dtype=torch.int64).repeat_interleave(page_size)
+            o_ids = torch.arange(page_size, dtype=torch.int64).repeat(n_cpu)
+            ovf._write_cpu_overflow_slots(
+                gpu_kv, cpu_kv_p12, b_ids, o_ids,
+                ref_full[:, 0].reshape(-1, kvh, hd),
+                ref_full[:, 1].reshape(-1, kvh, hd),
+                page_size, lib,
+            )
+
+            # Verify CPU fallback unpack matches ref_full closely (bit-exact in BF16 range)
+            unpacked = torch.empty_like(ref_full)
+            ovf._read_cpu_overflow_blocks(
+                gpu_kv, cpu_kv_p12, torch.arange(n_cpu, dtype=torch.int64), unpacked, page_size, lib
+            )
+            max_diff = (unpacked.float() - ref_full.float()).abs().max().item()
+            self.assertLess(max_diff, 1e-3, f"dtype={dtype} max_diff={max_diff}")
+
+            # Now test fused C++ bridge (write 2 new overflow tokens + read back via GPU p12 unpack into unified_kv)
+            hc = ovf._QsaSpanHotCache(
+                dev=dev, dtype=dtype, page_size=page_size, num_kv_heads=kvh, head_dim=hd,
+                n_gpu=n_gpu, n_cpu=n_cpu, hot_spans_target=hot_blocks * (page_size // 4),
+                unified_kv=unified_kv,
+            )
+            wr_slots = torch.tensor([(n_gpu + 2) * page_size + 5, (n_gpu + 5) * page_size + 12], dtype=torch.int64, device=dev)
+            wr_k = (torch.randn((2, kvh, hd), dtype=torch.bfloat16) * 2.0 + 0.5).to(dtype).to(dev)
+            wr_v = (torch.randn((2, kvh, hd), dtype=torch.bfloat16) * 2.0 - 0.5).to(dtype).to(dev)
+            ref_full[2, 0, 5] = wr_k[0].cpu()
+            ref_full[2, 1, 5] = wr_v[0].cpu()
+            ref_full[5, 0, 12] = wr_k[1].cpu()
+            ref_full[5, 1, 12] = wr_v[1].cpu()
+
+            bt_cpu = torch.arange(n_gpu + n_cpu, dtype=torch.int32).unsqueeze(0)
+            idx_list = [(n_gpu + 2) * page_size + 5, (n_gpu + 5) * page_size + 12, (n_gpu + 0) * page_size + 3]
+            idx_s = torch.tensor([idx_list], dtype=torch.int32, device=dev)
+            compact_idx, _ = hc.decode_step_fused(
+                gpu_kv, cpu_kv_p12, bt_cpu, 1, int(bt_cpu.shape[1]), None, idx_s,
+                wr_slots, wr_k, wr_v, lib,
+            )
+            torch.cuda.synchronize(dev)
+            c_idx = compact_idx[0].cpu().tolist()
+            for ci, orig_tok in zip(c_idx, idx_list):
+                ub, uo = ci // page_size, ci % page_size
+                ob, oo = (orig_tok // page_size) - n_gpu, orig_tok % page_size
+                got_k = unified_kv[ub, 0, uo].cpu().float()
+                got_v = unified_kv[ub, 1, uo].cpu().float()
+                self.assertLess((got_k - ref_full[ob, 0, oo].float()).abs().max().item(), 1e-3)
+                self.assertLess((got_v - ref_full[ob, 1, oo].float()).abs().max().item(), 1e-3)
+
+    def test_shm_2rank_leader_follower_sync_and_p12_roundtrip(self):
+        """Concurrent leader/follower over unlinked /dev/shm mmap with atomic seq sync + p12 overflow."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        import mmap, os, tempfile, threading
+        from yuzuri_1cat.hooks import cpu_overflow_kv as ovf
+        lib = ovf._load_qsa_span_lib()
+        self.assertIsNotNone(lib)
+        dev = torch.device("cuda:0")
+        page_size, n_gpu, n_cpu, kvh, hd = 32, 2, 4, 1, 256
+        edim = kvh * hd
+        p12_tok_b = ovf._p12_ovf_tok_bytes(edim)
+        payload_b = n_cpu * 2 * page_size * p12_tok_b
+        total_b = 64 + payload_b
+
+        with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as tf:
+            shm_path = tf.name
+        try:
+            fd_l = os.open(shm_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.ftruncate(fd_l, total_b)
+            mm_l = mmap.mmap(fd_l, total_b, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            os.close(fd_l)
+            fd_f = os.open(shm_path, os.O_RDWR)
+            mm_f = mmap.mmap(fd_f, total_b, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            os.close(fd_f)
+            os.unlink(shm_path)
+
+            full_l = torch.frombuffer(mm_l, dtype=torch.int8)
+            full_f = torch.frombuffer(mm_f, dtype=torch.int8)
+            cpu_l = full_l[64:].view(torch.uint8).view(n_cpu, 2, page_size, p12_tok_b)
+            cpu_f = full_f[64:].view(torch.uint8).view(n_cpu, 2, page_size, p12_tok_b)
+
+            def make_rank_state(role, hdr_t):
+                hb = 4
+                bk = torch.zeros(((n_gpu + hb) * 2 * page_size * edim,), dtype=torch.float16, device=dev)
+                gkv = bk[: n_gpu * 2 * page_size * edim].view(n_gpu, 2, page_size, kvh, hd)
+                ukv = bk.view(n_gpu + hb, 2, page_size, kvh, hd)
+                gkv._yuzuri_cpu_p12 = True
+                gkv._yuzuri_cpu_p12_elem_dim = edim
+                gkv._yuzuri_cpu_p12_tok_bytes = p12_tok_b
+                gkv._yuzuri_shm_hdr = hdr_t
+                gkv._yuzuri_shm_role = role
+                gkv._yuzuri_shm_seq = torch.zeros(1, dtype=torch.int64)
+                hc = ovf._QsaSpanHotCache(
+                    dev=dev, dtype=torch.float16, page_size=page_size, num_kv_heads=kvh, head_dim=hd,
+                    n_gpu=n_gpu, n_cpu=n_cpu, hot_spans_target=hb * (page_size // 4), unified_kv=ukv,
+                )
+                return gkv, ukv, hc
+
+            gkv_l, ukv_l, hc_l = make_rank_state(1, full_l[:64])
+            gkv_f, ukv_f, hc_f = make_rank_state(2, full_f[:64])
+
+            torch.manual_seed(7)
+            wr_slots = torch.tensor([(n_gpu + 1) * page_size + 7], dtype=torch.int64, device=dev)
+            wr_k = (torch.randn((1, kvh, hd), dtype=torch.bfloat16) + 1.0).to(torch.float16).to(dev)
+            wr_v = (torch.randn((1, kvh, hd), dtype=torch.bfloat16) - 1.0).to(torch.float16).to(dev)
+            # Follower deliberately passes garbage wr_k/wr_v to prove it NEVER writes to shared cpu_kv!
+            bad_k = torch.full_like(wr_k, 99.0)
+            bad_v = torch.full_like(wr_v, -99.0)
+            bt_cpu = torch.arange(n_gpu + n_cpu, dtype=torch.int32).unsqueeze(0)
+            idx_s = torch.tensor([[(n_gpu + 1) * page_size + 7]], dtype=torch.int32, device=dev)
+
+            errs = []
+            res_f = {}
+            def run_follower():
+                try:
+                    c_idx, _ = hc_f.decode_step_fused(
+                        gkv_f, cpu_f, bt_cpu, 1, int(bt_cpu.shape[1]), None, idx_s,
+                        wr_slots, bad_k, bad_v, lib,
+                    )
+                    torch.cuda.synchronize(dev)
+                    ci = int(c_idx[0, 0].item())
+                    res_f["k"] = ukv_f[ci // page_size, 0, ci % page_size].cpu().float()
+                    res_f["v"] = ukv_f[ci // page_size, 1, ci % page_size].cpu().float()
+                except Exception as e:
+                    errs.append(e)
+
+            th = threading.Thread(target=run_follower)
+            th.start()
+            # Delay leader slightly so follower must genuinely wait on atomic shm_hdr!
+            import time
+            time.sleep(0.01)
+            c_idx_l, _ = hc_l.decode_step_fused(
+                gkv_l, cpu_l, bt_cpu, 1, int(bt_cpu.shape[1]), None, idx_s,
+                wr_slots, wr_k, wr_v, lib,
+            )
+            torch.cuda.synchronize(dev)
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive(), "follower deadlocked waiting on shm_hdr")
+            self.assertEqual(errs, [])
+            self.assertLess((res_f["k"] - wr_k[0].cpu().float()).abs().max().item(), 1e-3)
+            self.assertLess((res_f["v"] - wr_v[0].cpu().float()).abs().max().item(), 1e-3)
+            mm_l.close()
+            mm_f.close()
+        finally:
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+
+
+    def test_p12_gpu_prefill_pack_and_double_buffered_unpack_exact(self):
+        """GPU prefill pack -> scatter -> double-buffered gather/H2D/GPU unpack across >2 ring chunks."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from yuzuri_1cat.hooks import cpu_overflow_kv as ovf
+        lib = ovf._load_qsa_span_lib()
+        self.assertIsNotNone(lib)
+        self.assertTrue(hasattr(lib, "p12_ovf_pack_tokens_cuda"))
+        self.assertTrue(hasattr(lib, "p12_ovf_unpack_blocks_cuda"))
+
+        dev = torch.device("cuda:0")
+        page_size, n_cpu, kvh, hd = 32, 150, 1, 256
+        edim = kvh * hd
+        p12_tok_b = ovf._p12_ovf_tok_bytes(edim)
+        for dtype in (torch.float16, torch.bfloat16):
+            torch.manual_seed(123)
+            ref = torch.randn((n_cpu, 2, page_size, kvh, hd), dtype=torch.bfloat16).to(dtype)
+            gpu_kv = torch.zeros((2, 2, page_size, kvh, hd), dtype=dtype, device=dev)
+            gpu_kv._yuzuri_cpu_p12 = True
+            gpu_kv._yuzuri_cpu_p12_elem_dim = edim
+            gpu_kv._yuzuri_cpu_p12_tok_bytes = p12_tok_b
+            cpu_kv_p12 = torch.zeros((n_cpu, 2, page_size, p12_tok_b), dtype=torch.uint8)
+
+            b_ids = torch.arange(n_cpu, dtype=torch.int64).repeat_interleave(page_size)
+            o_ids = torch.arange(page_size, dtype=torch.int64).repeat(n_cpu)
+            k_gpu = ref[:, 0].reshape(-1, kvh, hd).to(dev)
+            v_gpu = ref[:, 1].reshape(-1, kvh, hd).to(dev)
+            ovf._write_cpu_overflow_slots(gpu_kv, cpu_kv_p12, b_ids, o_ids, k_gpu, v_gpu, page_size, lib)
+
+            perm = torch.randperm(n_cpu, dtype=torch.int64)
+            dst_gpu = torch.empty((n_cpu, 2, page_size, kvh, hd), dtype=dtype, device=dev)
+            pin_dummy = torch.empty((1,), dtype=dtype, pin_memory=True)
+            ovf._stage_cpu_overflow_blocks_to_gpu(gpu_kv, cpu_kv_p12, perm, dst_gpu, pin_dummy, page_size, lib)
+            torch.cuda.synchronize(dev)
+            max_diff = (dst_gpu.cpu().float() - ref[perm].float()).abs().max().item()
+            self.assertLess(max_diff, 1e-3, f"dtype={dtype} max_diff={max_diff}")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -483,3 +699,70 @@ class TestQsaSpanHotCacheFused(unittest.TestCase):
                     hk = hot_cpu2[ci // page_size, 0, ci % page_size]
                     hv = hot_cpu2[ci // page_size, 1, ci % page_size]
                     assert torch.equal(hk, rk) and torch.equal(hv, rv)
+
+
+    def test_shm_mmap_2m_aligned_leader_follower(self):
+        import os
+        import time
+        from yuzuri_1cat.hooks.cpu_overflow_kv import (
+            _AlignedShmRegion,
+            _load_qsa_span_lib,
+            _map_shared_shm,
+        )
+
+        lib = _load_qsa_span_lib()
+        self.assertIsNotNone(lib)
+        self.assertTrue(hasattr(lib, "p12_shm_mmap_aligned"))
+        self.assertTrue(hasattr(lib, "p12_shm_munmap"))
+
+        align = 2 << 20
+        map_len = 2 * align  # 4 MiB (two 2 MiB PMD pages)
+        import socket
+        from yuzuri_1cat.hooks.cpu_overflow_kv import _recv_shm_fds, _send_shm_fds
+
+        r_leader = None
+        r_follower = None
+        fd_l = os.memfd_create(f"yuzuri_test_2m_{os.getpid()}_{time.time_ns()}", 0)
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            os.ftruncate(fd_l, map_len)
+            r_leader = _map_shared_shm(fd_l, map_len, lib)
+            _send_shm_fds(s1, [fd_l])
+            rfds = _recv_shm_fds(s2, 1)
+            try:
+                r_follower = _map_shared_shm(rfds[0], map_len, lib)
+            finally:
+                os.close(rfds[0])
+        finally:
+            os.close(fd_l)
+            s1.close()
+            s2.close()
+
+        try:
+            self.assertIsInstance(r_leader, _AlignedShmRegion)
+            self.assertIsInstance(r_follower, _AlignedShmRegion)
+            self.assertEqual(r_leader.ptr % align, 0)
+            self.assertEqual(r_follower.ptr % align, 0)
+            self.assertNotEqual(r_leader.ptr, r_follower.ptr)
+
+            t_l = r_leader.as_int8_tensor()
+            t_f = r_follower.as_int8_tensor()
+            self.assertEqual(t_l.data_ptr(), r_leader.ptr)
+            self.assertEqual(t_f.data_ptr(), r_follower.ptr)
+            self.assertEqual(t_l.numel(), map_len)
+
+            # Leader writes header + payload across both 2 MiB pages; follower observes immediately.
+            t_l[:64].zero_()
+            t_l[64:128] = torch.arange(64, dtype=torch.int8)
+            t_l[align + 128 : align + 192] = torch.arange(64, 128, dtype=torch.int8)
+            lib.p12_shm_publish(t_l[:64].data_ptr(), 7)
+            lib.p12_shm_wait(t_f[:64].data_ptr(), 7)
+
+            self.assertTrue(torch.equal(t_f[64:128], t_l[64:128]))
+            self.assertTrue(torch.equal(t_f[align + 128 : align + 192], t_l[align + 128 : align + 192]))
+            del t_l, t_f
+        finally:
+            if r_follower is not None:
+                r_follower.close()
+            if r_leader is not None:
+                r_leader.close()

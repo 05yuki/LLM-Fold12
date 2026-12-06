@@ -1554,4 +1554,49 @@ void gemma4_qkv_norm_rope_h16_m(const void* qkv, const void* q_w, const void* k_
       (const int64_t*)pos_ptr, (__half*)q_out, (__half*)k_out, (__half*)v_out,
       nq, nkv, D, rot_dim, eps);
 }
+
+size_t p12_l2_persist_max_bytes(int dev) {
+  int val = 0;
+  if (cudaDeviceGetAttribute(&val, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || val <= 0) {
+    return 0;
+  }
+  return (size_t)val;
+}
+
+int p12_l2_persist_pin(void* ptr, size_t nbytes, float hit_ratio, void* stream) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+  int max_l2 = 0, max_win = 0;
+  if (cudaDeviceGetAttribute(&max_l2, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || max_l2 <= 0) {
+    return 0;
+  }
+  if (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess || max_win <= 0) {
+    return 0;
+  }
+  if (ptr == nullptr || nbytes == 0) return 0;
+  // Cap L2 persisting reservation at 50% of hardware max so streaming KV/attention keeps L2 headroom.
+  size_t cap_l2 = (size_t)max_l2 >> 1;
+  if (cap_l2 == 0) cap_l2 = (size_t)max_l2;
+  size_t target_l2 = (nbytes < cap_l2) ? nbytes : cap_l2;
+  if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target_l2) != cudaSuccess) {
+    return 0;
+  }
+  size_t win_bytes = (nbytes < (size_t)max_win) ? nbytes : (size_t)max_win;
+  float hr = (hit_ratio > 0.0f && hit_ratio <= 1.0f) ? hit_ratio : 1.0f;
+  cudaStreamAttrValue attr{};
+  attr.accessPolicyWindow.base_ptr = ptr;
+  attr.accessPolicyWindow.num_bytes = win_bytes;
+  attr.accessPolicyWindow.hitRatio = hr;
+  attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+  attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+  return (cudaStreamSetAttribute((cudaStream_t)stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess)
+      ? 1
+      : 0;
+}
+
+void p12_l2_persist_reset(void* stream) {
+  cudaStreamAttrValue attr{};
+  attr.accessPolicyWindow.num_bytes = 0;
+  cudaStreamSetAttribute((cudaStream_t)stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+}
 }
