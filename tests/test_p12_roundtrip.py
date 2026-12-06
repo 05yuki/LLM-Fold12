@@ -408,5 +408,86 @@ class TestP12ProductionCUDA(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.p12_linear.pack_gpu(w_fp16, self.dev)
 
+
+    def test_pack_gpu_chunked_bit_identical_to_unchunked(self):
+        """Chunked pack_gpu (used for large lm_head) matches single-shot pack_gpu bit-for-bit."""
+        from yuzuri_1cat.hooks import p12_linear
+
+        torch = self.torch
+        torch.manual_seed(123)
+        w_bf = torch.randn(512, 256, dtype=torch.bfloat16) * 0.04
+        # Inject outliers across chunk boundaries
+        w_bf[10, 5] = torch.tensor(18.5, dtype=torch.bfloat16)
+        w_bf[199, 111] = torch.tensor(-22.0, dtype=torch.bfloat16)
+        w_bf[405, 255] = torch.tensor(1e-7, dtype=torch.bfloat16)
+        p_full = p12_linear.pack_gpu(w_bf, self.dev, chunk_rows=1024)
+        p_chunk = p12_linear.pack_gpu(w_bf, self.dev, chunk_rows=128)
+        self.assertEqual(p_full["lut_lo"], p_chunk["lut_lo"])
+        self.assertEqual(p_full["lut_hi"], p_chunk["lut_hi"])
+        self.assertEqual(p_full["n_esc"], p_chunk["n_esc"])
+        for k in ("sm", "ex", "rowptr", "ecol", "ev"):
+            self.assertTrue(torch.equal(p_full[k], p_chunk[k]), f"chunked pack_gpu mismatch on {k}")
+
+    def test_lm_head_p12_pack_apply_and_mtp_head_compat(self):
+        """Untied ParallelLMHead p12 packing saves VRAM, keeps _SCRATCH clean, matches ref for M<=12 & M>12,
+        and transiently unpacks for prepare_mtp_qpn8_head."""
+        import types
+        from yuzuri_1cat.hooks import p12_linear
+
+        torch = self.torch
+        torch.manual_seed(456)
+        p12_linear._ensure_custom_op()
+        R, C = 512, 256
+        w_bf = torch.randn(R, C, dtype=torch.bfloat16) * 0.04
+        w_bf[7, 13] = torch.tensor(14.0, dtype=torch.bfloat16)
+        w_bf[500, 200] = torch.tensor(-11.25, dtype=torch.bfloat16)
+
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(w_bf.clone(), requires_grad=False)
+        layer._p12_lm_head_state = dict(
+            done=False, non_bf16=False, params_dtype=torch.float16, dev=self.dev, rows=R, cols=C
+        )
+        prev_need = p12_linear._SCRATCH["need"]
+        ok = p12_linear._pack_lm_head(layer)
+        self.assertTrue(ok)
+        self.assertEqual(layer.weight.numel(), 0)
+        self.assertEqual(p12_linear._SCRATCH["need"], prev_need)
+
+        # Verify decode M=2 and large M=20 against exact BF16->FP32 reference
+        w_f32 = w_bf.to(self.dev, dtype=torch.float32)
+        for M in (2, 20):
+            x = torch.randn(M, C, device=self.dev, dtype=torch.float16) * 0.25
+            if M <= 12:
+                y = torch.ops.p12.linear(
+                    x, layer.p12_sm, layer.p12_ex, layer.p12_rowptr,
+                    layer.p12_ecol, layer.p12_ev, R, layer._p12_lut_lo, layer._p12_lut_hi,
+                )
+            else:
+                tw = p12_linear._unpack_lm_head_temp(layer, torch.float16, self.dev)
+                y = torch.mm(x, tw.t())
+                del tw
+            ref = x.float() @ w_f32.t()
+            rel = (y.float() - ref).abs().max().item() / (ref.abs().max().item() + 1e-6)
+            self.assertLess(rel, 5e-3, f"lm_head p12 mismatch at M={M}: rel={rel}")
+
+        # Verify _hook_sm70_mtp_head transient unpack & restoration
+        seen_shapes = []
+        fake_mod = types.SimpleNamespace()
+        def _fake_prep(head, hot=0, ranking_path=""):
+            seen_shapes.append((tuple(head.weight.shape), head.weight.dtype, head.weight.is_cuda))
+            return "QPN8_OK"
+        fake_mod.prepare_mtp_qpn8_head = _fake_prep
+        os.environ["YUZURI_1CAT_P12_LINEAR"] = "1"
+        p12_linear._hook_sm70_mtp_head(fake_mod)
+        res = fake_mod.prepare_mtp_qpn8_head(layer, 0, "")
+        self.assertEqual(res, "QPN8_OK")
+        self.assertEqual(seen_shapes, [((R, C), torch.float16, True)])
+        self.assertEqual(layer.weight.numel(), 0)
+
+        # Verify _hook_sm70_uva_embedding lowers 256 MiB floor to 128 MiB
+        uva_mod = types.SimpleNamespace(_MIN_AUTO_OFFLOAD_BYTES=256 << 20)
+        p12_linear._hook_sm70_uva_embedding(uva_mod)
+        self.assertEqual(uva_mod._MIN_AUTO_OFFLOAD_BYTES, 128 << 20)
+
 if __name__ == "__main__":
     unittest.main()

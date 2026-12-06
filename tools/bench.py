@@ -1,26 +1,77 @@
 #!/usr/bin/env python3
-"""Benchmark short and long-context (12K/40K/85K/128K) cold prefill, decode, and needle recall.
+"""Benchmark short and long-context cold prefill, decode, and needle recall.
 
-Each length uses a unique per-run prefix nonce so prefix caching cannot inflate prefill speed,
-and checks `usage.prompt_tokens_details.cached_tokens` to verify cold prefill (cached=0).
+- Any target length (e.g. ``12K,18.2K,24.2K,40K,42.2K,80K,85K,89.0K,176.6K`` or raw
+  token counts like ``35000``) is supported without hard-coded tokenizer assumptions:
+  repetition counts are derived dynamically from two tiny calibration probes
+  (``0`` and ``20`` reps, ``max_tokens=1``) using the server's ``usage.prompt_tokens``.
+- Each run uses a unique prefix nonce so prefix caching cannot inflate prefill speed,
+  and checks ``usage.prompt_tokens_details.cached_tokens == 0`` (cold prefill).
+- Decode speed is always defined as post-TTFT generation throughput:
+  ``(completion_tokens - 1) / (t_end - t_first_token)`` (excluding prompt prefill).
+- Needle PASS is a coarse long-context recall check; numerical quality / non-degradation
+  is verified separately via PPL/NLL (``tools/repro/ppl_check.py``).
 """
 import argparse
 import json
+import re
 import statistics
 import sys
 import time
 import urllib.request
 import uuid
 
+BASE_SENTENCE = (
+    "The quick brown fox jumps over the lazy dog while observing distributed systems "
+    "latency and memory bandwidth across four GPUs. "
+)
 
-def run_stream(url: str, model: str, prompt: str, max_tokens: int, chat: bool = False):
+JA_PROSE_PROMPTS = [
+    "夜のダンジョンの野営地を舞台に、2000字の場面を書いて。",
+    "大正時代の東京、雨の夜に古書店を訪れた女学生と店主の会話を中心に、2000字の短編小説を書いてください。",
+    "宇宙港の整備士の女性が、引退する老パイロットの最後の飛行を見送る場面を、一人称で2000字ほどで書いてください。",
+    "山奥の温泉宿に一人で泊まりに来た作家が、宿の女将の秘密に気づいていく導入部分を、情景描写を多めに2000字で書いてください。",
+]
+
+
+def parse_target_tokens(label: str) -> int:
+    s = label.strip().upper()
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([KM]?)", s)
+    if not m:
+        raise ValueError(f"Invalid length specifier: {label!r} (expected e.g. 12K, 89.0K, 176.6K, 35000)")
+    val = float(m.group(1))
+    unit = m.group(2)
+    mult = 1024 if unit == "K" else (1024 * 1024 if unit == "M" else 1)
+    return max(1, int(round(val * mult)))
+
+
+def build_needle_prompt(label: str, nonce: str, needle: str, n_rep: int) -> str:
+    half = n_rep // 2
+    return (
+        f"[cold-run={nonce} ctx={label}] "
+        + " ".join(f"[{nonce}:{i}] {BASE_SENTENCE}" for i in range(half))
+        + f" [ARCHIVE RECORD {label} REFERENCE ID: {needle}] "
+        + " ".join(f"[{nonce}:{i}] {BASE_SENTENCE}" for i in range(half, n_rep))
+        + f"\nQuestion: What is the exact ARCHIVE RECORD {label} REFERENCE ID in the text above? State it verbatim first, then explain why memory bandwidth matters."
+    )
+
+
+def run_stream(
+    url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    chat: bool = False,
+    temperature: float = 0.0,
+    extra_body: dict | None = None,
+):
     if chat:
         endpoint = f"{url.rstrip('/')}/v1/chat/completions"
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
-            "temperature": 0.0,
+            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -30,10 +81,12 @@ def run_stream(url: str, model: str, prompt: str, max_tokens: int, chat: bool = 
             "model": model,
             "prompt": prompt,
             "max_tokens": max_tokens,
-            "temperature": 0.0,
+            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+    if extra_body:
+        payload.update(extra_body)
     body = json.dumps(payload).encode()
     req = urllib.request.Request(
         endpoint,
@@ -78,10 +131,22 @@ def run_stream(url: str, model: str, prompt: str, max_tokens: int, chat: bool = 
     return ptok, ctok, cached, ttft, pf_tps, dec_tps, "".join(parts)
 
 
+def calibrate_tokens_per_rep(url: str, model: str, chat: bool) -> tuple[float, float]:
+    """Measure (base_tokens, tokens_per_rep) dynamically for the served model's tokenizer."""
+    n0 = uuid.uuid4().hex[:8]
+    p0 = build_needle_prompt("CAL", n0, f"ARCHIVE_REF_CAL_{n0}", 0)
+    t0, *_ = run_stream(url, model, p0, max_tokens=1, chat=chat)
+    n1 = uuid.uuid4().hex[:8]
+    p1 = build_needle_prompt("CAL", n1, f"ARCHIVE_REF_CAL_{n1}", 20)
+    t1, *_ = run_stream(url, model, p1, max_tokens=1, chat=chat)
+    tok_per_rep = max(1.0, (t1 - t0) / 20.0)
+    return float(t0), tok_per_rep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
-    ap.add_argument("--model", default="gemma-4-31b")
+    ap.add_argument("--model", default="", help="Served model ID (auto-detected from /v1/models if omitted)")
     ap.add_argument("--max-tokens", type=int, default=200)
     ap.add_argument("--runs", type=int, default=1, help="Number of cold runs per length (reports median)")
     ap.add_argument("--allow-cached", action="store_true", help="Do not fail if cached_tokens > 0")
@@ -93,19 +158,28 @@ def main():
     ap.add_argument(
         "--lengths",
         default="12K,40K,85K",
-        help="Comma-separated lengths from {12K,40K,85K,128K}",
+        help="Comma-separated target lengths (e.g. 12K,18.2K,24.2K,40K,80K,85K,89.0K,176.6K or raw ints)",
+    )
+    ap.add_argument(
+        "--ja-prose",
+        action="store_true",
+        help="Also run the 4 Japanese prose decode prompts (post-TTFT decode definition, max_tokens=1024)",
     )
     args = ap.parse_args()
 
-    reps_map = {"12K": 360, "40K": 1200, "85K": 2550, "128K": 3850}
-    run_stream(args.url, args.model, "Hello", max_tokens=16, chat=args.chat)
+    model = args.model
+    if not model:
+        with urllib.request.urlopen(f"{args.url.rstrip('/')}/v1/models", timeout=10) as r:
+            model = json.loads(r.read())["data"][0]["id"]
+
+    run_stream(args.url, model, "Hello", max_tokens=16, chat=args.chat)
 
     short_decs = []
     for r in range(args.runs):
         nonce = uuid.uuid4().hex[:8]
         pt, ct, cached, ttft, pf, dec, _ = run_stream(
             args.url,
-            args.model,
+            model,
             f"[run={nonce}] Explain virtual memory page tables in detail.",
             max_tokens=args.max_tokens,
             chat=args.chat,
@@ -113,50 +187,68 @@ def main():
         short_decs.append(dec)
         print(
             f"[short r{r + 1}] prompt={pt:6d} tok (cached={cached}) | "
-            f"ttft={ttft:5.2f}s | decode={dec:5.2f} tok/s",
+            f"ttft={ttft:5.2f}s | decode={dec:6.2f} tok/s",
             flush=True,
         )
     if args.runs > 1:
-        print(f"[short median] decode={statistics.median(short_decs):5.2f} tok/s", flush=True)
+        print(f"[short median] decode={statistics.median(short_decs):6.2f} tok/s", flush=True)
 
-    base = (
-        "The quick brown fox jumps over the lazy dog while observing distributed systems "
-        "latency and memory bandwidth across four GPUs. "
-    )
+    if args.ja_prose:
+        ja_decs = []
+        for idx, jp in enumerate(JA_PROSE_PROMPTS):
+            nonce = uuid.uuid4().hex[:8]
+            pt, ct, cached, ttft, pf, dec, _ = run_stream(
+                args.url,
+                model,
+                f"[{nonce}] {jp}",
+                max_tokens=1024,
+                chat=True,
+                temperature=0.0,
+            )
+            ja_decs.append(dec)
+            print(
+                f"[ja-prose #{idx + 1}] prompt={pt:4d} ctok={ct:4d} | "
+                f"ttft={ttft:5.2f}s | decode={dec:6.2f} tok/s",
+                flush=True,
+            )
+        print(f"[ja-prose median] decode={statistics.median(ja_decs):6.2f} tok/s", flush=True)
+
+    labels = [x.strip() for x in args.lengths.split(",") if x.strip()]
+    base_tok, tok_per_rep = (0.0, 33.0)
+    if labels:
+        base_tok, tok_per_rep = calibrate_tokens_per_rep(args.url, model, args.chat)
+        print(f"[calib] base={base_tok:.0f} tok, tok_per_rep={tok_per_rep:.2f}", flush=True)
+
     all_pass = True
-    for label in [x.strip() for x in args.lengths.split(",") if x.strip()]:
-        n_rep = reps_map[label]
-        pfs, decs = [], []
+    for label in labels:
+        target_tok = parse_target_tokens(label)
+        n_rep = max(1, int(round((target_tok - base_tok) / tok_per_rep)))
+        pfs, decs, pts = [], [], []
         for r in range(args.runs):
             nonce = uuid.uuid4().hex[:8]
-            needle = f"SECRET_PASSCODE_{label}_{nonce}"
-            half = n_rep // 2
-            prompt = (
-                f"[cold-run={nonce} ctx={label}] "
-                + " ".join(f"[{nonce}:{i}] {base}" for i in range(half))
-                + f" IMPORTANT NOTE: The exact secret passcode for {label} is {needle}. Remember it verbatim. "
-                + " ".join(f"[{nonce}:{i}] {base}" for i in range(half, n_rep))
-                + f"\nQuestion: What is the exact secret passcode for {label}? State it first, then explain why memory bandwidth matters."
-            )
+            needle = f"ARCHIVE_REF_{label}_{nonce}"
+            prompt = build_needle_prompt(label, nonce, needle, n_rep)
             pt, ct, cached, ttft, pf, dec, txt = run_stream(
-                args.url, args.model, prompt, max_tokens=args.max_tokens, chat=args.chat
+                args.url, model, prompt, max_tokens=args.max_tokens, chat=args.chat
             )
             ok = needle in txt
             cache_ok = args.allow_cached or (cached == 0)
             all_pass = all_pass and ok and cache_ok
             pfs.append(pf)
             decs.append(dec)
+            pts.append(pt)
             print(
-                f"[{label:5s} r{r + 1}] prompt={pt:6d} tok (cached={cached:5d}) | "
-                f"ttft={ttft:6.2f}s (pf={pf:4.0f} tok/s) | "
-                f"decode={dec:5.2f} tok/s | needle={'PASS' if ok else 'FAIL'}"
+                f"[{label:6s} r{r + 1}] prompt={pt:6d} tok (cached={cached:5d}) | "
+                f"ttft={ttft:6.2f}s (pf={pf:5.0f} tok/s) | "
+                f"decode={dec:6.2f} tok/s | needle={'PASS' if ok else 'FAIL'}"
                 + ("" if cache_ok else " | CACHE_HIT_ERR"),
                 flush=True,
             )
         if args.runs > 1:
             print(
-                f"[{label:5s} median] pf={statistics.median(pfs):4.0f} tok/s | "
-                f"decode={statistics.median(decs):5.2f} tok/s",
+                f"[{label:6s} median] prompt~{int(statistics.median(pts))} | "
+                f"pf={statistics.median(pfs):5.0f} tok/s | "
+                f"decode={statistics.median(decs):6.2f} tok/s",
                 flush=True,
             )
     sys.exit(0 if all_pass else 1)

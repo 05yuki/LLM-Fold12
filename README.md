@@ -34,8 +34,8 @@ MODEL=/path/to/gemma-4-26B-A4B-it CTX=131072 ./serve.sh
 MODEL=/path/to/gemma-4-31B-it CTX=86016 ./serve.sh
 MODEL=/path/to/Qwen3.8-27B CTX=131072 MTP=3 ./serve.sh
 
-# 3. Verify cold prefill (cached_tokens == 0), decode speed, and needle recall (use --chat for -it models)
-python3 tools/bench.py --url http://127.0.0.1:8000 --model <served-name> --chat --lengths 12K,40K,85K
+# 3. Verify cold prefill (cached_tokens == 0), post-TTFT decode speed, and needle recall (supports any lengths, e.g. 12K,40K,85K or 18.2K,89.0K,176.6K)
+python3 tools/bench.py --url http://127.0.0.1:8000 --chat --runs 2 --lengths 12K,40K,85K
 
 # 4. Reproduce Quality Check PPL and standalone CUDA kernel benchmarks
 python3 tools/repro/ppl_check.py --url http://127.0.0.1:8000 --model <served-name>
@@ -60,15 +60,15 @@ Hooks attach via seam-checked runtime inspection (`python/yuzuri_1cat/_seam.py`)
 
 ## Measured Results on 4× Tesla V100-SXM2-16GB (64 GB Total VRAM, 1Cat-vLLM `main` `f3a1e1f5`)
 
-All rows were measured on 2026-12-05–06 under `MEM_GUARD=1` with `1Cat-vLLM main` (`f3a1e1f5`, `v1.6.0` + `#1728`), launching `serve.sh` with only `MODEL`, `CTX`, and `MTP` (`tools/plan_launch.py` derived `UTIL`, `CHUNK`, `OVERFLOW_KV_GB`, and `GEMM_ATTN_KB` automatically). Numbers are 2-run medians on cold prompts (`cached_tokens == 0`).
+All rows were measured on 2026-12-06 under `MEM_GUARD=1` with `1Cat-vLLM main` (`f3a1e1f5`, `v1.6.0` + `#1728`), launching `serve.sh` with only `MODEL`, `CTX`, and `MTP` (`tools/plan_launch.py` derived `UTIL`, `CHUNK`, `OVERFLOW_KV_GB`, and `GEMM_ATTN_KB` automatically). Numbers are 2-run medians via `tools/bench.py --chat --runs 2` on cold prompts (`cached_tokens == 0`); decode speed is post-TTFT `(completion_tokens - 1) / (t_end - t_first_token)` excluding prefill, and needle PASS is a coarse recall check (output quality is verified separately via PPL/NLL below).
 
 | Model | Architecture | Raw BF16 | Stock 1Cat-vLLM (FP16, same 4× V100) | LLM-Fold12 Packed / GPU | GPU KV Pool | Short Decode | Long-Context (Cold Prefill / Decode / Needle) |
 |---|---|---:|---|---:|---:|---:|---|
-| **Qwen4-35B-A3B** | 256-expert MoE + GDN + QSA + 20B PLE | 105.8 GB | OOM | 13.05 GiB (32K) / 13.10 GiB (512K) | 35.2K GPU / 578.9K overflow | 201.5 tok/s (32K MTP3) / 208.8 tok/s (512K MTP3) | 32K: 24.2K `4,636` / `203.0` PASS · 512K overflow: 18.2K `5,967` / `184.2` PASS · 89.0K `3,593` / `96.5` PASS · 176.6K `2,274` / `90.2` PASS |
-| **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | 67.0 GB | OOM | 12.21 GiB | 217.2K `p12-KV` (100% GPU) | 147.3 tok/s (no MTP) | 12K: `5,462` / `139.7` PASS · 40K: `4,619` / `123.2` PASS · 85K: `3,351` / `102.4` PASS |
-| **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` (`--enforce-eager`; default compile hits [1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664)) | 9.46 GiB | 478.1K `p12-KV` (100% GPU) | 150.9 tok/s (no MTP) | 12K: `5,435` / `129.7` PASS · 40K: `4,580` / `121.8` PASS · 85K: `3,673` / `115.3` PASS |
-| **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | OOM | 11.32 GiB | 95.2K `p12-KV` (100% GPU) | 40.6 tok/s (no MTP) | 12K: `1,623` / `36.9` PASS · 40K: `1,280` / `34.5` PASS · 80K: `979` / `31.9` PASS |
-| **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | OOM | 10.24 GiB | 220.9K `p12-KV` (100% GPU) | 100.2 tok/s (built-in MTP3) | 12K: `2,500` / `89.1` PASS · 40K: `1,902` / `74.6` PASS · 85K: `1,332` / `60.5` PASS |
+| **Qwen4-35B-A3B** | 256-expert MoE + GDN + QSA + 20B PLE | 105.8 GB | OOM | 12.86 GiB (32K) / 12.92 GiB (512K) | 52.7K GPU / 601.7K overflow | 255.7 tok/s (32K MTP3) / 249.6 tok/s (512K MTP3) | 32K: 24.6K `6,987` / `244.3` PASS · 512K overflow: 19.2K `7,428` / `241.2` PASS · 92.1K `5,100` / `163.7` PASS · 191.6K `2,422` / `131.1` PASS |
+| **Qwen3.5-35B-A3B** | 256-expert MoE + GDN | 67.0 GB | OOM | 12.11 GiB | 239.7K `p12-KV` (100% GPU) | 163.0 tok/s (no MTP) | 12K: `5,798` / `155.9` PASS · 40K: `5,494` / `132.2` PASS · 85K: `3,759` / `105.2` PASS |
+| **Gemma 4 26B-A4B-it** | 128-expert GeGLU MoE (SWA + Global) | 48.1 GB | `12.27 GiB/GPU` · `182K` KV · `41.6 tok/s` (`--enforce-eager`; default compile hits [1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664)) | 9.38 GiB | 493.7K `p12-KV` (100% GPU) | 162.3 tok/s (no MTP) | 12K: `5,888` / `137.3` PASS · 40K: `5,010` / `127.4` PASS · 85K: `3,910` / `111.4` PASS |
+| **Gemma 4 31B-it** | Dense (SWA `D=256` + Global `D=512`) | 62.1 GB | OOM | 11.32 GiB | 95.2K `p12-KV` (100% GPU) | 50.8 tok/s (no MTP) | 12K: `1,598` / `44.7` PASS · 40K: `1,272` / `41.5` PASS · 80K: `997` / `37.6` PASS |
+| **Qwen3.8-27B** | Dense Hybrid (GDN + Full) | 52.0 GB | OOM | 9.77 GiB | 271.5K `p12-KV` (100% GPU) | 137.9 tok/s (built-in MTP3) | 12K: `2,458` / `108.0` PASS · 40K: `1,868` / `89.1` PASS · 85K: `1,329` / `64.1` PASS |
 
 ## Measured Results on Single RTX 5070 Ti 16GB (`sm_120` Blackwell, Upstream `vllm 0.34.0`)
 
@@ -139,8 +139,8 @@ Warm load with `P12_CACHE=1` takes 59–66 s, and `p12_ple` registers its packed
 
 Core `p12` linear, MoE, and KV hooks attach via seam-checked runtime hooks (`python/yuzuri_1cat/_seam.py`) and step aside if signatures do not match:
 
-1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (replacing packed `.weight` with an empty placeholder `Parameter`), `UnquantizedEmbeddingMethod` (`lm_head` 128-bit `uint4` FP16 GEMV), and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Includes optional Gemma 4 fused attention/layer hooks (`YUZURI_1CAT_P12_GEMMA4_FUSE=0` to disable).
-2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` (both `unquantized_fused_moe_method` and legacy `layer`) for gated MoE (`silu` / `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`).
+1. **`p12_linear` + `csrc/p12_v2.cu`** — Hooks `UnquantizedLinearMethod` (≥2M-element BF16 projections, replacing packed `.weight` with an empty placeholder `Parameter`), untied `ParallelLMHead` (`p12` chunked packing + `gemv_p12_h16` with `MTPQPN8Head` compatibility), `sm70_uva_embedding` untied offload fallback, and standard SwiGLU/GeGLU MLPs (`LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP`). Includes optional Gemma 4 fused attention/layer hooks (`YUZURI_1CAT_P12_GEMMA4_FUSE=0` to disable).
+2. **`p12_moe` + `csrc/p12_moe.cu`** — Hooks `UnquantizedFusedMoEMethod` (both `unquantized_fused_moe_method` and legacy `layer`) for gated MoE (`silu` / `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`) with zero-sync GPU expert grouping on decode and fused SMEM-PRMT + FP16 WMMA (`MT=128, BK=64`) on SM70 prefill.
 3. **`p12_kv` + `csrc/p12_kv.cu`** — 12-bit BF16-precision KV cache inside `TRITON_ATTN` (5D `1Cat-vLLM` layout + 4D upstream `vllm` `main` `55298a8` `customize_spec` layout) + Shared-KV Multi-Query cooperative FlashDecoding.
 4. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`**, **`triton_gemm_prefill`**, **`triton_decode_segments`** — SM70/SM75 `TRITON_ATTN` decode & prefill kernels (disabled automatically on SM80+).
 5. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier pinned-RAM KV overflow and power-of-2 hybrid KV block scaling (`kv_cache_utils` + upstream `kv_cache_planning`).

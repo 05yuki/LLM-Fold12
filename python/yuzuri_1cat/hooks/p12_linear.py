@@ -222,43 +222,113 @@ def lut_to_i64_pair(exp_lut) -> tuple[int, int]:
     )
 
 
-def pack_gpu(w_cpu, dev):
-    """Bit-exact GPU p12 packing using a Top-15 Exponent LUT (code 15 = 0.0 / escape)."""
+def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
+    """Bit-exact GPU p12 packing using a Top-15 Exponent LUT (code 15 = 0.0 / escape).
+
+    For large matrices (e.g. lm_head [62080, 2048]), processes in row chunks to bound
+    temporary GPU workspace (~250 MiB peak instead of ~1.5 GiB) while producing
+    bit-identical sm/ex/CSR/LUT output.
+    """
     import torch
 
     if w_cpu.dtype != torch.bfloat16:
         raise TypeError(f"p12 pack_gpu requires torch.bfloat16 weights, got {w_cpu.dtype}")
-    w = w_cpu.to(dev)
-    R, C = w.shape
-    u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-    e = (u >> 7) & 0xFF
-    nz_val = (u != 0) & (u != 0x8000)
-    h = torch.bincount(e[nz_val], minlength=256)
+    R, C = int(w_cpu.shape[0]), int(w_cpu.shape[1])
+    if R <= chunk_rows:
+        w = w_cpu.to(dev)
+        u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        e = (u >> 7) & 0xFF
+        nz_val = (u != 0) & (u != 0x8000)
+        h = torch.bincount(e[nz_val], minlength=256)
+        top15 = torch.topk(h, 15).indices.sort().values
+        exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
+        exp_lut[:15] = top15.to(torch.uint8)
+        inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
+        inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
+        code_u8 = torch.where(nz_val, inv[e], torch.full((R, C), 15, dtype=torch.uint8, device=dev))
+        esc = (code_u8 == 15) & nz_val
+        sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+        sm = torch.where(code_u8 == 15, torch.zeros_like(sm), sm)
+        ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
+        idx = esc.nonzero(as_tuple=False)
+        rows, cols = idx[:, 0], idx[:, 1]
+        rowptr = torch.zeros(R + 1, dtype=torch.int32, device=dev)
+        if rows.numel() > 0:
+            rowptr[1:] = torch.bincount(rows, minlength=R).cumsum(0).to(torch.int32)
+        ebits = u[rows, cols].to(torch.int16)
+        ev = ebits.view(torch.bfloat16).float()
+        n_esc = int(esc.sum().item())
+        lut_lo, lut_hi = lut_to_i64_pair(exp_lut.cpu().tolist())
+        del w, u, e, nz_val, h, top15, inv, code_u8, esc, idx, rows, ebits
+        return dict(
+            sm=sm,
+            ex=ex,
+            rowptr=rowptr,
+            ecol=cols.to(torch.int32),
+            ev=ev,
+            exp_lut=exp_lut,
+            lut_lo=lut_lo,
+            lut_hi=lut_hi,
+            shape=(R, C),
+            n_esc=n_esc,
+        )
+
+    # Pass 1: exact global exponent histogram over row chunks
+    h = torch.zeros(256, dtype=torch.int64, device=dev)
+    for r0 in range(0, R, chunk_rows):
+        r1 = min(R, r0 + chunk_rows)
+        wc = w_cpu[r0:r1].to(dev)
+        u = wc.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        e = (u >> 7) & 0xFF
+        nz_val = (u != 0) & (u != 0x8000)
+        h += torch.bincount(e[nz_val], minlength=256)
+        del wc, u, e, nz_val
     top15 = torch.topk(h, 15).indices.sort().values
     exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
     exp_lut[:15] = top15.to(torch.uint8)
     inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
     inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
-    code_u8 = torch.where(nz_val, inv[e], torch.full((R, C), 15, dtype=torch.uint8, device=dev))
-    esc = (code_u8 == 15) & nz_val
-    sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
-    sm = torch.where(code_u8 == 15, torch.zeros_like(sm), sm)
-    ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
-    idx = esc.nonzero(as_tuple=False)
-    rows, cols = idx[:, 0], idx[:, 1]
-    rowptr = torch.zeros(R + 1, dtype=torch.int32, device=dev)
-    if rows.numel() > 0:
-        rowptr[1:] = torch.bincount(rows, minlength=R).cumsum(0).to(torch.int32)
-    ebits = u[rows, cols].to(torch.int16)
-    ev = ebits.view(torch.bfloat16).float()
-    n_esc = int(esc.sum().item())
     lut_lo, lut_hi = lut_to_i64_pair(exp_lut.cpu().tolist())
-    del w, u, e, nz_val, h, top15, inv, code_u8, esc, idx, rows, ebits
+
+    # Pass 2: pack sm/ex directly into final GPU tensors + collect CSR escapes per chunk
+    sm = torch.empty((R, C), dtype=torch.uint8, device=dev)
+    ex = torch.empty((R, C // 2), dtype=torch.uint8, device=dev)
+    row_counts = torch.zeros(R, dtype=torch.int32, device=dev)
+    ecol_parts = []
+    ev_parts = []
+    n_esc = 0
+    for r0 in range(0, R, chunk_rows):
+        r1 = min(R, r0 + chunk_rows)
+        nr = r1 - r0
+        wc = w_cpu[r0:r1].to(dev)
+        u = wc.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        e = (u >> 7) & 0xFF
+        nz_val = (u != 0) & (u != 0x8000)
+        code_u8 = torch.where(nz_val, inv[e], torch.full((nr, C), 15, dtype=torch.uint8, device=dev))
+        esc = (code_u8 == 15) & nz_val
+        sm_c = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+        sm[r0:r1] = torch.where(code_u8 == 15, torch.zeros_like(sm_c), sm_c)
+        ex[r0:r1] = code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)
+        idx = esc.nonzero(as_tuple=False)
+        if idx.numel() > 0:
+            rows_c, cols_c = idx[:, 0], idx[:, 1]
+            row_counts[r0:r1] = torch.bincount(rows_c, minlength=nr).to(torch.int32)
+            ebits = u[rows_c, cols_c].to(torch.int16)
+            ecol_parts.append(cols_c.to(torch.int32))
+            ev_parts.append(ebits.view(torch.bfloat16).float())
+            n_esc += int(rows_c.numel())
+            del rows_c, cols_c, ebits
+        del wc, u, e, nz_val, code_u8, esc, sm_c, idx
+    rowptr = torch.zeros(R + 1, dtype=torch.int32, device=dev)
+    rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
+    ecol = torch.cat(ecol_parts, dim=0) if ecol_parts else torch.empty(0, dtype=torch.int32, device=dev)
+    ev = torch.cat(ev_parts, dim=0) if ev_parts else torch.empty(0, dtype=torch.float32, device=dev)
+    del h, top15, inv, row_counts, ecol_parts, ev_parts
     return dict(
         sm=sm,
         ex=ex,
         rowptr=rowptr,
-        ecol=cols.to(torch.int32),
+        ecol=ecol,
         ev=ev,
         exp_lut=exp_lut,
         lut_lo=lut_lo,
@@ -686,7 +756,7 @@ def _hook(m) -> None:
     import torch
 
     _ensure_custom_op()
-    min_weights = int(os.environ.get("P12_MIN_WEIGHTS", str(1 << 22)))
+    min_weights = int(os.environ.get("P12_MIN_WEIGHTS", str(1 << 21)))
 
     def _make_create(orig):
         def create_weights(
@@ -704,7 +774,15 @@ def _hook(m) -> None:
             # Prefer explicit layer prefix/class checks; fall back to caller module check only as last resort.
             _skip_draft = False
             _prefix = str(getattr(layer, "prefix", "") or "").lower()
-            if "dflash" in _prefix or "draft_model" in _prefix:
+            if (
+                "dflash" in _prefix
+                or "draft_model" in _prefix
+                or "hyper_connection" in _prefix
+                or "input_mix_weight" in _prefix
+                or _prefix.startswith("mtp.")
+                or ".mtp." in _prefix
+                or getattr(layer, "_hc_cpu_staging", False)
+            ):
                 _skip_draft = True
             else:
                 try:
@@ -922,6 +1000,106 @@ def _hook_gemma4_mlp(m) -> None:
         _seam.wrap(layer_cls, "forward", ["self", "positions", "hidden_states", "residual", "..."], _make_layer_forward)
 
 
+def _is_explicitly_untied_embeddings() -> bool:
+    """Return True only when vllm_config explicitly reports tie_word_embeddings=False."""
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None:
+            return False
+        mcfg = getattr(cfg, "model_config", None)
+        tcfg = getattr(mcfg, "hf_text_config", None) or getattr(mcfg, "hf_config", None)
+        if tcfg is None:
+            return False
+        tied = getattr(tcfg, "tie_word_embeddings", None)
+        return tied is False
+    except Exception:
+        return False
+
+
+def _pack_lm_head(layer) -> bool:
+    """Pack an untied ParallelLMHead CPU BF16 weight into GPU p12 without enlarging _SCRATCH."""
+    import torch
+
+    st = getattr(layer, "_p12_lm_head_state", None)
+    if st is None or st["done"]:
+        return False
+    w_param = getattr(layer, "weight", None)
+    if not isinstance(w_param, torch.Tensor):
+        st["done"] = True
+        return False
+    w = w_param.data
+    if w.numel() == 0:
+        st["done"] = True
+        return False
+    dev = st["dev"]
+    if st["non_bf16"] or w.dtype != torch.bfloat16:
+        layer.weight.data = w.to(device=dev, dtype=st["params_dtype"])
+        st["done"] = True
+        return False
+    p = pack_gpu(w, dev, chunk_rows=16384)
+    for k in ("sm", "ex", "rowptr", "ecol", "ev"):
+        layer.register_buffer("p12_" + k, p[k], persistent=False)
+    layer._p12_rows = int(p["shape"][0])
+    layer._p12_cols = int(p["shape"][1])
+    layer._p12_lut_lo = p["lut_lo"]
+    layer._p12_lut_hi = p["lut_hi"]
+    nbytes = (
+        p["sm"].numel()
+        + p["ex"].numel()
+        + p["rowptr"].numel() * 4
+        + p["ecol"].numel() * 4
+        + p["ev"].numel() * 4
+    )
+    fp16_bytes = w.numel() * 2
+    _TOT["n"] += 1
+    _TOT["packed"] += nbytes
+    _TOT["fp16"] += fp16_bytes
+    _TOT["esc"] += p["n_esc"]
+    # Intentionally do NOT bump _SCRATCH["need"] with lm_head size (saves ~242 MiB/GPU).
+    layer.weight = torch.nn.Parameter(
+        torch.empty((0, layer._p12_cols), dtype=st["params_dtype"], device=dev),
+        requires_grad=False,
+    )
+    del w
+    torch.cuda.empty_cache()
+    st["done"] = True
+    print(
+        f"[yuzuri-1cat:p12_linear] packed lm_head [{layer._p12_rows}, {layer._p12_cols}]: "
+        f"{fp16_bytes / (1 << 20):.1f} MiB -> {nbytes / (1 << 20):.1f} MiB "
+        f"(-{(fp16_bytes - nbytes) / (1 << 20):.1f} MiB/GPU, esc={p['n_esc']})",
+        flush=True,
+    )
+    return True
+
+
+def _unpack_lm_head_temp(layer, dtype, dev):
+    """Temporarily unpack a p12-packed lm_head into a transient FP16/BF16 GPU tensor."""
+    import torch
+
+    lib = _lib()
+    rows = int(layer._p12_rows)
+    cols = int(layer._p12_cols)
+    rp_ptr = _ptr(layer.p12_rowptr) if layer.p12_ecol.numel() > 0 else ctypes.c_void_p(0)
+    stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    if dtype == torch.bfloat16 and hasattr(lib, "unpack_bf16_u16"):
+        buf = torch.empty((rows, cols), dtype=torch.bfloat16, device=dev)
+        lib.unpack_bf16_u16(
+            _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
+            _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
+            rows, cols, layer._p12_lut_lo, layer._p12_lut_hi, stream,
+        )
+        return buf
+    buf = torch.empty((rows, cols), dtype=torch.float16, device=dev)
+    lib.unpack_h16(
+        _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
+        _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
+        rows, cols, layer._p12_lut_lo, layer._p12_lut_hi, stream,
+    )
+    return buf
+
+
 def _hook_lm_head(m) -> None:
     cls = getattr(m, "UnquantizedEmbeddingMethod", None)
     if cls is None:
@@ -932,8 +1110,121 @@ def _hook_lm_head(m) -> None:
 
     import torch
 
+    _ensure_custom_op()
+
+    def _make_create(orig):
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra,
+        ):
+            rows, cols = sum(output_partition_sizes), input_size_per_partition
+            _prefix = str(getattr(layer, "prefix", "") or "").lower()
+            _is_lm = (
+                layer.__class__.__name__ == "ParallelLMHead"
+                and rows >= 16384
+                and (cols & 15) == 0
+                and params_dtype in (torch.float16, torch.bfloat16)
+                and "dflash" not in _prefix
+                and "draft_model" not in _prefix
+                and not _prefix.startswith("mtp.")
+                and ".mtp." not in _prefix
+                and _is_explicitly_untied_embeddings()
+                and "weight_loader" in extra
+            )
+            if not _is_lm:
+                if (
+                    layer.__class__.__name__ != "ParallelLMHead"
+                    and _prefix.rsplit(".", 1)[-1] == "embed_tokens"
+                    and _is_explicitly_untied_embeddings()
+                ):
+                    layer._yuzuri_untied_embed = True
+                return orig(
+                    self,
+                    layer,
+                    input_size_per_partition,
+                    output_partition_sizes,
+                    input_size,
+                    output_size,
+                    params_dtype,
+                    **extra,
+                )
+            loader = extra.pop("weight_loader")
+            dev = torch.empty(0).device
+            st = dict(
+                done=False,
+                non_bf16=False,
+                params_dtype=params_dtype,
+                dev=dev if dev.type == "cuda" else torch.device("cuda"),
+                rows=rows,
+                cols=cols,
+            )
+
+            def wl(param, *a, **k):
+                lw = a[0] if a else k.get("loaded_weight")
+                if lw is not None and lw.dtype != torch.bfloat16:
+                    st["non_bf16"] = True
+                if param.numel() == 0:
+                    alloc_dtype = st["params_dtype"] if st["non_bf16"] else torch.bfloat16
+                    param.data = torch.empty((rows, cols), dtype=alloc_dtype, device="cpu")
+                loader(param, *a, **k)
+
+            weight = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="cpu"),
+                requires_grad=False,
+            )
+            m.set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0, "weight_loader": wl})
+            layer.register_parameter("weight", weight)
+            m.set_weight_attrs(weight, extra)
+            layer._p12_lm_head_state = st
+
+        return create_weights
+
+    def _make_proc(orig):
+        def process_weights_after_loading(self, layer):
+            if hasattr(layer, "_p12_lm_head_state"):
+                _pack_lm_head(layer)
+            return orig(self, layer)
+
+        return process_weights_after_loading
+
     def _make_apply(orig):
         def apply(self, layer, x, bias=None):
+            if hasattr(layer, "_p12_lut_lo"):
+                x2 = x.reshape(-1, x.shape[-1])
+                M = int(x2.shape[0])
+                rows = int(layer._p12_rows)
+                if M <= int(os.environ.get("P12_GEMV_MAX", "12")):
+                    out = torch.ops.p12.linear(
+                        x2,
+                        layer.p12_sm,
+                        layer.p12_ex,
+                        layer.p12_rowptr,
+                        layer.p12_ecol,
+                        layer.p12_ev,
+                        rows,
+                        layer._p12_lut_lo,
+                        layer._p12_lut_hi,
+                    )
+                else:
+                    use_bf16 = x2.dtype == torch.bfloat16
+                    comp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+                    xc = x2 if x2.dtype == comp_dtype else x2.to(comp_dtype)
+                    tmp_w = _unpack_lm_head_temp(layer, comp_dtype, x.device)
+                    try:
+                        out = torch.mm(xc, tmp_w.t())
+                    finally:
+                        del tmp_w
+                    if out.dtype != x.dtype:
+                        out = out.to(x.dtype)
+                if bias is not None:
+                    out = out + bias
+                return out.reshape(*x.shape[:-1], rows)
             if (
                 bias is None
                 and x.ndim == 2
@@ -961,7 +1252,101 @@ def _hook_lm_head(m) -> None:
 
         return apply
 
+    if hasattr(cls, "create_weights"):
+        _seam.wrap(cls, "create_weights", ["self", "layer", "..."], _make_create)
+    if hasattr(cls, "process_weights_after_loading"):
+        _seam.wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_proc)
     _seam.wrap(cls, "apply", ["self", "layer", "x", "..."], _make_apply)
+
+
+def _hook_sm70_uva_embedding(m) -> None:
+    """Lower SM70 UVA untied embed_tokens auto-offload floor to 128 MiB/GPU (covers Qwen4 242.5 MiB)
+    and propagate the verified untied flag captured during create_weights."""
+    if not _enabled():
+        return
+    cur = getattr(m, "_MIN_AUTO_OFFLOAD_BYTES", None)
+    if isinstance(cur, int) and cur > (128 << 20):
+        m._MIN_AUTO_OFFLOAD_BYTES = 128 << 20
+    if hasattr(m, "maybe_offload_sm70_uva_embedding") and hasattr(m, "_is_tied_word_embeddings"):
+        orig_tied = m._is_tied_word_embeddings
+
+        def _make_offload(orig):
+            def maybe_offload_sm70_uva_embedding(layer):
+                if getattr(layer, "_yuzuri_untied_embed", False):
+                    w = getattr(layer, "weight", None)
+                    wb = int(w.numel() * w.element_size()) if w is not None else 0
+                    m._is_tied_word_embeddings = lambda _dev: False
+                    try:
+                        ok = orig(layer)
+                    finally:
+                        m._is_tied_word_embeddings = orig_tied
+                    if ok and wb > 0:
+                        print(
+                            f"[yuzuri-1cat:p12_linear] offloaded {getattr(layer, 'prefix', 'embed_tokens')} "
+                            f"to SM70 UVA pinned host memory (-{wb / (1 << 20):.1f} MiB/GPU)",
+                            flush=True,
+                        )
+                    return ok
+                return orig(layer)
+
+            return maybe_offload_sm70_uva_embedding
+
+        _seam.wrap(m, "maybe_offload_sm70_uva_embedding", ["layer"], _make_offload)
+
+
+def _hook_sm70_mtp_head(m) -> None:
+    """Allow prepare_mtp_qpn8_head to quantize a p12-packed lm_head via transient FP16 unpack."""
+    if not _enabled() or not hasattr(m, "prepare_mtp_qpn8_head"):
+        return
+    import torch
+
+    def _make_prep(orig):
+        def prepare_mtp_qpn8_head(head, hot: int = 0, ranking_path: str = ""):
+            if hasattr(head, "_p12_lut_lo") and getattr(head, "weight", None) is not None and head.weight.numel() == 0:
+                dev = head.p12_sm.device
+                tmp_w = _unpack_lm_head_temp(head, torch.float16, dev)
+                cached = getattr(head, "_yuzuri_shared_qpn8", None)
+                if cached is not None:
+                    tmp_w._sm70_shared_qpn8 = cached
+                orig_w = head.weight
+                head.weight = torch.nn.Parameter(tmp_w, requires_grad=False)
+                try:
+                    res = orig(head, hot, ranking_path)
+                    if hasattr(tmp_w, "_sm70_shared_qpn8"):
+                        head._yuzuri_shared_qpn8 = tmp_w._sm70_shared_qpn8
+                    return res
+                finally:
+                    head.weight = orig_w
+                    del tmp_w
+                    torch.cuda.empty_cache()
+            return orig(head, hot, ranking_path)
+
+        return prepare_mtp_qpn8_head
+
+    _seam.wrap(m, "prepare_mtp_qpn8_head", ["head", "..."], _make_prep)
+
+    qpn8_cls = getattr(m, "MTPQPN8Head", None)
+    if qpn8_cls is not None and hasattr(qpn8_cls, "apply"):
+        def _make_qpn8_apply(orig):
+            def apply(self, layer, x, bias=None):
+                p12_rows = getattr(getattr(self, "head", None), "_p12_rows", None)
+                if p12_rows is not None and getattr(self.weight, "shape", (1,))[0] == 0:
+                    rows = x.numel() // x.shape[-1]
+                    if x.dtype != torch.float16 or not 1 <= rows <= 32:
+                        return self.head.quant_method.apply(self.head, x, bias)
+                    x2 = x.reshape(rows, x.shape[-1]).contiguous()
+                    out = x.new_empty(rows, int(p12_rows))
+                    m.ops.fp8_qpn8_gemm_sm70_out(
+                        out, x2, self.codes, self.scales, 8 if rows <= 16 else 16, 2, True, False
+                    )
+                    if bias is not None:
+                        out.add_(bias)
+                    return out.reshape(*x.shape[:-1], int(p12_rows))
+                return orig(self, layer, x, bias)
+
+            return apply
+
+        _seam.wrap(qpn8_cls, "apply", ["self", "layer", "x", "..."], _make_qpn8_apply)
 
 
 def _make_swiglu_mlp_hook(cls_name: str):
@@ -1018,3 +1403,5 @@ _finder.after_import("vllm.model_executor.models.llama", _make_swiglu_mlp_hook("
 _finder.after_import("vllm.model_executor.models.qwen2", _make_swiglu_mlp_hook("Qwen2MLP"), hook_name=HOOK)
 _finder.after_import("vllm.model_executor.models.qwen3", _make_swiglu_mlp_hook("Qwen3MLP"), hook_name=HOOK)
 _finder.after_import("vllm.model_executor.layers.vocab_parallel_embedding", _hook_lm_head, hook_name=HOOK)
+_finder.after_import("vllm.model_executor.layers.sm70_uva_embedding", _hook_sm70_uva_embedding, hook_name=HOOK)
+_finder.after_import("vllm.models.qwen4_exp.nvidia.sm70_mtp_head", _hook_sm70_mtp_head, hook_name=HOOK)
