@@ -316,5 +316,130 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.p12_moe.pack_moe_gpu(w_fp16, self.dev)
 
+
+    def test_gpu_moe_grouped_bit_exact_and_cuda_graph(self):
+        """Zero-sync GPU expert grouping matches ungrouped bit-for-bit across M=2..16, E>256, invalid IDs, and CUDA graphs."""
+        import ctypes
+        torch = self.torch
+        lib = self.p12_moe._lib()
+        self.assertTrue(hasattr(lib, "p12_moe_fwd_grouped_h16"))
+        self.assertTrue(hasattr(lib, "p12_moe_fwd_grouped_bf16"))
+
+        # Test E=300 (>256 multi-chunk scan), H=512 (LANES=32 w13), N=128 (LANES=8 w2), K=8
+        E, H, N, K = 300, 512, 128, 8
+        torch.manual_seed(1234)
+        w13 = (torch.randn((E, 2 * N, H), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        w2 = (torch.randn((E, H, N), dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        # Inject escapes in both low and high (>256) experts
+        for eid in (0, 7, 255, 299):
+            w13[eid, 0, :4] = torch.tensor([1e-12, -1e-12, 3.0, -3.0], dtype=torch.bfloat16)
+            w2[eid, 0, :4] = torch.tensor([1e-12, -1e-12, 2.5, -2.5], dtype=torch.bfloat16)
+        p13 = self.p12_moe.pack_moe_gpu(w13, self.dev)
+        p2 = self.p12_moe.pack_moe_gpu(w2, self.dev)
+
+        for dtype, fwd_ungrouped, fwd_grouped in (
+            (torch.float16, lib.p12_moe_fwd_h16, lib.p12_moe_fwd_grouped_h16),
+            (torch.bfloat16, lib.p12_moe_fwd_bf16, lib.p12_moe_fwd_grouped_bf16),
+        ):
+            for M in (2, 4, 8, 16):
+                x = (torch.randn((M, H), device=self.dev, dtype=torch.float32) * 0.3).to(dtype)
+                # Force heavy overlap (>4 tokens on expert 299 and expert 7) + singletons + -1 padding
+                ids = torch.randint(0, E, (M, K), device=self.dev, dtype=torch.int32)
+                ids[:, 0] = 299
+                ids[:, 1] = 7
+                if M >= 4:
+                    ids[1, 7] = -1  # out-of-range sentinel
+                wts = torch.softmax(torch.randn((M, K), device=self.dev, dtype=torch.float32), dim=-1)
+                y_op = torch.ops.p12.moe(
+                    x, ids, wts,
+                    p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["exp_luts"],
+                    p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["exp_luts"],
+                    E, H, N, 1,
+                )
+                n_pairs = M * K
+                max_u = min(E, n_pairs)
+                mid_g = torch.empty((n_pairs, N), dtype=dtype, device=self.dev)
+                y_grp = torch.empty((M, H), dtype=dtype, device=self.dev)
+                ws_i32 = torch.empty(2 * max_u + 2 + n_pairs, dtype=torch.int32, device=self.dev)
+                pair_out = torch.empty((n_pairs, H), dtype=torch.float32, device=self.dev)
+                mid_u = torch.empty((n_pairs, N), dtype=dtype, device=self.dev)
+                y_ung = torch.empty((M, H), dtype=dtype, device=self.dev)
+                st = ctypes.c_void_p(torch.cuda.current_stream(self.dev).cuda_stream)
+                rp13 = ctypes.c_void_p(p13["rowptr"].data_ptr()) if p13["ecol"].numel() > 0 else ctypes.c_void_p(0)
+                rp2 = ctypes.c_void_p(p2["rowptr"].data_ptr()) if p2["ecol"].numel() > 0 else ctypes.c_void_p(0)
+                fwd_grouped(
+                    ctypes.c_void_p(p13["sm"].data_ptr()), ctypes.c_void_p(p13["ex"].data_ptr()), rp13,
+                    ctypes.c_void_p(p13["ecol"].data_ptr()), ctypes.c_void_p(p13["ev"].data_ptr()), ctypes.c_void_p(p13["exp_luts"].data_ptr()),
+                    ctypes.c_void_p(p2["sm"].data_ptr()), ctypes.c_void_p(p2["ex"].data_ptr()), rp2,
+                    ctypes.c_void_p(p2["ecol"].data_ptr()), ctypes.c_void_p(p2["ev"].data_ptr()), ctypes.c_void_p(p2["exp_luts"].data_ptr()),
+                    ctypes.c_void_p(x.data_ptr()), ctypes.c_void_p(ids.data_ptr()), ctypes.c_void_p(wts.data_ptr()),
+                    ctypes.c_void_p(mid_g.data_ptr()), ctypes.c_void_p(y_grp.data_ptr()),
+                    ctypes.c_void_p(ws_i32.data_ptr()), ctypes.c_void_p(pair_out.data_ptr()),
+                    M, E, H, N, K, 1, st,
+                )
+                fwd_ungrouped(
+                    ctypes.c_void_p(p13["sm"].data_ptr()), ctypes.c_void_p(p13["ex"].data_ptr()), rp13,
+                    ctypes.c_void_p(p13["ecol"].data_ptr()), ctypes.c_void_p(p13["ev"].data_ptr()), ctypes.c_void_p(p13["exp_luts"].data_ptr()),
+                    ctypes.c_void_p(p2["sm"].data_ptr()), ctypes.c_void_p(p2["ex"].data_ptr()), rp2,
+                    ctypes.c_void_p(p2["ecol"].data_ptr()), ctypes.c_void_p(p2["ev"].data_ptr()), ctypes.c_void_p(p2["exp_luts"].data_ptr()),
+                    ctypes.c_void_p(x.data_ptr()), ctypes.c_void_p(ids.data_ptr()), ctypes.c_void_p(wts.data_ptr()),
+                    ctypes.c_void_p(mid_u.data_ptr()), ctypes.c_void_p(y_ung.data_ptr()),
+                    M, E, H, N, K, 1, st,
+                )
+                torch.cuda.synchronize(self.dev)
+                self.assertTrue(
+                    torch.equal(y_grp.view(torch.int16), y_ung.view(torch.int16)),
+                    f"Grouped MoE mismatch for dtype={dtype} M={M}: max_diff={(y_grp.float() - y_ung.float()).abs().max().item()}",
+                )
+                self.assertTrue(
+                    torch.equal(y_op.view(torch.int16), y_ung.view(torch.int16)),
+                    f"torch.ops.p12.moe mismatch for dtype={dtype} M={M}",
+                )
+
+        # CUDA Graph capture & replay with dynamic routing changes (different unique expert counts)
+        M = 4
+        x_buf = torch.randn((M, H), device=self.dev, dtype=torch.float16) * 0.3
+        ids_buf = torch.randint(0, E, (M, K), device=self.dev, dtype=torch.int32)
+        wts_buf = torch.softmax(torch.randn((M, K), device=self.dev, dtype=torch.float32), dim=-1)
+        out_holder = {}
+        n_pairs_cg = M * K
+        max_u_cg = min(E, n_pairs_cg)
+        mid_cg = torch.empty((n_pairs_cg, N), dtype=torch.float16, device=self.dev)
+        out_cg = torch.empty((M, H), dtype=torch.float16, device=self.dev)
+        ws_cg = torch.empty(2 * max_u_cg + 2 + n_pairs_cg, dtype=torch.int32, device=self.dev)
+        po_cg = torch.empty((n_pairs_cg, H), dtype=torch.float32, device=self.dev)
+        rp13_cg = ctypes.c_void_p(p13["rowptr"].data_ptr()) if p13["ecol"].numel() > 0 else ctypes.c_void_p(0)
+        rp2_cg = ctypes.c_void_p(p2["rowptr"].data_ptr()) if p2["ecol"].numel() > 0 else ctypes.c_void_p(0)
+        def run_once():
+            st_cg = ctypes.c_void_p(torch.cuda.current_stream(self.dev).cuda_stream)
+            lib.p12_moe_fwd_grouped_h16(
+                ctypes.c_void_p(p13["sm"].data_ptr()), ctypes.c_void_p(p13["ex"].data_ptr()), rp13_cg,
+                ctypes.c_void_p(p13["ecol"].data_ptr()), ctypes.c_void_p(p13["ev"].data_ptr()), ctypes.c_void_p(p13["exp_luts"].data_ptr()),
+                ctypes.c_void_p(p2["sm"].data_ptr()), ctypes.c_void_p(p2["ex"].data_ptr()), rp2_cg,
+                ctypes.c_void_p(p2["ecol"].data_ptr()), ctypes.c_void_p(p2["ev"].data_ptr()), ctypes.c_void_p(p2["exp_luts"].data_ptr()),
+                ctypes.c_void_p(x_buf.data_ptr()), ctypes.c_void_p(ids_buf.data_ptr()), ctypes.c_void_p(wts_buf.data_ptr()),
+                ctypes.c_void_p(mid_cg.data_ptr()), ctypes.c_void_p(out_cg.data_ptr()),
+                ctypes.c_void_p(ws_cg.data_ptr()), ctypes.c_void_p(po_cg.data_ptr()),
+                M, E, H, N, K, 1, st_cg,
+            )
+            return out_cg.clone()
+        for _ in range(3):
+            run_once()
+        torch.cuda.synchronize(self.dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out_holder["y"] = run_once()
+        # Mutate routing in-place: all tokens route to the exact same 8 experts (uniq=8) vs disjoint (uniq=32)
+        for new_ids in (
+            torch.arange(K, device=self.dev, dtype=torch.int32).unsqueeze(0).expand(M, K).contiguous(),
+            torch.arange(M * K, device=self.dev, dtype=torch.int32).reshape(M, K).contiguous(),
+        ):
+            ids_buf.copy_(new_ids)
+            g.replay()
+            torch.cuda.synchronize(self.dev)
+            ref_y = run_once()
+            torch.cuda.synchronize(self.dev)
+            self.assertTrue(torch.equal(out_holder["y"].view(torch.int16), ref_y.view(torch.int16)))
+
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,20 @@ def _lib():
                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                 ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
             ]
+        for _gname in ("p12_moe_fwd_grouped_h16", "p12_moe_fwd_grouped_bf16"):
+            if hasattr(_LIB, _gname):
+                _gfn = getattr(_LIB, _gname)
+                _gfn.restype = None
+                _gfn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                ]
         if hasattr(_LIB, "p12_moe_unpack_range_bf16"):
             _LIB.p12_moe_unpack_range_bf16.restype = None
             _LIB.p12_moe_unpack_range_bf16.argtypes = [
@@ -233,24 +247,54 @@ def _ensure_custom_op():
             ids32 = topk_ids.reshape(M, top_k).to(torch.int32).contiguous()
             wts32 = topk_weights.reshape(M, top_k).to(torch.float32).contiguous()
             xc = x2 if x2.is_contiguous() else x2.contiguous()
+            # Use zero-sync GPU expert grouping when either per-expert weight footprint is
+            # large (>= ~4 MB, e.g. TP1/TP2 where repeated experts thrash L2 even at M=2)
+            # or routing load M*top_k/E >= 0.75 gives enough collisions to amortize glue.
+            use_grouped = M >= 2 and E <= 1024 and ((N * H >= 900_000) or (M * top_k * 4 >= E * 3))
             if use_bf16:
                 mid = torch.empty(M * top_k, N, dtype=torch.bfloat16, device=x.device)
                 out = torch.empty(M, H, dtype=torch.bfloat16, device=x.device)
-                lib.p12_moe_fwd_bf16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
-                    _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
-                    M, E, H, N, top_k, act_type, stream,
-                )
+                if use_grouped and hasattr(lib, "p12_moe_fwd_grouped_bf16"):
+                    n_pairs = M * top_k
+                    max_u = E if E < n_pairs else n_pairs
+                    ws_i32 = torch.empty(2 * max_u + 2 + n_pairs, dtype=torch.int32, device=x.device)
+                    pair_out = torch.empty(n_pairs, H, dtype=torch.float32, device=x.device)
+                    lib.p12_moe_fwd_grouped_bf16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                        _ptr(ws_i32), _ptr(pair_out),
+                        M, E, H, N, top_k, act_type, stream,
+                    )
+                else:
+                    lib.p12_moe_fwd_bf16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                        M, E, H, N, top_k, act_type, stream,
+                    )
             else:
                 mid = torch.empty(M * top_k, N, dtype=torch.float16, device=x.device)
                 out = torch.empty(M, H, dtype=torch.float16, device=x.device)
-                lib.p12_moe_fwd_h16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
-                    _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
-                    M, E, H, N, top_k, act_type, stream,
-                )
+                if use_grouped and hasattr(lib, "p12_moe_fwd_grouped_h16"):
+                    n_pairs = M * top_k
+                    max_u = E if E < n_pairs else n_pairs
+                    ws_i32 = torch.empty(2 * max_u + 2 + n_pairs, dtype=torch.int32, device=x.device)
+                    pair_out = torch.empty(n_pairs, H, dtype=torch.float32, device=x.device)
+                    lib.p12_moe_fwd_grouped_h16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                        _ptr(ws_i32), _ptr(pair_out),
+                        M, E, H, N, top_k, act_type, stream,
+                    )
+                else:
+                    lib.p12_moe_fwd_h16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(xc), _ptr(ids32), _ptr(wts32), _ptr(mid), _ptr(out),
+                        M, E, H, N, top_k, act_type, stream,
+                    )
             return out.reshape(x.shape)
 
         # Prefill path (M > moe_gemv_max): sorted-by-count fused CUDA bucketed bmm + zero-atomic gather-reduce.

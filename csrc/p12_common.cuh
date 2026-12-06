@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared P12 kernel primitives:
+//   - Streaming 1-use weight loads (L2::evict_first + L1::no_allocate + L2::256B on sm_90+)
+//   - Coherent L1-cached loads (ld.global.ca on sm_90+ for post-PDL buffers; __ldg on < sm_90)
+//   - Programmatic Dependent Launch (PDL / griddepcontrol) on sm_90+ with zero-overhead
+//     automatic no-op fallback on sm_70..sm_89 and non-sm_90 binaries.
+//   - Branchless 4-wide __byte_perm (PRMT) P12 LUT decode into BF16x2, FP32x4, and FP16x2.
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// ---- Streaming 1-use weight loads (weights never evict hot activations/KV from L2 on sm_90+) ----
+__device__ __forceinline__ uint4 p12_ld_stream_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 r;
+  asm(
+      "{\n\t"
+      ".reg .b64 p;\n\t"
+      "createpolicy.fractional.L2::evict_first.b64 p, 1.0;\n\t"
+      "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], p;\n\t"
+      "}"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 p12_ld_stream_u2(const uint2* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint2 r;
+  asm(
+      "{\n\t"
+      ".reg .b64 p;\n\t"
+      "createpolicy.fractional.L2::evict_first.b64 p, 1.0;\n\t"
+      "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], p;\n\t"
+      "}"
+      : "=r"(r.x), "=r"(r.y)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint32_t p12_ld_stream_u32(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t r;
+  asm(
+      "{\n\t"
+      ".reg .b64 p;\n\t"
+      "createpolicy.fractional.L2::evict_first.b64 p, 1.0;\n\t"
+      "ld.global.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], p;\n\t"
+      "}"
+      : "=r"(r)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+// ---- Coherent L1-cached loads (safe immediately after griddepcontrol.wait on sm_90+) ----
+// On < sm_90 PDL is a no-op and kernels serialize at stream level, so __ldg avoids any
+// scheduling barrier and uses the fast read-only path.
+__device__ __forceinline__ uint4 p12_ld_ca_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 r;
+  asm("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 p12_ld_ca_u2(const uint2* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint2 r;
+  asm("ld.global.ca.v2.u32 {%0,%1}, [%2];"
+      : "=r"(r.x), "=r"(r.y)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ float4 p12_ld_ca_f4(const float4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float4 r;
+  asm("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
+      : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+      : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ int32_t p12_ld_ca_i32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  int32_t r;
+  asm("ld.global.ca.s32 %0, [%1];" : "=r"(r) : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ float p12_ld_ca_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float r;
+  asm("ld.global.ca.f32 %0, [%1];" : "=f"(r) : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint16_t p12_ld_ca_u16(const uint16_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint16_t r;
+  asm("ld.global.ca.u16 %0, [%1];" : "=h"(r) : "l"(ptr));
+  return r;
+#else
+  return __ldg(ptr);
+#endif
+}
+
+// ---- Branchless 4-wide __byte_perm (PRMT) P12 LUT decode ----
+// All production weight/MoE/PLE packers enforce exp_lut[15] == 0 and sm == 0 where code == 15,
+// so 4-wide PRMT decode is 100% bit-exact with zero per-element branches.
+struct P12Lut4 {
+  uint32_t w0;  // exp_lut[0..3]
+  uint32_t w1;  // exp_lut[4..7]
+  uint32_t w2;  // exp_lut[8..11]
+  uint32_t w3;  // exp_lut[12..15] (byte 15 == 0)
+};
+
+__device__ __host__ __forceinline__ P12Lut4 p12_make_lut4(uint64_t lo, uint64_t hi) {
+  return P12Lut4{
+      static_cast<uint32_t>(lo & 0xFFFFFFFFu),
+      static_cast<uint32_t>(lo >> 32),
+      static_cast<uint32_t>(hi & 0xFFFFFFFFu),
+      static_cast<uint32_t>(hi >> 32),
+  };
+}
+
+__device__ __forceinline__ P12Lut4 p12_load_expert_lut4(const uint8_t* exp_luts, int e) {
+  const uint4 v = __ldg(reinterpret_cast<const uint4*>(exp_luts + (size_t)e * 16));
+  return P12Lut4{v.x, v.y, v.z, v.w};
+}
+
+__device__ __forceinline__ uint32_t p12_lut_exp4(uint32_t c4, P12Lut4 lut) {
+  const uint32_t sel = c4 & 0x7777u;
+  const uint32_t e_lo = __byte_perm(lut.w0, lut.w1, sel);
+  const uint32_t e_hi = __byte_perm(lut.w2, lut.w3, sel);
+  const uint32_t m = __byte_perm(0u, 0xFFFFFFFFu, (c4 >> 1) & 0x4444u);
+  return (e_lo & ~m) | (e_hi & m);
+}
+
+__device__ __forceinline__ void p12_decode4_bf16x2(
+    uint32_t sm4, uint32_t c4, P12Lut4 lut, uint32_t& bf01, uint32_t& bf23) {
+  const uint32_t exp4 = p12_lut_exp4(c4, lut);
+  const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
+  const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
+  bf01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 7) | (sm01 & 0x007F007Fu);
+  const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
+  const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
+  bf23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 7) | (sm23 & 0x007F007Fu);
+}
+
+__device__ __forceinline__ void p12_decode4_f32(
+    uint32_t sm4, uint32_t c4, P12Lut4 lut,
+    float& w0, float& w1, float& w2, float& w3) {
+  uint32_t bf01, bf23;
+  p12_decode4_bf16x2(sm4, c4, lut, bf01, bf23);
+  w0 = __uint_as_float(bf01 << 16);
+  w1 = __uint_as_float(bf01 & 0xFFFF0000u);
+  w2 = __uint_as_float(bf23 << 16);
+  w3 = __uint_as_float(bf23 & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ void p12_decode4_h2(
+    uint32_t sm4, uint32_t c4, P12Lut4 lut, __half2& h01, __half2& h23) {
+  float w0, w1, w2, w3;
+  p12_decode4_f32(sm4, c4, lut, w0, w1, w2, w3);
+  h01 = __floats2half2_rn(w0, w1);
+  h23 = __floats2half2_rn(w2, w3);
+}
+
+// ---- Programmatic Dependent Launch (PDL / griddepcontrol) ----
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+__device__ __forceinline__ void p12_pdl_wait() {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ __forceinline__ void p12_pdl_trigger() {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+#else
+__device__ __forceinline__ void p12_pdl_wait() {}
+__device__ __forceinline__ void p12_pdl_trigger() {}
+#endif
+
+template <typename... KArgs, typename... Args>
+inline void p12_launch_pdl(
+    void (*kern)(KArgs...),
+    dim3 grid,
+    dim3 block,
+    size_t smem,
+    cudaStream_t st,
+    Args... args) {
+  static int8_t dev_ok[64] = {0};  // 0=unknown, 1=enabled, -1=disabled
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+    int8_t ok = dev_ok[dev];
+    if (ok == 0) {
+      int maj = 0;
+      cudaFuncAttributes attr{};
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          maj >= 9 &&
+          cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(kern)) == cudaSuccess &&
+          attr.binaryVersion >= 90) {
+        ok = 1;
+      } else {
+        ok = -1;
+      }
+      dev_ok[dev] = ok;
+    }
+    if (ok > 0) {
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = grid;
+      cfg.blockDim = block;
+      cfg.dynamicSmemBytes = smem;
+      cfg.stream = st;
+      cudaLaunchAttribute attr[1];
+      attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr[0].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = attr;
+      cfg.numAttrs = 1;
+      cudaLaunchKernelEx(&cfg, kern, args...);
+      return;
+    }
+  }
+  kern<<<grid, block, smem, st>>>(args...);
+}

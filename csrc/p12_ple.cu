@@ -12,6 +12,7 @@
 //
 // Storage: 1.500125 bytes/elem + ~0.02% escapes (~24.9% smaller than BF16, 0 bit mismatches).
 
+#include "p12_common.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -92,72 +93,81 @@ __global__ void p12_ple_gather_kernel(
     void* __restrict__ out,
     int32_t out_dtype
 ) {
-    int64_t out_idx = static_cast<int64_t>(blockIdx.x);
+    const int64_t out_idx = static_cast<int64_t>(blockIdx.x);
     if (out_idx >= num_ids) return;
 
-    int64_t row = ids[out_idx];
-    int32_t col = static_cast<int32_t>(threadIdx.x);
-    int32_t half_D = D >> 1;
+    const int64_t row = ids[out_idx];
+    const int32_t q0 = static_cast<int32_t>(threadIdx.x);
+    const int32_t D4 = D >> 2;
+    const int32_t half_D = D >> 1;
 
     if (row < 0 || row >= rows) {
-        for (int32_t c = col; c < D; c += blockDim.x) {
-            int64_t o = out_idx * D + c;
-            if (out_dtype == 2) {
-                reinterpret_cast<float*>(out)[o] = 0.0f;
-            } else {
-                reinterpret_cast<uint16_t*>(out)[o] = 0u;
+        if (out_dtype == 2) {
+            float4* dst4 = reinterpret_cast<float4*>(out) + out_idx * D4;
+            for (int32_t q = q0; q < D4; q += blockDim.x) {
+                dst4[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        } else {
+            uint2* dst2 = reinterpret_cast<uint2*>(out) + out_idx * D4;
+            for (int32_t q = q0; q < D4; q += blockDim.x) {
+                dst2[q] = make_uint2(0u, 0u);
             }
         }
         return;
     }
 
-    const uint8_t* sm_row = sm + row * D;
-    const uint8_t* ex_row = ex + row * half_D;
+    const uint32_t* sm_row4 = reinterpret_cast<const uint32_t*>(sm + row * D);
+    const uint16_t* ex_row2 = reinterpret_cast<const uint16_t*>(ex + row * half_D);
+    const P12Lut4 lut = p12_make_lut4(lut_lo, lut_hi);
 
-    for (int32_t c = col; c < D; c += blockDim.x) {
-        uint8_t s_m = sm_row[c];
-        uint8_t ex_byte = ex_row[c >> 1];
-        uint32_t code = (c & 1) ? ((ex_byte >> 4) & 0xFu) : (ex_byte & 0xFu);
-        uint32_t e = (code < 8u)
-            ? static_cast<uint32_t>((lut_lo >> (code * 8u)) & 0xFFu)
-            : static_cast<uint32_t>((lut_hi >> ((code - 8u) * 8u)) & 0xFFu);
-        uint16_t bf16_bits = (code == 15u)
-            ? 0u
-            : static_cast<uint16_t>(((static_cast<uint32_t>(s_m) & 0x80u) << 8)
-                                    | (e << 7)
-                                    | (static_cast<uint32_t>(s_m) & 0x7Fu));
-
-        int64_t o = out_idx * D + c;
+    for (int32_t q = q0; q < D4; q += blockDim.x) {
+        const uint32_t sm4 = sm_row4[q];
+        const uint32_t ex4 = static_cast<uint32_t>(ex_row2[q]);
+        uint32_t bf01, bf23;
+        p12_decode4_bf16x2(sm4, ex4, lut, bf01, bf23);
         if (out_dtype == 0) {
-            reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+            reinterpret_cast<uint2*>(out)[out_idx * D4 + q] = make_uint2(bf01, bf23);
         } else if (out_dtype == 1) {
-            float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
-            __half h = __float2half_rn(f);
-            reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+            const float f0 = __uint_as_float(bf01 << 16);
+            const float f1 = __uint_as_float(bf01 & 0xFFFF0000u);
+            const float f2 = __uint_as_float(bf23 << 16);
+            const float f3 = __uint_as_float(bf23 & 0xFFFF0000u);
+            const __half2 h01 = __floats2half2_rn(f0, f1);
+            const __half2 h23 = __floats2half2_rn(f2, f3);
+            reinterpret_cast<uint2*>(out)[out_idx * D4 + q] = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&h01),
+                *reinterpret_cast<const uint32_t*>(&h23));
         } else {
-            reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+            reinterpret_cast<float4*>(out)[out_idx * D4 + q] = make_float4(
+                __uint_as_float(bf01 << 16),
+                __uint_as_float(bf01 & 0xFFFF0000u),
+                __uint_as_float(bf23 << 16),
+                __uint_as_float(bf23 & 0xFFFF0000u));
         }
     }
 
-    if (nnz > 0 && esc_bitmap != nullptr && threadIdx.x == 0) {
-        uint8_t bm = esc_bitmap[row >> 3];
-        if (bm & (1u << (row & 7))) {
-            int32_t r32 = static_cast<int32_t>(row);
-            int64_t pos = lower_bound_i32_dev(esc_row, nnz, r32);
-            while (pos < nnz && esc_row[pos] == r32) {
-                int32_t c = static_cast<int32_t>(esc_col[pos]);
-                uint16_t bf16_bits = esc_val[pos];
-                int64_t o = out_idx * D + c;
-                if (out_dtype == 0) {
-                    reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
-                } else if (out_dtype == 1) {
-                    float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
-                    __half h = __float2half_rn(f);
-                    reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
-                } else {
-                    reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+    if (nnz > 0 && esc_bitmap != nullptr) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint8_t bm = esc_bitmap[row >> 3];
+            if (bm & (1u << (row & 7))) {
+                int32_t r32 = static_cast<int32_t>(row);
+                int64_t pos = lower_bound_i32_dev(esc_row, nnz, r32);
+                while (pos < nnz && esc_row[pos] == r32) {
+                    int32_t c = static_cast<int32_t>(esc_col[pos]);
+                    uint16_t bf16_bits = esc_val[pos];
+                    int64_t o = out_idx * D + c;
+                    if (out_dtype == 0) {
+                        reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+                    } else if (out_dtype == 1) {
+                        float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                        __half h = __float2half_rn(f);
+                        reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+                    } else {
+                        reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                    }
+                    ++pos;
                 }
-                ++pos;
             }
         }
     }
@@ -533,7 +543,8 @@ int p12_ple_gather_cuda(
     memcpy(&lut_lo, exp_lut_host, 8);
     memcpy(&lut_hi, exp_lut_host + 8, 8);
 
-    int threads = (D <= 256) ? ((D + 31) & ~31) : 256;
+    int D4 = D >> 2;
+    int threads = (D4 <= 256) ? ((D4 + 31) & ~31) : 256;
     if (threads < 32) threads = 32;
     dim3 grid(static_cast<unsigned int>(num_ids));
     dim3 block(static_cast<unsigned int>(threads));
@@ -570,83 +581,90 @@ __global__ void p12_ple_gather_multishard_kernel(
     void* __restrict__ out,
     int32_t out_dtype
 ) {
-    int64_t out_idx = static_cast<int64_t>(blockIdx.x);
+    const int64_t out_idx = static_cast<int64_t>(blockIdx.x);
     if (out_idx >= num_ids) return;
 
-    int64_t lid = ids[out_idx];
-    int64_t gid = (lid >= 0) ? (lid + tp_start) : -1;
-    int64_t s = (gid >= 0) ? (gid / shard_size) : -1;
-    int64_t shard_clip = (s >= 0 && tp_start > s * shard_size) ? (tp_start - s * shard_size) : 0;
-    int64_t row = (gid >= 0) ? (gid - s * shard_size - shard_clip) : -1;
+    const int64_t lid = ids[out_idx];
+    const int64_t gid = (lid >= 0) ? (lid + tp_start) : -1;
+    const int64_t s = (gid >= 0) ? (gid / shard_size) : -1;
+    const int64_t shard_clip = (s >= 0 && tp_start > s * shard_size) ? (tp_start - s * shard_size) : 0;
+    const int64_t row = (gid >= 0) ? (gid - s * shard_size - shard_clip) : -1;
 
-    int32_t col = static_cast<int32_t>(threadIdx.x);
-    int32_t half_D = D >> 1;
+    const int32_t q0 = static_cast<int32_t>(threadIdx.x);
+    const int32_t D4 = D >> 2;
+    const int32_t half_D = D >> 1;
 
     if (s < 0 || s >= num_shards || sm_ptrs[s] == 0u || row < 0 || row >= shard_rows_arr[s]) {
-        for (int32_t c = col; c < D; c += blockDim.x) {
-            int64_t o = out_idx * D + c;
-            if (out_dtype == 2) {
-                reinterpret_cast<float*>(out)[o] = 0.0f;
-            } else {
-                reinterpret_cast<uint16_t*>(out)[o] = 0u;
+        if (out_dtype == 2) {
+            float4* dst4 = reinterpret_cast<float4*>(out) + out_idx * D4;
+            for (int32_t q = q0; q < D4; q += blockDim.x) {
+                dst4[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        } else {
+            uint2* dst2 = reinterpret_cast<uint2*>(out) + out_idx * D4;
+            for (int32_t q = q0; q < D4; q += blockDim.x) {
+                dst2[q] = make_uint2(0u, 0u);
             }
         }
         return;
     }
 
-    const uint8_t* sm_row = reinterpret_cast<const uint8_t*>(sm_ptrs[s]) + row * D;
-    const uint8_t* ex_row = reinterpret_cast<const uint8_t*>(ex_ptrs[s]) + row * half_D;
-    uint64_t lut_lo = lut_lo_arr[s];
-    uint64_t lut_hi = lut_hi_arr[s];
+    const uint32_t* sm_row4 = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(sm_ptrs[s]) + row * D);
+    const uint16_t* ex_row2 = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(ex_ptrs[s]) + row * half_D);
+    const P12Lut4 lut = p12_make_lut4(lut_lo_arr[s], lut_hi_arr[s]);
 
-    for (int32_t c = col; c < D; c += blockDim.x) {
-        uint8_t s_m = sm_row[c];
-        uint8_t ex_byte = ex_row[c >> 1];
-        uint32_t code = (c & 1) ? ((ex_byte >> 4) & 0xFu) : (ex_byte & 0xFu);
-        uint32_t e = (code < 8u)
-            ? static_cast<uint32_t>((lut_lo >> (code * 8u)) & 0xFFu)
-            : static_cast<uint32_t>((lut_hi >> ((code - 8u) * 8u)) & 0xFFu);
-        uint16_t bf16_bits = (code == 15u)
-            ? 0u
-            : static_cast<uint16_t>(((static_cast<uint32_t>(s_m) & 0x80u) << 8)
-                                    | (e << 7)
-                                    | (static_cast<uint32_t>(s_m) & 0x7Fu));
-
-        int64_t o = out_idx * D + c;
+    for (int32_t q = q0; q < D4; q += blockDim.x) {
+        const uint32_t sm4 = sm_row4[q];
+        const uint32_t ex4 = static_cast<uint32_t>(ex_row2[q]);
+        uint32_t bf01, bf23;
+        p12_decode4_bf16x2(sm4, ex4, lut, bf01, bf23);
         if (out_dtype == 0) {
-            reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+            reinterpret_cast<uint2*>(out)[out_idx * D4 + q] = make_uint2(bf01, bf23);
         } else if (out_dtype == 1) {
-            float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
-            __half h = __float2half_rn(f);
-            reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+            const float f0 = __uint_as_float(bf01 << 16);
+            const float f1 = __uint_as_float(bf01 & 0xFFFF0000u);
+            const float f2 = __uint_as_float(bf23 << 16);
+            const float f3 = __uint_as_float(bf23 & 0xFFFF0000u);
+            const __half2 h01 = __floats2half2_rn(f0, f1);
+            const __half2 h23 = __floats2half2_rn(f2, f3);
+            reinterpret_cast<uint2*>(out)[out_idx * D4 + q] = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&h01),
+                *reinterpret_cast<const uint32_t*>(&h23));
         } else {
-            reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+            reinterpret_cast<float4*>(out)[out_idx * D4 + q] = make_float4(
+                __uint_as_float(bf01 << 16),
+                __uint_as_float(bf01 & 0xFFFF0000u),
+                __uint_as_float(bf23 << 16),
+                __uint_as_float(bf23 & 0xFFFF0000u));
         }
     }
 
-    int64_t nnz = nnz_arr[s];
-    if (nnz > 0 && bmp_ptrs[s] != 0u && threadIdx.x == 0) {
-        const uint8_t* bmp = reinterpret_cast<const uint8_t*>(bmp_ptrs[s]);
-        if (bmp[row >> 3] & (1u << (row & 7))) {
-            const int32_t* er = reinterpret_cast<const int32_t*>(erow_ptrs[s]);
-            const uint16_t* ec = reinterpret_cast<const uint16_t*>(ecol_ptrs[s]);
-            const uint16_t* ev = reinterpret_cast<const uint16_t*>(eval_ptrs[s]);
-            int32_t r32 = static_cast<int32_t>(row);
-            int64_t pos = lower_bound_i32_dev(er, nnz, r32);
-            while (pos < nnz && er[pos] == r32) {
-                int32_t c = static_cast<int32_t>(ec[pos]);
-                uint16_t bf16_bits = ev[pos];
-                int64_t o = out_idx * D + c;
-                if (out_dtype == 0) {
-                    reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
-                } else if (out_dtype == 1) {
-                    float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
-                    __half h = __float2half_rn(f);
-                    reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
-                } else {
-                    reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+    const int64_t nnz = nnz_arr[s];
+    if (nnz > 0 && bmp_ptrs[s] != 0u) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const uint8_t* bmp = reinterpret_cast<const uint8_t*>(bmp_ptrs[s]);
+            if (bmp[row >> 3] & (1u << (row & 7))) {
+                const int32_t* er = reinterpret_cast<const int32_t*>(erow_ptrs[s]);
+                const uint16_t* ec = reinterpret_cast<const uint16_t*>(ecol_ptrs[s]);
+                const uint16_t* ev = reinterpret_cast<const uint16_t*>(eval_ptrs[s]);
+                int32_t r32 = static_cast<int32_t>(row);
+                int64_t pos = lower_bound_i32_dev(er, nnz, r32);
+                while (pos < nnz && er[pos] == r32) {
+                    int32_t c = static_cast<int32_t>(ec[pos]);
+                    uint16_t bf16_bits = ev[pos];
+                    int64_t o = out_idx * D + c;
+                    if (out_dtype == 0) {
+                        reinterpret_cast<uint16_t*>(out)[o] = bf16_bits;
+                    } else if (out_dtype == 1) {
+                        float f = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                        __half h = __float2half_rn(f);
+                        reinterpret_cast<uint16_t*>(out)[o] = __half_as_ushort(h);
+                    } else {
+                        reinterpret_cast<float*>(out)[o] = __uint_as_float(static_cast<uint32_t>(bf16_bits) << 16);
+                    }
+                    ++pos;
                 }
-                ++pos;
             }
         }
     }
@@ -702,7 +720,8 @@ int p12_ple_gather_multishard_cuda(
     }
     if (num_ids == 0) return 0;
 
-    int threads = (D <= 256) ? ((D + 31) & ~31) : 256;
+    int D4 = D >> 2;
+    int threads = (D4 <= 256) ? ((D4 + 31) & ~31) : 256;
     if (threads < 32) threads = 32;
     dim3 grid(static_cast<unsigned int>(num_ids));
     dim3 block(static_cast<unsigned int>(threads));
