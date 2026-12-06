@@ -180,6 +180,75 @@ class TestQsaSpanHotCache(unittest.TestCase):
         self.assertEqual(hc.hot_blocks, 200)
         self.assertEqual(hc.n_slots, 1600)
 
+
+    def test_qsa_span_bridge_cuda_bit_exact(self):
+        """Verify single-call C++ p12_qsa_bridge_cuda matches reference KV gather bit-for-bit."""
+        import torch
+        from yuzuri_1cat.hooks.cpu_overflow_kv import _QsaSpanHotCache, _load_qsa_span_lib
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        lib = _load_qsa_span_lib()
+        if lib is None or not hasattr(lib, "p12_qsa_bridge_cuda"):
+            self.skipTest("p12_qsa_bridge_cuda not built")
+
+        dev = torch.device("cuda:0")
+        page_size, n_gpu, n_cpu, h_kv, d = 32, 4, 8, 1, 256
+        gpu_kv = torch.randn((n_gpu, 2, page_size, h_kv, d), dtype=torch.float16, device=dev)
+        cpu_kv = torch.randn((n_cpu, 2, page_size, h_kv, d), dtype=torch.float16, pin_memory=True)
+        hc = _QsaSpanHotCache(dev, torch.float16, page_size, h_kv, d, n_gpu, n_cpu, hot_spans_target=64)
+
+        import numpy as np
+        bt_cpu = np.arange(n_gpu + n_cpu, dtype=np.int32).reshape(1, -1)
+        idx = torch.tensor(
+            [[0, 1, 35, 128, 129, 255, 300, -1], [2, 3, 130, 131, 256, 301, 302, -1]],
+            dtype=torch.int32,
+            device=dev,
+        )
+        wr_slots = torch.tensor([n_gpu * page_size + 5, 7], dtype=torch.int64, device=dev)
+        wr_k = torch.randn((2, h_kv, d), dtype=torch.float16, device=dev)
+        wr_v = torch.randn((2, h_kv, d), dtype=torch.float16, device=dev)
+
+        # Write GPU slot first (as DeepSplitFullGraph graphs[i] does)
+        err = lib.p12_qsa_write_gpu_slots_cuda(
+            wr_k.data_ptr(), wr_v.data_ptr(), gpu_kv.data_ptr(), wr_slots.data_ptr(),
+            2, n_gpu * page_size, page_size, hc.blk_bytes, hc.kv_plane_bytes, hc.tok_bytes,
+            int(torch.cuda.current_stream(dev).cuda_stream),
+        )
+        self.assertEqual(err, 0)
+
+        res = hc.decode_step_fused(gpu_kv, cpu_kv, bt_cpu, 1, bt_cpu.shape[1], None, idx, wr_slots, wr_k, wr_v, lib)
+        self.assertIsNotNone(res)
+        compact_idx, hot_bt = res
+        torch.cuda.synchronize(dev)
+
+        # Check CPU overflow write landed in cpu_kv[0, :, 5] and GPU write landed in gpu_kv[0, :, 7]
+        self.assertTrue(torch.equal(cpu_kv[0, 0, 5], wr_k[0].cpu()))
+        self.assertTrue(torch.equal(cpu_kv[0, 1, 5], wr_v[0].cpu()))
+        self.assertTrue(torch.equal(gpu_kv[0, 0, 7], wr_k[1]))
+        self.assertTrue(torch.equal(gpu_kv[0, 1, 7], wr_v[1]))
+
+        # Check every valid token in compact_idx points to exact K/V in hc.hot_kv
+        c_cpu = compact_idx.cpu()
+        i_cpu = idx.cpu()
+        hot_cpu = hc.hot_kv.cpu()
+        gpu_cpu = gpu_kv.cpu()
+        for q in range(2):
+            for c in range(idx.shape[1]):
+                t = int(i_cpu[q, c].item())
+                ct = int(c_cpu[q, c].item())
+                if t < 0:
+                    self.assertEqual(ct, -1)
+                    continue
+                lb, lo = t // page_size, t % page_size
+                pb = int(bt_cpu[0, lb])
+                ref_k = gpu_cpu[pb, 0, lo] if pb < n_gpu else cpu_kv[pb - n_gpu, 0, lo]
+                ref_v = gpu_cpu[pb, 1, lo] if pb < n_gpu else cpu_kv[pb - n_gpu, 1, lo]
+                hb, ho = ct // page_size, ct % page_size
+                self.assertTrue(torch.equal(hot_cpu[hb, 0, ho], ref_k), f"K mismatch at ({q},{c}) tok={t}")
+                self.assertTrue(torch.equal(hot_cpu[hb, 1, ho], ref_v), f"V mismatch at ({q},{c}) tok={t}")
+
+
 if __name__ == "__main__":
     unittest.main()
 

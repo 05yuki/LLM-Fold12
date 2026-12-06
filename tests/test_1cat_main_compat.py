@@ -275,5 +275,181 @@ class Test1CatMainCompat(unittest.TestCase):
                 sys.modules["vllm.config"] = saved_cfg
 
 
+
+    def test_eagle_prefill_end_last_rows_mode_no_oob(self):
+        """Regression test: run_last_rows_prefill produces shape [num_reqs, k_w] while
+        last_token_indices holds original chunk index (e.g. [2047]); _mtp_prefill_end must
+        copy last_compact_2d directly without out-of-bounds index_select."""
+        import os, types, torch
+        from yuzuri_1cat.hooks import cpu_overflow_kv as mod
+
+        saved_env = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        saved_ovf = mod._STATE["step_has_overflow"]
+        saved_layers = mod._STATE.get("eagle_qsa_layers")
+        saved_cache = dict(mod._QSA_SPAN_CACHE)
+        try:
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "4"
+            mod._STATE["step_has_overflow"] = True
+
+            class FakeHC:
+                def __init__(self):
+                    self.eagle_reuse_mode = "last_rows"
+                    self.last_compact_2d = torch.tensor([[11, 22, 33, 44]], dtype=torch.int32)
+                    self.eagle_compact_idx = torch.zeros((16, 4), dtype=torch.int32)
+                def get_eagle_compact_idx(self, k_w):
+                    return self.eagle_compact_idx
+
+            fake_layer = types.SimpleNamespace(
+                layer_name="mtp.qsa.0",
+                kv_cache=torch.empty((1,), dtype=torch.float16),
+            )
+            fake_hc = FakeHC()
+            mod._STATE["eagle_qsa_layers"] = [fake_layer]
+            mod._QSA_SPAN_CACHE[(0, "mtp.qsa.0")] = fake_hc
+
+            class DummySpec:
+                share_mtp_topk_indices = True
+                num_speculative_steps = 3
+                last_token_indices = torch.tensor([2047], dtype=torch.int64)
+                def _mtp_prefill_begin(self): pass
+                def _mtp_prefill_end(self, num_reqs): pass
+                def multi_step_decode(self, *a, **kw): pass
+
+            fake_mod = types.SimpleNamespace(EagleSpeculator=DummySpec)
+            mod._hook_eagle_speculator(fake_mod)
+
+            sp = DummySpec()
+            # Must NOT index row 2047 into [1, 4] tensor!
+            sp._mtp_prefill_end(1)
+            self.assertTrue(torch.equal(fake_hc.eagle_compact_idx[0], torch.tensor([11, 22, 33, 44], dtype=torch.int32)))
+
+            # Now test "full" mode (PrefillEagleCudaGraphManager nt=4) with row_idx=[2]
+            fake_hc.eagle_reuse_mode = "full"
+            fake_hc.last_compact_2d = torch.arange(16, dtype=torch.int32).view(4, 4)
+            sp.last_token_indices = torch.tensor([2], dtype=torch.int64)
+            sp._mtp_prefill_end(1)
+            self.assertTrue(torch.equal(fake_hc.eagle_compact_idx[0], torch.tensor([8, 9, 10, 11], dtype=torch.int32)))
+        finally:
+            if saved_env is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = saved_env
+            mod._STATE["step_has_overflow"] = saved_ovf
+            mod._STATE["eagle_qsa_layers"] = saved_layers
+            mod._QSA_SPAN_CACHE.clear()
+            mod._QSA_SPAN_CACHE.update(saved_cache)
+
+
+
+
+    def test_qsa_do_kv_cache_update_splits_overflow_slots(self):
+        """forward_kv_only calls impl.do_kv_cache_update directly; verify overflow slots never write OOB."""
+        import types
+        import torch
+        import yuzuri_1cat.hooks.cpu_overflow_kv as co
+
+        seen_gpu_slots = []
+
+        class FakeQsaImpl:
+            def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+                seen_gpu_slots.append(slot_mapping.clone())
+                n_gpu = kv_cache.shape[0]
+                ps = kv_cache.shape[2]
+                for i, s in enumerate(slot_mapping.tolist()):
+                    if s < 0:
+                        continue
+                    assert s < n_gpu * ps, f"OOB GPU KV write at slot {s} >= {n_gpu * ps}"
+                    kv_cache[s // ps, 0, s % ps] = key[i]
+                    kv_cache[s // ps, 1, s % ps] = value[i]
+
+        class FakeQsaAttn:
+            def _run_qsa(self, *a, **kw):
+                pass
+
+        fake_mod = types.SimpleNamespace(
+            Qwen4ExpQSAAttention=FakeQsaAttn,
+            Qwen4ExpQSAFlashAttentionImpl=FakeQsaImpl,
+        )
+        old_env = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        old_step_ovf = co._STATE["step_has_overflow"]
+        try:
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "1"
+            co._STATE["step_has_overflow"] = True
+            co._hook_qwen4_qsa(fake_mod)
+
+            n_gpu, n_cpu, ps, h_kv, d = 2, 3, 4, 1, 8
+            gpu_kv = torch.zeros((n_gpu, 2, ps, h_kv, d), dtype=torch.float16)
+            cpu_kv = torch.zeros((n_cpu, 2, ps, h_kv, d), dtype=torch.float16)
+            gpu_kv._yuzuri_cpu_overflow = cpu_kv
+            gpu_kv._yuzuri_n_gpu = n_gpu
+
+            key = torch.arange(1, 5, dtype=torch.float16).view(4, 1, 1).expand(4, h_kv, d).clone()
+            val = (key * 10.0).clone()
+            # slots: 2 (GPU blk0 off2), 7 (GPU blk1 off3), 8 (CPU blk0 off0), 15 (CPU blk1 off3)
+            slots = torch.tensor([2, 7, 8, 15], dtype=torch.int64)
+            layer = types.SimpleNamespace(layer_name="mtp.layers.0.self_attn")
+
+            impl = FakeQsaImpl()
+            impl.do_kv_cache_update(layer, key, val, gpu_kv, slots)
+
+            self.assertEqual(len(seen_gpu_slots), 1)
+            self.assertEqual(seen_gpu_slots[0].tolist(), [2, 7, -1, -1])
+            self.assertTrue(torch.equal(gpu_kv[0, 0, 2], key[0]))
+            self.assertTrue(torch.equal(gpu_kv[1, 1, 3], val[1]))
+            self.assertTrue(torch.equal(cpu_kv[0, 0, 0], key[2]))
+            self.assertTrue(torch.equal(cpu_kv[0, 1, 0], val[2]))
+            self.assertTrue(torch.equal(cpu_kv[1, 0, 3], key[3]))
+            self.assertTrue(torch.equal(cpu_kv[1, 1, 3], val[3]))
+        finally:
+            co._STATE["step_has_overflow"] = old_step_ovf
+            if old_env is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = old_env
+
+
+
+
+    def test_build_attn_metadata_skips_gpu_sync_when_mr_ovf_checked(self):
+        """When ModelRunner already checked cpu_block_tables, build_attn_metadata must not touch GPU bt."""
+        import types
+        import torch
+        import yuzuri_1cat.hooks.cpu_overflow_kv as co
+
+        class ExplodingBT:
+            def numel(self):
+                return 8
+            def data_ptr(self):
+                return 12345
+            def __ge__(self, other):
+                raise AssertionError("Should not compare GPU block_table when mr_ovf_checked=True")
+
+        fake_md = types.SimpleNamespace(block_table=ExplodingBT())
+        fake_mod = types.SimpleNamespace(
+            _allocate_kv_cache=lambda kv_cache_config, shared_layers, device: {},
+            _reshape_kv_cache=lambda attn_groups, kv_cache_raw_tensors, *a, **kw: {},
+            build_attn_metadata=lambda attn_groups, num_reqs, num_tokens, *a, **kw: {"layer0": fake_md},
+        )
+        old_env = os.environ.get("YUZURI_1CAT_CPU_OVERFLOW_GIB")
+        old_state = dict(co._STATE)
+        try:
+            os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = "1"
+            co._hook_attn_utils_v2(fake_mod)
+            co._STATE["n_gpu"] = 66
+            co._STATE["layer_n_gpu"] = {"layer0": 66}
+            co._STATE["step_has_overflow"] = False
+            co._STATE["mr_ovf_checked"] = True
+            meta = fake_mod.build_attn_metadata([], 1, 4)
+            self.assertIn("layer0", meta)
+            self.assertFalse(co._STATE["step_has_overflow"])
+        finally:
+            co._STATE.clear()
+            co._STATE.update(old_state)
+            if old_env is None:
+                os.environ.pop("YUZURI_1CAT_CPU_OVERFLOW_GIB", None)
+            else:
+                os.environ["YUZURI_1CAT_CPU_OVERFLOW_GIB"] = old_env
+
+
 if __name__ == "__main__":
     unittest.main()

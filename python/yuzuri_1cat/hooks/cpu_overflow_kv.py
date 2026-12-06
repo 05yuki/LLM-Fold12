@@ -919,19 +919,27 @@ def _hook_attn_utils_v2(m) -> None:
             has_overflow = False
             layer_ng = _STATE.get("layer_n_gpu") or {}
             if n_gpu > 0 and isinstance(meta, dict) and not torch.cuda.is_current_stream_capturing():
-                saw_split = False
-                for lname, md in meta.items():
-                    ng_l = layer_ng.get(lname)
-                    if ng_l is None:
-                        continue
-                    saw_split = True
-                    bt = getattr(md, "block_table", None)
-                    if bt is not None and bt.numel() > 0:
-                        if bool((bt >= ng_l).any().item()):
-                            has_overflow = True
-                            break
-                if saw_split:
-                    _STATE["step_has_overflow"] = has_overflow
+                if _STATE.get("mr_ovf_checked"):
+                    has_overflow = bool(_STATE["step_has_overflow"])
+                else:
+                    saw_split = False
+                    seen_bt = set()
+                    for lname, md in meta.items():
+                        ng_l = layer_ng.get(lname)
+                        if ng_l is None:
+                            continue
+                        saw_split = True
+                        bt = getattr(md, "block_table", None)
+                        if bt is not None and bt.numel() > 0:
+                            bk = (int(bt.data_ptr()), int(ng_l))
+                            if bk in seen_bt:
+                                continue
+                            seen_bt.add(bk)
+                            if bool((bt >= ng_l).any().item()):
+                                has_overflow = True
+                                break
+                    if saw_split:
+                        _STATE["step_has_overflow"] = has_overflow
             if has_overflow and not _STATE["logged_overflow"]:
                 print(
                     "[yuzuri-1cat] cpu_overflow_kv (v2): emergency CPU overflow active",
@@ -1161,6 +1169,21 @@ def _load_qsa_span_lib():
                 c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_sz, c_sz, c_sz, c_vp,
             ]
             lib.p12_qsa_span_update_cuda.restype = c_i
+        if hasattr(lib, "p12_qsa_bridge_cuda"):
+            lib.p12_qsa_bridge_cuda.argtypes = [
+                c_vp, c_vp, c_vp, c_i,
+                c_vp, c_i, c_i, c_vp,
+                c_vp, c_i, c_i, c_i,
+                c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i,
+                c_vp, c_vp, c_vp, c_u32, c_vp,
+                c_vp, c_vp, c_vp,
+                c_sz, c_sz, c_sz, c_sz,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_vp, c_vp,
+                c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+                c_vp,
+            ]
+            lib.p12_qsa_bridge_cuda.restype = c_i
         _QSA_SPAN_LIB = lib
     except Exception as exc:
         logger.warning("Failed to load QSA span hot-cache helpers: %s", exc)
@@ -1237,6 +1260,28 @@ class _QsaSpanHotCache:
         self.pspan_tmp = torch.empty((16 * 2051,), dtype=torch.int32)
         self.out_counts = torch.zeros((2,), dtype=torch.int32)
         self.inv_buf = torch.empty((64,), dtype=torch.int32)
+        self.last_compact_2d = None
+        self.eagle_reuse_mode = None
+        self.eagle_compact_idx = None
+        self._bridge_pin = None
+        self._bridge_gpu = None
+        self._p_p2s = int(self.pspan_to_slot.data_ptr())
+        self._p_s2p = int(self.slot_to_pspan.data_ptr())
+        self._p_stamp = int(self.slot_stamp.data_ptr())
+        self._p_hand = int(self.clock_hand.data_ptr())
+        self._p_hot = int(self.hot_kv.data_ptr())
+        self._p_ptmp = int(self.pspan_tmp.data_ptr())
+        self._p_smiss = int(self.scratch_miss.data_ptr())
+        self._p_scmiss = int(self.scratch_cpu_miss.data_ptr())
+        self._p_sgsrc = int(self.scratch_gpu_src.data_ptr())
+        self._p_sgdst = int(self.scratch_gpu_dst.data_ptr())
+        self._p_outc = int(self.out_counts.data_ptr())
+
+    def get_eagle_compact_idx(self, k_w: int = 2048):
+        import torch
+        if self.eagle_compact_idx is None or int(self.eagle_compact_idx.shape[1]) != k_w:
+            self.eagle_compact_idx = torch.zeros((16, k_w), dtype=torch.int32, device=self.dev)
+        return self.eagle_compact_idx
 
     def get_hot_bt(self, num_reqs: int):
         import torch
@@ -1256,6 +1301,8 @@ class _QsaSpanHotCache:
         self.slot_stamp.zero_()
         self.clock_hand.zero_()
         self.step_id = 0
+        self.last_compact_2d = None
+        self.eagle_reuse_mode = None
 
     def invalidate_slots_cpu(self, slots_cpu, lib) -> None:
         n = int(slots_cpu.numel())
@@ -1288,14 +1335,14 @@ class _QsaSpanHotCache:
             st = {
                 "n_slots": cap_s,
                 "n_elems": cap_e,
-                "stage_k": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev),
-                "stage_v": torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev),
+                "stage_k": None,
+                "stage_v": None,
                 "stage_kv": torch.empty((cap_s, 2, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev),
-                "dst_slots": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
-                "gpu_src": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
-                "gpu_dst": torch.empty((cap_s,), dtype=torch.int32, device=self.dev),
-                "compact_idx": torch.empty((cap_e,), dtype=torch.int32, device=self.dev),
-                "meta": torch.empty((cap_e + 3 * cap_s,), dtype=torch.int32, device=self.dev),
+                "dst_slots": None,
+                "gpu_src": None,
+                "gpu_dst": None,
+                "compact_idx": None,
+                "meta": torch.zeros((cap_e + 3 * cap_s,), dtype=torch.int32, device=self.dev),
             }
             _QSA_SPAN_GPU_STAGE[key] = st
         return st
@@ -1343,6 +1390,14 @@ class _QsaSpanHotCache:
         n_elems = n_q * k_w
         pin = self._get_pin_slot(n_elems)
         gpu_st = self._get_device_stage(n_elems)
+        if gpu_st["stage_k"] is None:
+            cap_s, cap_e = gpu_st["n_slots"], gpu_st["n_elems"]
+            gpu_st["stage_k"] = torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev)
+            gpu_st["stage_v"] = torch.empty((cap_s, self.span_size, self.num_kv_heads, self.head_dim), dtype=self.dtype, device=self.dev)
+            gpu_st["dst_slots"] = torch.empty((cap_s,), dtype=torch.int32, device=self.dev)
+            gpu_st["gpu_src"] = torch.empty((cap_s,), dtype=torch.int32, device=self.dev)
+            gpu_st["gpu_dst"] = torch.empty((cap_s,), dtype=torch.int32, device=self.dev)
+            gpu_st["compact_idx"] = torch.empty((cap_e,), dtype=torch.int32, device=self.dev)
 
         valid = idx_s >= 0
         idx_pos = idx_s.clamp(min=0)
@@ -1466,11 +1521,100 @@ class _QsaSpanHotCache:
         n_q, k_w = int(idx_s.shape[0]), int(idx_s.shape[1])
         n_elems = n_q * k_w
         n_wr = int(wr_slots_gpu.shape[0]) if wr_slots_gpu is not None else 0
+        _dp = os.environ.get("YUZURI_1CAT_QSA_SPAN_PROFILE", "0") == "1" and (self.dev.index or 0) == 0
+
+        if (
+            not _dp
+            and hasattr(lib, "p12_qsa_bridge_cuda")
+            and idx_s.dtype == torch.int32
+            and idx_s.is_contiguous()
+            and (n_wr == 0 or (wr_slots_gpu.dtype == torch.int64 and wr_slots_gpu.is_contiguous() and wr_k_gpu.is_contiguous() and wr_v_gpu.is_contiguous()))
+            and (bt_rows == 1 or (t2r_s is not None and t2r_s.dtype == torch.int32 and t2r_s.is_contiguous()))
+        ):
+            pin = self._bridge_pin
+            gpu_st = self._bridge_gpu
+            if pin is None or gpu_st is None or gpu_st["n_elems"] < n_elems or gpu_st["n_slots"] < self.n_slots:
+                pin = self._get_pin_slot(n_elems)
+                gpu_st = self._get_device_stage(n_elems)
+                self._bridge_pin = pin
+                self._bridge_gpu = gpu_st
+            if self.pspan_tmp.numel() < n_elems:
+                self.pspan_tmp = torch.empty((n_elems,), dtype=torch.int32)
+                self._p_ptmp = int(self.pspan_tmp.data_ptr())
+            self.step_id += 1
+            if self.step_id >= 0x7FFFFFF0:
+                self.slot_stamp.zero_()
+                self.step_id = 1
+            bt_stride = int(bt_cpu.shape[1])
+            bt_ptr = int(bt_cpu.ctypes.data) if hasattr(bt_cpu, "ctypes") else int(bt_cpu.data_ptr())
+            stream_ptr = int(torch.cuda.current_stream(self.dev).cuda_stream)
+            rc = lib.p12_qsa_bridge_cuda(
+                wr_slots_gpu.data_ptr() if n_wr > 0 else 0,
+                wr_k_gpu.data_ptr() if n_wr > 0 else 0,
+                wr_v_gpu.data_ptr() if n_wr > 0 else 0,
+                n_wr,
+                idx_s.data_ptr(),
+                n_q,
+                k_w,
+                t2r_s.data_ptr() if (bt_rows > 1 and t2r_s is not None) else 0,
+                bt_ptr,
+                bt_rows,
+                bt_cols,
+                bt_stride,
+                self.page_size,
+                self.span_size,
+                self.spans_per_block,
+                self.n_gpu,
+                self.n_cpu,
+                self.n_gpu_spans,
+                self.max_pspans,
+                self.n_slots,
+                self._p_p2s,
+                self._p_s2p,
+                self._p_stamp,
+                self.step_id,
+                self._p_hand,
+                gpu_kv.data_ptr(),
+                cpu_kv.data_ptr(),
+                self._p_hot,
+                self.blk_bytes,
+                self.kv_plane_bytes,
+                self.span_bytes,
+                self.tok_bytes,
+                pin["wr_slots"].data_ptr(),
+                pin["wr_k"].data_ptr(),
+                pin["wr_v"].data_ptr(),
+                pin["idx_in"].data_ptr(),
+                pin["t2r_in"].data_ptr(),
+                pin["kv_out"].data_ptr(),
+                pin["meta_out"].data_ptr(),
+                gpu_st["stage_kv"].data_ptr(),
+                gpu_st["meta"].data_ptr(),
+                self._p_ptmp,
+                self._p_smiss,
+                self._p_scmiss,
+                self._p_sgsrc,
+                self._p_sgdst,
+                self._p_outc,
+                stream_ptr,
+            )
+            if rc != 0:
+                if rc == -1:
+                    return None
+                raise RuntimeError(f"p12_qsa_bridge_cuda failed with error {rc}")
+            compact_2d = gpu_st["meta"][:n_elems].view(n_q, k_w)
+            self.last_compact_2d = compact_2d
+            self.eagle_reuse_mode = "last_rows"
+            return compact_2d, self.get_hot_bt(bt_rows)
+
         pin = self._get_pin_slot(n_elems)
         gpu_st = self._get_device_stage(n_elems)
         if self.pspan_tmp.numel() < n_elems:
             self.pspan_tmp = torch.empty((n_elems,), dtype=torch.int32)
-
+            self._p_ptmp = int(self.pspan_tmp.data_ptr())
+        if _dp:
+            import time as _dt
+            _t_b0 = _dt.perf_counter()
         # Enqueue all tiny D2H transfers asynchronously, syncing ONCE on idx_in.
         if n_wr > 0:
             pin["wr_slots"][:n_wr].copy_(wr_slots_gpu, non_blocking=True)
@@ -1488,6 +1632,8 @@ class _QsaSpanHotCache:
         idx_cpu = pin["idx_in"][:n_elems]
         idx_cpu.copy_(idx_flat, non_blocking=False)
 
+        if _dp:
+            _t_b1 = _dt.perf_counter()
         self.step_id += 1
         if self.step_id >= 0x7FFFFFF0:
             self.slot_stamp.zero_()
@@ -1538,6 +1684,8 @@ class _QsaSpanHotCache:
         if rc != 0:
             return None
 
+        if _dp:
+            _t_b2 = _dt.perf_counter()
         n_cpu_miss = int(self.out_counts[0].item())
         n_gpu_miss = int(self.out_counts[1].item())
         stream = torch.cuda.current_stream(self.dev)
@@ -1574,7 +1722,25 @@ class _QsaSpanHotCache:
 
         pin["event"].record(stream)
         pin["recorded"] = True
-        return meta_gpu[:n_elems].view(n_q, k_w), self.get_hot_bt(bt_rows)
+        if _dp:
+            torch.cuda.synchronize(self.dev)
+            _t_b3 = _dt.perf_counter()
+            _bp = _STATE.setdefault("bridge_sub", {"n": 0, "d2h": 0.0, "cpp": 0.0, "h2d": 0.0})
+            _bp["n"] += 1
+            _bp["d2h"] += (_t_b1 - _t_b0) * 1000.0
+            _bp["cpp"] += (_t_b2 - _t_b1) * 1000.0
+            _bp["h2d"] += (_t_b3 - _t_b2) * 1000.0
+            if _bp["n"] % 130 == 0:
+                _k = _bp["n"]
+                print(
+                    "[yuzuri-1cat:bridge-sub] calls=%d d2h=%.3fms cpp=%.3fms h2d_gpu=%.3fms sum=%.3fms"
+                    % (_k, _bp["d2h"] / _k, _bp["cpp"] / _k, _bp["h2d"] / _k, (_bp["d2h"] + _bp["cpp"] + _bp["h2d"]) / _k),
+                    flush=True,
+                )
+        compact_2d = meta_gpu[:n_elems].view(n_q, k_w)
+        self.last_compact_2d = compact_2d
+        self.eagle_reuse_mode = "last_rows"
+        return compact_2d, self.get_hot_bt(bt_rows)
 
 
 
@@ -1590,7 +1756,7 @@ def _hook_qwen4_qsa(m) -> None:
     import torch
     from vllm.forward_context import get_forward_context
 
-    max_stage_bytes = int(os.environ.get("YUZURI_1CAT_QSA_STAGE_MIB", "96")) << 20
+    max_stage_bytes = int(os.environ.get("YUZURI_1CAT_QSA_STAGE_MIB", "200")) << 20
     _PIN_STAGE_CACHE: dict = {}
 
     orig_run_qsa = cls_attn._run_qsa
@@ -1605,19 +1771,254 @@ def _hook_qwen4_qsa(m) -> None:
         output,
         output_gate=None,
     ):
+        cpu_kv = getattr(self.kv_cache, "_yuzuri_cpu_overflow", None)
+        if cpu_kv is not None and not getattr(self, "host_kv_enabled", False):
+            _STATE.setdefault("qsa_layers", set()).add(self)
+
         _sc = _STATE.get("split_cg")
         if _sc is not None:
+            if (
+                _sc.get("eagle_reuse")
+                and getattr(self.indexer, "skip_topk", False)
+                and cpu_kv is not None
+                and not getattr(self, "host_kv_enabled", False)
+            ):
+                metadata = get_forward_context().attn_metadata
+                if isinstance(metadata, list):
+                    metadata = metadata[0]
+                if isinstance(metadata, dict) and self.layer_name in metadata:
+                    main_metadata = metadata[self.layer_name]
+                    num_tokens = main_metadata.num_actual_tokens
+                    dev = query.device
+                    n_gpu = self.kv_cache._yuzuri_n_gpu
+                    page_size = int(self.kv_cache.shape[2])
+                    _span_key = (dev.index or 0, self.layer_name)
+                    hc = _QSA_SPAN_CACHE.get(_span_key)
+                    _wkey = (dev.index or 0, self.kv_cache.dtype, self.num_kv_heads, self.head_dim)
+                    _wbuf = _QSA_STAGE_CACHE.get(("dec_wr", _wkey))
+                    if (
+                        hc is not None
+                        and 0 < num_tokens <= 8
+                        and query.dim() in (2, 3)
+                        and (query.dim() != 2 or _wbuf is not None)
+                        and hc.page_size == page_size
+                        and hc.n_gpu == n_gpu
+                        and hc.n_cpu == int(cpu_kv.shape[0])
+                    ):
+                        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
+                        if query.dim() == 2:
+                            prepared = query.new_empty((num_tokens, self.num_heads, self.head_dim))
+                            text_positions = positions[0] if positions.dim() == 2 else positions
+                            tpos = text_positions[:num_tokens]
+                            if tpos.dtype != torch.int64:
+                                tpos = tpos.to(torch.int64)
+                            _tkv, _tidx, _ = _wbuf
+                            torch.ops._C.qsa_prep_sm70_out(
+                                query[:num_tokens],
+                                tpos,
+                                self.rotary_emb.cos_sin_cache,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                self.q_norm.variance_epsilon,
+                                prepared,
+                                _tkv[:, 0],
+                                _tkv[:, 1],
+                                _tidx[:num_tokens],
+                            )
+                        else:
+                            prepared = query[:num_tokens]
+                        k_w = int(self.topk_indices_buffer.shape[1])
+                        compact_reuse = hc.get_eagle_compact_idx(k_w)[:num_tokens]
+                        bt_rows = int(main_metadata.block_table.shape[0])
+                        hot_bt = hc.get_hot_bt(bt_rows)
+                        t2r = side_metadata.token_to_req[:num_tokens]
+                        impl = self.impl
+                        _impl_cls = type(impl)
+                        _has_dsp = getattr(_impl_cls, "_yuzuri_has_dsp", None)
+                        if _has_dsp is None:
+                            import inspect as _insp
+                            _has_dsp = "dense_short_prefill" in _insp.signature(impl.forward_qsa).parameters
+                            try:
+                                _impl_cls._yuzuri_has_dsp = _has_dsp
+                            except Exception:
+                                pass
+                        old_top = self.topk_indices_buffer
+                        self.topk_indices_buffer = compact_reuse
+                        meta_s = copy.copy(main_metadata)
+                        meta_s.block_table = hot_bt
+                        meta_s.num_actual_tokens = num_tokens
+                        try:
+                            _kw = dict(
+                                token_to_req=t2r,
+                                output_gate=output_gate[:num_tokens] if output_gate is not None else None,
+                                query_positions=None,
+                                sequence_lengths=None,
+                                dense_short_context=False,
+                            )
+                            if _has_dsp:
+                                _kw["dense_short_prefill"] = False
+                            impl.forward_qsa(
+                                self, prepared, prepared, prepared, hc.hot_kv, meta_s, output[:num_tokens], **_kw
+                            )
+                        finally:
+                            self.topk_indices_buffer = old_top
+                        if num_tokens < output.shape[0]:
+                            output[num_tokens:].zero_()
+                        _sc["reuse_hits"] = _sc.get("reuse_hits", 0) + 1
+                        return
+            if (
+                _sc.get("deep")
+                and cpu_kv is not None
+                and not getattr(self, "host_kv_enabled", False)
+            ):
+                metadata = get_forward_context().attn_metadata
+                if isinstance(metadata, list):
+                    metadata = metadata[0]
+                if isinstance(metadata, dict) and self.layer_name in metadata:
+                    main_metadata = metadata[self.layer_name]
+                    num_tokens = main_metadata.num_actual_tokens
+                    dev = query.device
+                    n_gpu = self.kv_cache._yuzuri_n_gpu
+                    page_size = int(self.kv_cache.shape[2])
+                    _slib = _load_qsa_span_lib()
+                    _span_key = (dev.index or 0, self.layer_name)
+                    hc = _QSA_SPAN_CACHE.get(_span_key)
+                    _wkey = (dev.index or 0, self.kv_cache.dtype, self.num_kv_heads, self.head_dim)
+                    _wbuf = _QSA_STAGE_CACHE.get(("dec_wr", _wkey))
+                    if (
+                        hc is not None
+                        and _slib is not None
+                        and hasattr(_slib, "p12_qsa_decode_step_bt")
+                        and hasattr(_slib, "p12_qsa_write_gpu_slots_cuda")
+                        and hasattr(_slib, "p12_qsa_span_update_cuda")
+                        and 0 < num_tokens <= 8
+                        and query.dim() in (2, 3)
+                        and (query.dim() != 2 or _wbuf is not None)
+                        and hc.page_size == page_size
+                        and hc.n_gpu == n_gpu
+                        and hc.n_cpu == int(cpu_kv.shape[0])
+                        and self.kv_cache.is_contiguous()
+                        and cpu_kv.is_contiguous()
+                    ):
+                        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
+                        # 1. Indexer runs INSIDE graphs[i] (skip_topk=True on Eagle decode -> 0-kernel no-op).
+                        selected = self.indexer(
+                            hidden_states,
+                            positions,
+                            self.topk_indices_buffer[:num_tokens],
+                            select=True,
+                        )
+                        if selected is None:
+                            selected = self.topk_indices_buffer[:num_tokens]
+                        # 2. QKV prep + GPU KV slot write (< gpu_slot_limit) run INSIDE graphs[i].
+                        gpu_slot_limit = n_gpu * page_size
+                        raw_slots = main_metadata.slot_mapping[:num_tokens]
+                        slots = raw_slots if raw_slots.dtype == torch.int64 else raw_slots.to(torch.int64)
+                        if query.dim() == 2:
+                            prepared = query.new_empty((num_tokens, self.num_heads, self.head_dim))
+                            text_positions = positions[0] if positions.dim() == 2 else positions
+                            tpos = text_positions[:num_tokens]
+                            if tpos.dtype != torch.int64:
+                                tpos = tpos.to(torch.int64)
+                            _tkv, _tidx, _ = _wbuf
+                            torch.ops._C.qsa_prep_sm70_out(
+                                query[:num_tokens],
+                                tpos,
+                                self.rotary_emb.cos_sin_cache,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                self.q_norm.variance_epsilon,
+                                prepared,
+                                _tkv[:, 0],
+                                _tkv[:, 1],
+                                _tidx[:num_tokens],
+                            )
+                            _wr_k = _tkv[0, 0, :num_tokens]
+                            _wr_v = _tkv[0, 1, :num_tokens]
+                        else:
+                            prepared = query[:num_tokens]
+                            _wr_k = key[:num_tokens]
+                            _wr_v = value[:num_tokens]
+                            if not _wr_k.is_contiguous():
+                                _wr_k = _wr_k.contiguous()
+                            if not _wr_v.is_contiguous():
+                                _wr_v = _wr_v.contiguous()
+                        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+                        err_w = _slib.p12_qsa_write_gpu_slots_cuda(
+                            _wr_k.data_ptr(),
+                            _wr_v.data_ptr(),
+                            self.kv_cache.data_ptr(),
+                            slots.data_ptr(),
+                            num_tokens,
+                            gpu_slot_limit,
+                            page_size,
+                            hc.blk_bytes,
+                            hc.kv_plane_bytes,
+                            hc.tok_bytes,
+                            stream_ptr,
+                        )
+                        if err_w != 0:
+                            raise RuntimeError(f"p12_qsa_write_gpu_slots_cuda failed with CUDA error {err_w}")
+                        # 3. Close graphs[i], record minimal host bridge, open graphs[i+1].
+                        _sc["cur"].capture_end()
+                        _sc["graphs"].append(_sc["cur"])
+                        k_w = int(selected.shape[1])
+                        n_elems = num_tokens * k_w
+                        gpu_st = hc._get_device_stage(n_elems)
+                        compact_gpu_view = gpu_st["meta"][:n_elems].view(num_tokens, k_w)
+                        bt_rows = int(main_metadata.block_table.shape[0])
+                        hot_bt = hc.get_hot_bt(bt_rows)
+                        t2r = side_metadata.token_to_req[:num_tokens]
+                        _sc["qsa_calls"].append(
+                            ("deep", self, hc, cpu_kv, selected, slots, _wr_k, _wr_v, t2r, num_tokens)
+                        )
+                        _gn = torch.cuda.CUDAGraph()
+                        _gn.capture_begin(pool=_sc["pool"])
+                        _sc["cur"] = _gn
+                        # 4. Sparse paged attention against hc.hot_kv + static compact_gpu_view runs INSIDE graphs[i+1].
+                        impl = self.impl
+                        _impl_cls = type(impl)
+                        _has_dsp = getattr(_impl_cls, "_yuzuri_has_dsp", None)
+                        if _has_dsp is None:
+                            import inspect as _insp
+                            _has_dsp = "dense_short_prefill" in _insp.signature(impl.forward_qsa).parameters
+                            try:
+                                _impl_cls._yuzuri_has_dsp = _has_dsp
+                            except Exception:
+                                pass
+                        old_top = self.topk_indices_buffer
+                        self.topk_indices_buffer = compact_gpu_view
+                        meta_s = copy.copy(main_metadata)
+                        meta_s.block_table = hot_bt
+                        meta_s.num_actual_tokens = num_tokens
+                        try:
+                            _kw = dict(
+                                token_to_req=t2r,
+                                output_gate=output_gate[:num_tokens] if output_gate is not None else None,
+                                query_positions=None,
+                                sequence_lengths=None,
+                                dense_short_context=False,
+                            )
+                            if _has_dsp:
+                                _kw["dense_short_prefill"] = False
+                            impl.forward_qsa(
+                                self, prepared, prepared, prepared, hc.hot_kv, meta_s, output[:num_tokens], **_kw
+                            )
+                        finally:
+                            self.topk_indices_buffer = old_top
+                        if num_tokens < output.shape[0]:
+                            output[num_tokens:].zero_()
+                        return
             _sc["cur"].capture_end()
             _sc["graphs"].append(_sc["cur"])
             _sc["qsa_calls"].append(
-                (self, hidden_states, positions, query, key, value, output, output_gate)
+                ("outer", self, hidden_states, positions, query, key, value, output, output_gate)
             )
             _gn = torch.cuda.CUDAGraph()
             _gn.capture_begin(pool=_sc["pool"])
             _sc["cur"] = _gn
             return
 
-        cpu_kv = getattr(self.kv_cache, "_yuzuri_cpu_overflow", None)
         if (
             cpu_kv is None
             or getattr(self, "host_kv_enabled", False)
@@ -1627,7 +2028,11 @@ def _hook_qwen4_qsa(m) -> None:
                 self, hidden_states, positions, query, key, value, output, output_gate=output_gate
             )
         if not _STATE["step_has_overflow"]:
-            # Decode steps stay on 0-overhead native GPU path; for prefill steps also double-check slots/bt
+            if _STATE.get("mr_ovf_checked"):
+                return orig_run_qsa(
+                    self, hidden_states, positions, query, key, value, output, output_gate=output_gate
+                )
+            # Fallback when ModelRunner CPU check did not run: double-check slots/bt on prefill steps
             _md0 = get_forward_context().attn_metadata
             if isinstance(_md0, list):
                 _md0 = _md0[0]
@@ -2206,9 +2611,9 @@ def _hook_qwen4_qsa(m) -> None:
             n_uniq = int(uniq.numel())
             blk_bytes = max(1, 2 * page_size * int(self.kv_cache.shape[3]) * int(self.kv_cache.shape[4]) * self.kv_cache.element_size())
             max_stage_blocks = max(64, max_stage_bytes // blk_bytes)
-            # Sub-batch query rows only if unique blocks exceed byte budget (~96 MiB = 3,072 blocks @ page_size=32)
-            if not (use_dense_dec or use_dense_pf) and n_uniq > max_stage_blocks and n_q > 256:
-                step_m = max(256, n_q // ((n_uniq + max_stage_blocks - 1) // max_stage_blocks))
+            # Sub-batch query rows when unique blocks exceed byte budget (~48 MiB = 1,536 blocks @ page_size=32)
+            if not (use_dense_dec or use_dense_pf) and n_uniq > max_stage_blocks and n_q > 128:
+                step_m = max(128, n_q // ((n_uniq + max_stage_blocks - 1) // max_stage_blocks))
                 for s0 in range(0, n_q, step_m):
                     s1 = min(n_q, s0 + step_m)
                     _stage_and_run(
@@ -2223,7 +2628,8 @@ def _hook_qwen4_qsa(m) -> None:
             if st_buf is None or st_buf.shape[0] < n_uniq:
                 _QSA_STAGE_CACHE.pop(skey, None)
                 st_buf = None
-                alloc_n = max(n_uniq, min(max_stage_blocks, 2048))
+                torch.cuda.empty_cache()
+                alloc_n = max(n_uniq, min(max_stage_blocks, 1536))
                 st_buf = torch.empty(
                     (alloc_n, 2, page_size, int(self.kv_cache.shape[3]), int(self.kv_cache.shape[4])),
                     dtype=self.kv_cache.dtype,
@@ -2304,6 +2710,74 @@ def _hook_qwen4_qsa(m) -> None:
     cls_attn._run_qsa = _run_qsa_overflow
     cls_attn._yuzuri_qsa_ovf_wrapped = True
 
+    cls_impl = getattr(m, "Qwen4ExpQSAFlashAttentionImpl", None)
+    if (
+        cls_impl is not None
+        and hasattr(cls_impl, "do_kv_cache_update")
+        and not getattr(cls_impl, "_yuzuri_qsa_ovf_store_wrapped", False)
+    ):
+        orig_store = cls_impl.do_kv_cache_update
+
+        def _do_kv_cache_update_ovf(self, layer, key, value, kv_cache, slot_mapping):
+            cpu_kv = getattr(kv_cache, "_yuzuri_cpu_overflow", None)
+            if cpu_kv is None or torch.cuda.is_current_stream_capturing():
+                return orig_store(self, layer, key, value, kv_cache, slot_mapping)
+            n_tok = min(int(key.shape[0]), int(slot_mapping.shape[0]))
+            if n_tok <= 0:
+                return orig_store(self, layer, key, value, kv_cache, slot_mapping)
+            if not _STATE["step_has_overflow"] and (n_tok <= 8 or _STATE.get("mr_ovf_checked")):
+                return orig_store(self, layer, key, value, kv_cache, slot_mapping)
+            n_gpu = kv_cache._yuzuri_n_gpu
+            page_size = int(kv_cache.shape[2])
+            gpu_slot_limit = n_gpu * page_size
+            slots = slot_mapping[:n_tok]
+            if slots.dtype != torch.int64:
+                slots = slots.to(torch.int64)
+            ovf_mask = slots >= gpu_slot_limit
+            has_ovf_write = bool(ovf_mask.any().item())
+            if not has_ovf_write:
+                if n_tok > 32:
+                    _lh = _QSA_SPAN_CACHE.get(
+                        (kv_cache.device.index or 0, getattr(layer, "layer_name", ""))
+                    )
+                    if _lh is not None:
+                        _lh.clear()
+                return orig_store(self, layer, key, value, kv_cache, slot_mapping)
+            # Mask ALL overflow slots across full slot_mapping so GPU kernel can never write OOB.
+            full_slots_i64 = slot_mapping if slot_mapping.dtype == torch.int64 else slot_mapping.to(torch.int64)
+            gpu_slots = torch.where(
+                full_slots_i64 >= gpu_slot_limit,
+                torch.full_like(full_slots_i64, -1),
+                full_slots_i64,
+            ).to(slot_mapping.dtype)
+            orig_store(self, layer, key, value, kv_cache, gpu_slots)
+            ovf_idx = ovf_mask.nonzero(as_tuple=False).squeeze(-1)
+            n_ovf = int(ovf_idx.numel())
+            ovf_slots_cpu = slots.index_select(0, ovf_idx).to("cpu", dtype=torch.int64)
+            b_cpu = torch.div(ovf_slots_cpu, page_size, rounding_mode="floor") - n_gpu
+            o_cpu = ovf_slots_cpu % page_size
+            if n_ovf == n_tok:
+                k_cpu = key[:n_tok].to("cpu", dtype=cpu_kv.dtype)
+                v_cpu = value[:n_tok].to("cpu", dtype=cpu_kv.dtype)
+            else:
+                k_cpu = key[:n_tok].index_select(0, ovf_idx).to("cpu", dtype=cpu_kv.dtype)
+                v_cpu = value[:n_tok].index_select(0, ovf_idx).to("cpu", dtype=cpu_kv.dtype)
+            cpu_kv[b_cpu, 0, o_cpu] = k_cpu
+            cpu_kv[b_cpu, 1, o_cpu] = v_cpu
+            _lh = _QSA_SPAN_CACHE.get(
+                (kv_cache.device.index or 0, getattr(layer, "layer_name", ""))
+            )
+            if _lh is not None:
+                if n_tok > 32:
+                    _lh.clear()
+                else:
+                    _slib = _load_qsa_span_lib()
+                    if _slib is not None:
+                        _lh.invalidate_slots_cpu(slots.to("cpu", dtype=torch.int64), _slib)
+
+        cls_impl.do_kv_cache_update = _do_kv_cache_update_ovf
+        cls_impl._yuzuri_qsa_ovf_store_wrapped = True
+
 
 _finder.after_import("vllm.models.qwen4_exp.nvidia.qsa", _hook_qwen4_qsa, hook_name=HOOK)
 
@@ -2343,6 +2817,7 @@ def _hook_v2_model_runner(m) -> None:
                                     for ln_m in (getattr(grp_m, "layer_names", None) or ()):
                                         lbt[ln_m] = in_cpu[gi_m]
                             _STATE["layer_bt_cpu"] = lbt
+        mr_checked = False
         if not dummy_run and n_gpu > 0:
             bt_mgr = getattr(self, "block_tables", None)
             req_states = getattr(self, "req_states", None)
@@ -2353,7 +2828,12 @@ def _hook_v2_model_runner(m) -> None:
             bpkb = getattr(bt_mgr, "blocks_per_kv_block", None) if bt_mgr is not None else None
             if cpu_bts and r2i is not None and num_blks_np is not None:
                 req_ids = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+                if req_ids:
+                    mr_checked = True
                 for rid in req_ids:
+                    if rid not in r2i:
+                        mr_checked = False
+                        continue
                     ridx = r2i.get(rid)
                     if ridx is None:
                         continue
@@ -2373,6 +2853,7 @@ def _hook_v2_model_runner(m) -> None:
                     if has_ovf:
                         break
         _STATE["step_has_overflow"] = has_ovf
+        _STATE["mr_ovf_checked"] = mr_checked
         if has_ovf and not _STATE["logged_overflow"]:
             print("[yuzuri-1cat] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
             _STATE["logged_overflow"] = True
@@ -2500,15 +2981,23 @@ def _hook_v2_cudagraph(m) -> None:
 
     def capture_with_split(self, create_forward_fn, progress_bar_desc="Capturing CUDA graphs"):
         captured_attn_states = orig_capture(self, create_forward_fn, progress_bar_desc)
+        mgr_name = type(self).__name__
+        is_multistep = (
+            "single-graph" in progress_bar_desc.lower()
+            or "multistep" in progress_bar_desc.lower()
+        )
+        eagle_reuse_on = (
+            os.environ.get("YUZURI_1CAT_EAGLE_REUSE_CG", "1").strip().lower() not in ("0", "false", "no", "off")
+            and mgr_name == "DecodeEagleCudaGraphManager"
+        )
         if (
             not split_cg_on
-            or type(self).__name__ not in (
+            or mgr_name not in (
                 "ModelCudaGraphManager",
                 "PrefillEagleCudaGraphManager",
                 "DecodeEagleCudaGraphManager",
             )
-            or "single-graph" in progress_bar_desc.lower()
-            or "multistep" in progress_bar_desc.lower()
+            or (is_multistep and not eagle_reuse_on)
             or getattr(self, "max_num_reqs", 0) != 1
         ):
             return captured_attn_states
@@ -2523,6 +3012,88 @@ def _hook_v2_cudagraph(m) -> None:
         ]
         if not full_descs:
             return captured_attn_states
+
+        deep_split_on = (
+            os.environ.get("YUZURI_1CAT_DEEP_SPLIT_CG", "1").strip().lower() not in ("0", "false", "no", "off")
+            and os.environ.get("YUZURI_1CAT_QSA_SPAN_CACHE", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        if deep_split_on and _load_qsa_span_lib() is not None:
+            _env_hs = os.environ.get("YUZURI_1CAT_QSA_HOT_SPANS")
+            if _env_hs is not None and _env_hs.strip():
+                _hot_spans_target = int(_env_hs)
+            else:
+                # Default up to 5120 spans/layer (~20 MiB/layer), auto-capped to keep >=200 MiB VRAM headroom.
+                _free_b = int(torch.cuda.mem_get_info(self.device)[0])
+                _dev_layers = [
+                    _l for _l in (_STATE.get("qsa_layers") or ())
+                    if getattr(_l, "kv_cache", None) is not None and _l.kv_cache.device == self.device
+                ]
+                _n_est = max(11, len(_dev_layers) + 1)
+                # Reserve 700 MiB headroom before Eagle capture + chunked prefill scratch (indexer tile +
+                # 64 MiB stage + PLE/GDN activations + allocator margin); floor 2304 spans (9 MiB/layer)
+                # covers nt=5 MTP4 verify without hot-cache overflow, cap 3072 spans (12 MiB/layer).
+                _budget_per_layer = max(9 << 20, (_free_b - (700 << 20)) // _n_est)
+                _sample_kv = _dev_layers[0].kv_cache if _dev_layers else None
+                if _sample_kv is not None:
+                    _span_b = 4 * 2 * int(_sample_kv.shape[3]) * int(_sample_kv.shape[4]) * _sample_kv.element_size()
+                    _auto_hs = max(2304, min(3072, (_budget_per_layer // max(1, _span_b)) & ~63))
+                else:
+                    _auto_hs = 4096
+                _hot_spans_target = _auto_hs
+            for _layer in list(_STATE.get("qsa_layers") or ()):
+                _kv = getattr(_layer, "kv_cache", None)
+                _ckv = getattr(_kv, "_yuzuri_cpu_overflow", None) if _kv is not None else None
+                if _ckv is None or _kv.device != self.device:
+                    continue
+                _ps = int(_kv.shape[2])
+                if (
+                    _ps < 16
+                    or (_ps % 4) != 0
+                    or ((4 * int(_kv.shape[3]) * int(_kv.shape[4]) * _kv.element_size()) % 16) != 0
+                    or not _kv.is_contiguous()
+                    or not _ckv.is_contiguous()
+                ):
+                    continue
+                _didx = self.device.index or 0
+                _skey = (_didx, _layer.layer_name)
+                _hc = _QSA_SPAN_CACHE.get(_skey)
+                _ng = _kv._yuzuri_n_gpu
+                if _hc is None or _hc.page_size != _ps or _hc.n_gpu != _ng or _hc.n_cpu != int(_ckv.shape[0]):
+                    _hc = _QsaSpanHotCache(
+                        dev=self.device,
+                        dtype=_kv.dtype,
+                        page_size=_ps,
+                        num_kv_heads=int(_kv.shape[3]),
+                        head_dim=int(_kv.shape[4]),
+                        n_gpu=_ng,
+                        n_cpu=int(_ckv.shape[0]),
+                        hot_spans_target=_hot_spans_target,
+                    )
+                    _QSA_SPAN_CACHE[_skey] = _hc
+                    if not _STATE.get("logged_span_cache"):
+                        _STATE["logged_span_cache"] = True
+                        print(
+                            "[yuzuri-1cat] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1)"
+                            % (
+                                self.device,
+                                _ps,
+                                _hc.hot_blocks,
+                                _hc.n_slots,
+                                _hc.hot_blocks * _hc.blk_bytes / (1 << 20),
+                            ),
+                            flush=True,
+                        )
+                _kw_cap = int(getattr(getattr(_layer, "topk_indices_buffer", None), "shape", (1, 2048))[1])
+                _hc._get_device_stage(16 * _kw_cap)
+                _hc.get_hot_bt(1)
+                _hc.get_eagle_compact_idx(_kw_cap)
+                _wkey = (_didx, _kv.dtype, int(_kv.shape[3]), int(_kv.shape[4]))
+                if ("dec_wr", _wkey) not in _QSA_STAGE_CACHE:
+                    _QSA_STAGE_CACHE[("dec_wr", _wkey)] = (
+                        torch.empty((1, 2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, device=self.device),
+                        torch.arange(8, dtype=torch.int64, device=self.device),
+                        torch.empty((2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, pin_memory=True),
+                    )
 
         split_map = getattr(self, "_yuzuri_split_graphs", None)
         if split_map is None:
@@ -2539,7 +3110,15 @@ def _hook_v2_cudagraph(m) -> None:
                     torch.cuda.synchronize(self.device)
                     cap_stream.wait_stream(cur_stream)
                     g0 = torch.cuda.CUDAGraph()
-                    sc = {"graphs": [], "qsa_calls": [], "pool": self.pool, "cur": g0}
+                    sc = {
+                        "graphs": [],
+                        "qsa_calls": [],
+                        "pool": self.pool,
+                        "cur": g0,
+                        "deep": deep_split_on,
+                        "eagle_reuse": eagle_reuse_on,
+                        "reuse_hits": 0,
+                    }
                     _STATE["split_cg"] = sc
                     try:
                         with torch.cuda.stream(cap_stream):
@@ -2558,9 +3137,21 @@ def _hook_v2_cudagraph(m) -> None:
                         cur_stream.wait_stream(cap_stream)
                     if sc["qsa_calls"] and len(sc["graphs"]) == len(sc["qsa_calls"]) + 1:
                         split_map[desc] = (sc["graphs"], sc["qsa_calls"])
+                        if mgr_name == "PrefillEagleCudaGraphManager":
+                            for _c in sc["qsa_calls"]:
+                                _STATE.setdefault("eagle_qsa_layers", set()).add(_c[1])
+                        n_deep = sum(1 for c in sc["qsa_calls"] if c[0] == "deep")
+                        kind = "deep" if n_deep == len(sc["qsa_calls"]) else ("mixed" if n_deep else "outer")
                         print(
-                            "[yuzuri-1cat] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits"
-                            % (self.device, desc.num_tokens, len(sc["graphs"]), len(sc["qsa_calls"])),
+                            "[yuzuri-1cat] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits (%s)"
+                            % (self.device, desc.num_tokens, len(sc["graphs"]), len(sc["qsa_calls"]), kind),
+                            flush=True,
+                        )
+                    elif len(sc["graphs"]) == 1 and not sc["qsa_calls"] and sc.get("reuse_hits", 0) > 0:
+                        split_map[desc] = (sc["graphs"], [])
+                        print(
+                            "[yuzuri-1cat] captured zero-bridge FULL CUDA graph on %s: nt=%d, %d QSA reuse hits (%s)"
+                            % (self.device, desc.num_tokens, sc["reuse_hits"], "multistep" if is_multistep else "decode"),
                             flush=True,
                         )
         return captured_attn_states
@@ -2570,26 +3161,120 @@ def _hook_v2_cudagraph(m) -> None:
     cls._yuzuri_ovf_v2_cg_wrapped = True
 
     orig_base_run_full = cls.run_fullgraph
+    _deep_prof_st = {"n": 0, "graph_ms": 0.0, "bridge_ms": 0.0, "cmiss": 0, "gmiss": 0}
 
     def base_run_fullgraph_split(self, desc):
         if _STATE["step_has_overflow"]:
             split_map = getattr(self, "_yuzuri_split_graphs", None)
             if split_map and desc in split_map:
-                from vllm.forward_context import set_forward_context
                 get_offloader = m.get_offloader
-
                 graphs, qsa_calls = split_map[desc]
-                attn_meta = _STATE.get("last_attn_metadata")
                 get_offloader().sync_prev_onload()
+                if not qsa_calls:
+                    graphs[0].replay()
+                    return
+                attn_meta = _STATE.get("last_attn_metadata")
+                all_deep = all(c[0] == "deep" for c in qsa_calls)
+                if all_deep:
+                    _slib = _load_qsa_span_lib()
+                    _prof = (
+                        os.environ.get("YUZURI_1CAT_QSA_SPAN_PROFILE", "0") == "1"
+                        and (self.device.index or 0) == 0
+                    )
+                    if _prof:
+                        import time as _tp
+                        import torch as _th
+                    for i, (_, layer, hc, cpu_kv, selected, slots, wr_k, wr_v, t2r, _nt) in enumerate(qsa_calls):
+                        if _prof:
+                            _th.cuda.synchronize()
+                            _tg0 = _tp.perf_counter()
+                        graphs[i].replay()
+                        if _prof:
+                            _th.cuda.synchronize()
+                            _tg1 = _tp.perf_counter()
+                        main_meta = attn_meta[layer.layer_name]
+                        bt = main_meta.block_table
+                        _bt_cpu = getattr(main_meta, "_qsa_block_table_np", None)
+                        if _bt_cpu is None:
+                            _bt_cpu = (_STATE.get("gpu_bt_to_cpu") or {}).get(int(bt.data_ptr()))
+                        if _bt_cpu is None:
+                            _cand = (_STATE.get("layer_bt_cpu") or {}).get(layer.layer_name)
+                            if _cand is not None and _cand.shape[1] == int(bt.shape[1]):
+                                _bt_cpu = _cand
+                        res = hc.decode_step_fused(
+                            layer.kv_cache,
+                            cpu_kv,
+                            _bt_cpu,
+                            int(bt.shape[0]),
+                            int(bt.shape[1]),
+                            t2r,
+                            selected,
+                            slots,
+                            wr_k,
+                            wr_v,
+                            _slib,
+                        )
+                        if res is None:
+                            raise RuntimeError(
+                                "DeepSplitFullGraph span hot cache overflow on %s (n_slots=%d); raise YUZURI_1CAT_QSA_HOT_SPANS"
+                                % (layer.layer_name, hc.n_slots)
+                            )
+                        hc.eagle_reuse_mode = "full"
+                        if _prof:
+                            _th.cuda.synchronize()
+                            _tg2 = _tp.perf_counter()
+                            _deep_prof_st["n"] += 1
+                            _deep_prof_st["graph_ms"] += (_tg1 - _tg0) * 1000.0
+                            _deep_prof_st["bridge_ms"] += (_tg2 - _tg1) * 1000.0
+                            _deep_prof_st["cmiss"] += int(hc.out_counts[0].item())
+                            _deep_prof_st["gmiss"] += int(hc.out_counts[1].item())
+                            if _deep_prof_st["n"] % 130 == 0:
+                                k = _deep_prof_st["n"]
+                                print(
+                                    "[yuzuri-1cat:deep-prof] calls=%d graph_seg=%.3fms bridge=%.3fms cmiss=%.1f gmiss=%.1f"
+                                    % (
+                                        k,
+                                        _deep_prof_st["graph_ms"] / k,
+                                        _deep_prof_st["bridge_ms"] / k,
+                                        _deep_prof_st["cmiss"] / k,
+                                        _deep_prof_st["gmiss"] / k,
+                                    ),
+                                    flush=True,
+                                )
+                    if _prof:
+                        _th.cuda.synchronize()
+                        _tg0 = _tp.perf_counter()
+                    graphs[-1].replay()
+                    if _prof:
+                        _th.cuda.synchronize()
+                        _deep_prof_st["graph_ms"] += (_tp.perf_counter() - _tg0) * 1000.0
+                    return
+                from vllm.forward_context import set_forward_context
                 with set_forward_context(
                     attn_meta,
                     self.vllm_config,
                     num_tokens=desc.num_tokens,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
                 ):
-                    for i, (layer, hs, pos, q, k, v, out, gate) in enumerate(qsa_calls):
+                    for i, entry in enumerate(qsa_calls):
                         graphs[i].replay()
-                        layer._run_qsa(hs, pos, q, k, v, out, output_gate=gate)
+                        if entry[0] == "outer":
+                            _, layer, hs, pos, q, k, v, out, gate = entry
+                            layer._run_qsa(hs, pos, q, k, v, out, output_gate=gate)
+                        else:
+                            _, layer, hc, cpu_kv, selected, slots, wr_k, wr_v, t2r, _nt = entry
+                            main_meta = attn_meta[layer.layer_name]
+                            bt = main_meta.block_table
+                            _bt_cpu = getattr(main_meta, "_qsa_block_table_np", None)
+                            if _bt_cpu is None:
+                                _bt_cpu = (_STATE.get("gpu_bt_to_cpu") or {}).get(int(bt.data_ptr()))
+                            res = hc.decode_step_fused(
+                                layer.kv_cache, cpu_kv, _bt_cpu,
+                                int(bt.shape[0]), int(bt.shape[1]),
+                                t2r, selected, slots, wr_k, wr_v, _load_qsa_span_lib(),
+                            )
+                            if res is None:
+                                raise RuntimeError("DeepSplitFullGraph span hot cache overflow")
                     graphs[-1].replay()
                 return
         return orig_base_run_full(self, desc)
@@ -2611,8 +3296,8 @@ def _hook_v2_cudagraph(m) -> None:
 
 
 def _hook_eagle_speculator(m) -> None:
-    """Bypass single-graph multistep decode under CPU overflow so each draft step rebuilds
-    metadata and replays DecodeEagleCudaGraphManager split FULL CUDA graph."""
+    """Propagate step-0 compacted QSA hot-cache indices into Eagle's zero-bridge reuse buffer,
+    and fall back from single-graph multistep decode only when it has no overflow graph."""
     if _overflow_bytes() <= 0:
         return
     cls = getattr(m, "EagleSpeculator", None)
@@ -2620,21 +3305,95 @@ def _hook_eagle_speculator(m) -> None:
         return
     if getattr(cls, "_yuzuri_ovf_ms_wrapped", False):
         return
+
+    orig_prefill_begin = getattr(cls, "_mtp_prefill_begin", None)
+    if orig_prefill_begin is not None:
+        def _mtp_prefill_begin_ovf(self):
+            orig_prefill_begin(self)
+            if _STATE["step_has_overflow"]:
+                for _layer in (_STATE.get("eagle_qsa_layers") or ()):
+                    _kv = getattr(_layer, "kv_cache", None)
+                    if _kv is None:
+                        continue
+                    _hc = _QSA_SPAN_CACHE.get((_kv.device.index or 0, _layer.layer_name))
+                    if _hc is not None:
+                        _hc.eagle_reuse_mode = None
+        cls._mtp_prefill_begin = _mtp_prefill_begin_ovf
+
+    orig_prefill_end = getattr(cls, "_mtp_prefill_end", None)
+    if orig_prefill_end is not None:
+        def _mtp_prefill_end_ovf(self, num_reqs):
+            orig_prefill_end(self, num_reqs)
+            if _STATE["step_has_overflow"] and getattr(self, "share_mtp_topk_indices", False) and self.num_speculative_steps > 1:
+                row_idx = self.last_token_indices[:num_reqs]
+                attn_meta = _STATE.get("last_attn_metadata")
+                _slib = _load_qsa_span_lib()
+                for _layer in (_STATE.get("eagle_qsa_layers") or ()):
+                    _kv = getattr(_layer, "kv_cache", None)
+                    if _kv is None:
+                        continue
+                    _ckv = getattr(_kv, "_yuzuri_cpu_overflow", None)
+                    _hc = _QSA_SPAN_CACHE.get((_kv.device.index or 0, _layer.layer_name))
+                    if _hc is None:
+                        continue
+                    if _hc.eagle_reuse_mode == "full" and _hc.last_compact_2d is not None:
+                        _k_w = int(_hc.last_compact_2d.shape[1])
+                        _hc.get_eagle_compact_idx(_k_w)[:num_reqs].copy_(
+                            _hc.last_compact_2d.index_select(0, row_idx)
+                        )
+                    elif (
+                        _hc.eagle_reuse_mode == "last_rows"
+                        and _hc.last_compact_2d is not None
+                        and int(_hc.last_compact_2d.shape[0]) == num_reqs
+                    ):
+                        # run_last_rows_prefill already ran decode_step_fused on the exact num_reqs last rows!
+                        _k_w = int(_hc.last_compact_2d.shape[1])
+                        _hc.get_eagle_compact_idx(_k_w)[:num_reqs].copy_(_hc.last_compact_2d)
+                    elif _ckv is not None and _slib is not None and isinstance(attn_meta, dict) and _layer.layer_name in attn_meta:
+                        # Post-prefill step: PrefillEagle ran eager prefill, so compact_topk_indices
+                        # just placed the final prefill token's top-k indices in topk_indices_buffer[:num_reqs].
+                        # Populate hc.hot_kv + eagle_compact_idx once with n_wr=0.
+                        _mm = attn_meta[_layer.layer_name]
+                        _bt = _mm.block_table
+                        _bt_cpu = getattr(_mm, "_qsa_block_table_np", None)
+                        if _bt_cpu is None:
+                            _bt_cpu = (_STATE.get("gpu_bt_to_cpu") or {}).get(int(_bt.data_ptr()))
+                        if _bt_cpu is None:
+                            _cand = (_STATE.get("layer_bt_cpu") or {}).get(_layer.layer_name)
+                            if _cand is not None and _cand.shape[1] == int(_bt.shape[1]):
+                                _bt_cpu = _cand
+                        if _bt_cpu is not None:
+                            _sel = _layer.topk_indices_buffer[:num_reqs]
+                            _res = _hc.decode_step_fused(
+                                _kv, _ckv, _bt_cpu,
+                                int(_bt.shape[0]), int(_bt.shape[1]),
+                                None, _sel, None, None, None, _slib,
+                            )
+                            if _res is not None:
+                                _hc.get_eagle_compact_idx(int(_sel.shape[1]))[:num_reqs].copy_(_res[0])
+        cls._mtp_prefill_end = _mtp_prefill_end_ovf
+
     orig_ms = cls.multi_step_decode
 
     def multi_step_decode_ovf(self, *args, **kwargs):
         if _STATE["step_has_overflow"]:
             saved_ms = getattr(self, "multistep_cudagraph_manager", None)
             saved_ad = getattr(self, "adaptive_multistep_managers", None)
-            if saved_ms is not None or saved_ad:
-                self.multistep_cudagraph_manager = None
-                if saved_ad is not None:
+            need_bypass_ms = saved_ms is not None and not getattr(saved_ms, "_yuzuri_split_graphs", None)
+            need_bypass_ad = bool(saved_ad) and not all(
+                getattr(mgr, "_yuzuri_split_graphs", None) for mgr in saved_ad.values()
+            )
+            if need_bypass_ms or need_bypass_ad:
+                if need_bypass_ms:
+                    self.multistep_cudagraph_manager = None
+                if need_bypass_ad:
                     self.adaptive_multistep_managers = {}
                 try:
                     return orig_ms(self, *args, **kwargs)
                 finally:
-                    self.multistep_cudagraph_manager = saved_ms
-                    if saved_ad is not None:
+                    if need_bypass_ms:
+                        self.multistep_cudagraph_manager = saved_ms
+                    if need_bypass_ad:
                         self.adaptive_multistep_managers = saved_ad
         return orig_ms(self, *args, **kwargs)
 

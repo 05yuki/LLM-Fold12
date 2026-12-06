@@ -1751,6 +1751,17 @@ int p12_qsa_decode_step_bt(
     if (n_cpu_miss > 0) {
         size_t pair_bytes = span_bytes << 1;
         for (int m = 0; m < n_cpu_miss; ++m) {
+            if (m + 2 < n_cpu_miss) {
+                int32_t nrel = scratch_cpu_miss_pspans[m + 2] - n_gpu_spans;
+                int32_t nb = nrel / spans_per_block;
+                int32_t no = nrel % spans_per_block;
+                const uint8_t* nbase = cpu_kv + (size_t)nb * blk_bytes + (size_t)no * span_bytes;
+                const uint8_t* nbase_v = nbase + kv_plane_bytes;
+                for (size_t pf = 0; pf < span_bytes; pf += 256) {
+                    __builtin_prefetch(nbase + pf, 0, 1);
+                    __builtin_prefetch(nbase_v + pf, 0, 1);
+                }
+            }
             int32_t rel = scratch_cpu_miss_pspans[m] - n_gpu_spans;
             int32_t b_cpu = rel / spans_per_block;
             int32_t off_s = rel % spans_per_block;
@@ -1831,6 +1842,158 @@ int p12_qsa_span_update_cuda(
         span_bytes
     );
     return p12_kv_check_launch("p12_qsa_span_update_cuda");
+}
+
+int p12_qsa_bridge_cuda(
+    const void* wr_slots_gpu,
+    const void* wr_k_gpu,
+    const void* wr_v_gpu,
+    int n_wr,
+    const void* idx_gpu,
+    int n_q,
+    int k_w,
+    const void* t2r_gpu,
+    const int32_t* bt_cpu,
+    int bt_rows,
+    int bt_cols,
+    int bt_stride,
+    int page_size,
+    int span_size,
+    int spans_per_block,
+    int n_gpu,
+    int n_cpu,
+    int n_gpu_spans,
+    int max_pspans,
+    int n_slots,
+    int32_t* pspan_to_slot,
+    int32_t* slot_to_pspan,
+    uint32_t* slot_stamp,
+    uint32_t step_id,
+    int32_t* clock_hand_io,
+    const void* gpu_kv,
+    uint8_t* cpu_kv,
+    void* hot_kv,
+    size_t blk_bytes,
+    size_t kv_plane_bytes,
+    size_t span_bytes,
+    size_t tok_bytes,
+    void* pin_wr_slots,
+    void* pin_wr_k,
+    void* pin_wr_v,
+    void* pin_idx,
+    void* pin_t2r,
+    void* pin_kv_out,
+    void* pin_meta_out,
+    void* gpu_stage_kv,
+    void* gpu_meta,
+    int32_t* pspan_tmp,
+    int32_t* scratch_miss_pspans,
+    int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src,
+    int32_t* scratch_gpu_dst,
+    int32_t* out_counts,
+    void* stream_ptr
+) {
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cudaError_t err = cudaSuccess;
+    int n_elems = n_q * k_w;
+
+    if (n_wr > 0 && wr_slots_gpu != nullptr) {
+        err = cudaMemcpyAsync(pin_wr_slots, wr_slots_gpu, (size_t)n_wr * sizeof(int64_t), cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+        err = cudaMemcpyAsync(pin_wr_k, wr_k_gpu, (size_t)n_wr * tok_bytes, cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+        err = cudaMemcpyAsync(pin_wr_v, wr_v_gpu, (size_t)n_wr * tok_bytes, cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+    }
+    const int32_t* t2r_cpu = nullptr;
+    if (bt_rows > 1 && t2r_gpu != nullptr && pin_t2r != nullptr) {
+        err = cudaMemcpyAsync(pin_t2r, t2r_gpu, (size_t)n_q * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        if (err != cudaSuccess) return (int)err;
+        t2r_cpu = reinterpret_cast<const int32_t*>(pin_t2r);
+    }
+    err = cudaMemcpyAsync(pin_idx, idx_gpu, (size_t)n_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+    if (err != cudaSuccess) return (int)err;
+
+    // Single stream sync completes both the prior step's H2D/graph replay and this step's D2H.
+    err = cudaStreamSynchronize(st);
+    if (err != cudaSuccess) return (int)err;
+
+    int rc = p12_qsa_decode_step_bt(
+        n_wr > 0 ? reinterpret_cast<const int64_t*>(pin_wr_slots) : nullptr,
+        n_wr > 0 ? reinterpret_cast<const uint8_t*>(pin_wr_k) : nullptr,
+        n_wr > 0 ? reinterpret_cast<const uint8_t*>(pin_wr_v) : nullptr,
+        n_wr,
+        reinterpret_cast<const int32_t*>(pin_idx),
+        n_q,
+        k_w,
+        bt_cpu,
+        bt_rows,
+        bt_cols,
+        bt_stride,
+        t2r_cpu,
+        page_size,
+        span_size,
+        spans_per_block,
+        n_gpu,
+        n_cpu,
+        n_gpu_spans,
+        max_pspans,
+        n_slots,
+        pspan_to_slot,
+        slot_to_pspan,
+        slot_stamp,
+        step_id,
+        clock_hand_io,
+        cpu_kv,
+        blk_bytes,
+        kv_plane_bytes,
+        span_bytes,
+        tok_bytes,
+        reinterpret_cast<uint8_t*>(pin_kv_out),
+        reinterpret_cast<int32_t*>(pin_meta_out),
+        pspan_tmp,
+        scratch_miss_pspans,
+        scratch_cpu_miss_pspans,
+        scratch_gpu_src,
+        scratch_gpu_dst,
+        out_counts
+    );
+    if (rc != 0) return -1;
+
+    int n_cpu_miss = out_counts[0];
+    int n_gpu_miss = out_counts[1];
+    int meta_len = n_elems + n_cpu_miss + 2 * n_gpu_miss;
+
+    err = cudaMemcpyAsync(gpu_meta, pin_meta_out, (size_t)meta_len * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+    if (err != cudaSuccess) return (int)err;
+    if (n_cpu_miss > 0) {
+        err = cudaMemcpyAsync(gpu_stage_kv, pin_kv_out, (size_t)n_cpu_miss * (span_bytes << 1), cudaMemcpyHostToDevice, st);
+        if (err != cudaSuccess) return (int)err;
+    }
+    int total = n_cpu_miss + n_gpu_miss;
+    if (total > 0) {
+        const int32_t* meta_base = reinterpret_cast<const int32_t*>(gpu_meta);
+        const int32_t* cpu_dst = meta_base + n_elems;
+        const int32_t* gpu_src = meta_base + n_elems + n_cpu_miss;
+        const int32_t* gpu_dst = meta_base + n_elems + n_cpu_miss + n_gpu_miss;
+        p12_qsa_span_update_kernel<<<total, 128, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(gpu_stage_kv),
+            reinterpret_cast<const uint8_t*>(gpu_kv),
+            reinterpret_cast<uint8_t*>(hot_kv),
+            cpu_dst,
+            gpu_src,
+            gpu_dst,
+            n_cpu_miss,
+            n_gpu_miss,
+            spans_per_block,
+            blk_bytes,
+            kv_plane_bytes,
+            span_bytes
+        );
+        return p12_kv_check_launch("p12_qsa_bridge_cuda");
+    }
+    return 0;
 }
 
 } // extern "C"

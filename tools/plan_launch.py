@@ -262,8 +262,8 @@ def plan(
         else:
             esc_gib = 0.0
         if m["has_qsa"]:
-            # QSA indexer MQA Triton kernel + score tile + prep scratch outside vLLM KV pool
-            prefill_scratch = 0.20 if ovf_gib > 0.0 else 0.45
+            # QSA indexer MQA Triton kernel + score tile + pre-allocated span hot cache outside vLLM KV pool
+            prefill_scratch = 0.32 if ovf_gib > 0.0 else 0.45
         elif tot_gib <= 16.5:
             attn_tile = (
                 q_heads_tp * bt * gemm_attn_kb * 6
@@ -275,7 +275,7 @@ def plan(
             prefill_scratch = 2.5 * attn_tile + dense_unpack + inductor_ws
         else:
             prefill_scratch = 0.25
-        mtp_ws = (0.25 if not m["has_qsa"] else 0.15) if mtp > 0 else 0.0
+        mtp_ws = (0.25 if not m["has_qsa"] else (0.03 if ovf_gib > 0.0 else 0.15)) if mtp > 0 else 0.0
         return base_outside + esc_gib + prefill_scratch + mtp_ws
 
     def safe_util_for(bt: int, w_gpu: float, ovf_gib: float) -> float:
