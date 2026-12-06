@@ -441,5 +441,73 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
             torch.cuda.synchronize(self.dev)
             self.assertTrue(torch.equal(out_holder["y"].view(torch.int16), ref_y.view(torch.int16)))
 
+
+    def test_gpu_moe_prefill_wmma_escapes_and_multitile(self):
+        """Fused SMEM-PRMT + FP16 WMMA prefill matches BF16->FP32 reference with CSR escapes,
+        non-64-aligned N/H tails (Gemma4-style), cnt > 128 multi-tile splits, and both SiLU/GeLU."""
+        from yuzuri_1cat.hooks import p12_moe
+
+        torch = self.torch
+        p12_moe._ensure_custom_op()
+        torch.manual_seed(77)
+
+        for (E, H, N, K, M, act_type, hot_expert) in (
+            (8, 144, 48, 2, 180, 1, True),   # cnt > 128 multi-tile split + H%64!=0 + N%64!=0 + SiLU
+            (6, 192, 80, 2, 72, 0, False),   # N=80 (64+16 tail) + GeLU-tanh
+        ):
+            w13_bf = (torch.randn(E, 2 * N, H, dtype=torch.bfloat16) * 0.05)
+            w2_bf = (torch.randn(E, H, N, dtype=torch.bfloat16) * 0.05)
+            # Inject large CSR escapes across multiple rows/cols in both w13 (gate & up) and w2
+            w13_bf[0, 1, 7] = torch.tensor(11.5, dtype=torch.bfloat16)
+            w13_bf[0, N + 1, 13] = torch.tensor(-8.75, dtype=torch.bfloat16)
+            w13_bf[0, N - 1, H - 3] = torch.tensor(13.0, dtype=torch.bfloat16)
+            w2_bf[0, 5, 3] = torch.tensor(14.25, dtype=torch.bfloat16)
+            w2_bf[0, H - 2, N - 1] = torch.tensor(-10.5, dtype=torch.bfloat16)
+
+            p13 = p12_moe.pack_moe_gpu(w13_bf, self.dev)
+            p2 = p12_moe.pack_moe_gpu(w2_bf, self.dev)
+            self.assertGreater(p13["n_esc"], 0)
+            self.assertGreater(p2["n_esc"], 0)
+
+            x = (torch.randn(M, H, device=self.dev, dtype=torch.float16) * 0.25)
+            if hot_expert:
+                # Force expert 0 to receive all M=180 tokens (> MT=128) to exercise multi-tile split!
+                ids = torch.zeros((M, K), device=self.dev, dtype=torch.int32)
+                ids[:, 1] = (torch.arange(M, device=self.dev, dtype=torch.int32) % (E - 1)) + 1
+            else:
+                ids = torch.randint(0, E, (M, K), device=self.dev, dtype=torch.int32)
+            wts = torch.softmax(torch.randn(M, K, device=self.dev, dtype=torch.float32), dim=-1)
+
+            y = torch.ops.p12.moe(
+                x, ids, wts,
+                p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["exp_luts"],
+                p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["exp_luts"],
+                E, H, N, act_type,
+            )
+            torch.cuda.synchronize(self.dev)
+
+            # Exact FP32 reference from original BF16 weights
+            xf = x.float()
+            w13f = w13_bf.to(self.dev, dtype=torch.float32)
+            w2f = w2_bf.to(self.dev, dtype=torch.float32)
+            ref = torch.zeros((M, H), device=self.dev, dtype=torch.float32)
+            for m in range(M):
+                for k in range(K):
+                    e = int(ids[m, k].item())
+                    gu = xf[m] @ w13f[e].t()
+                    g, u = gu[:N], gu[N:]
+                    if act_type == 1:
+                        a = torch.nn.functional.silu(g) * u
+                    else:
+                        a = torch.nn.functional.gelu(g, approximate="tanh") * u
+                    ref[m] += wts[m, k] * (a @ w2f[e].t())
+
+            max_err = (y.float() - ref).abs().max().item()
+            rel_err = max_err / (ref.abs().max().item() + 1e-6)
+            self.assertLess(
+                rel_err, 5e-3,
+                f"WMMA prefill mismatch (E={E},H={H},N={N},M={M},act={act_type}): max_err={max_err:.5f}, rel_err={rel_err:.5f}",
+            )
+
 if __name__ == "__main__":
     unittest.main()

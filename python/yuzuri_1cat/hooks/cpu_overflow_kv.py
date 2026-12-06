@@ -550,6 +550,14 @@ def _hook_runner(m) -> None:
                 gpu_t._yuzuri_cpu_overflow = cpu_view
                 gpu_t._yuzuri_n_gpu = n_gpu_k
                 _STATE.setdefault("layer_n_gpu", {})[layer_name] = n_gpu_k
+                _uni_entry = (_STATE.get("unified_raw") or {}).get(layer_name)
+                if _uni_entry is not None and blk_dim == 0 and gpu_t.is_contiguous():
+                    _backing, _hot_vllm = _uni_entry
+                    _hot_k = _hot_vllm * ratio
+                    _uni_shape = (n_gpu_k + _hot_k, *gpu_t.shape[1:])
+                    _uni_view = _backing.view(gpu_t.dtype).view(_uni_shape)
+                    gpu_t._yuzuri_unified_kv = _uni_view
+                    gpu_t._yuzuri_hot_blocks = _hot_k
             return kv_caches
 
         return _reshape_kv_cache_tensors
@@ -841,7 +849,25 @@ def _hook_attn_utils_v2(m) -> None:
             _STATE["n_gpu"] = n_gpu
             _STATE["n_cpu"] = n_cpu
             _STATE["cpu_raw"] = {}
+            _STATE["unified_raw"] = {}
             _STATE["layer_n_gpu"] = {}
+
+            _span_cache_on = os.environ.get("YUZURI_1CAT_QSA_SPAN_CACHE", "1") != "0"
+            _hot_spans_cfg = int(os.environ.get("YUZURI_1CAT_QSA_HOT_SPANS", "2304"))
+            _layer_bs = {}
+            _non_attn_layers = set()
+            for _g in getattr(kv_cache_config, "kv_cache_groups", ()) or ():
+                _spec = getattr(_g, "kv_cache_spec", None)
+                _spec_name = type(_spec).__name__ if _spec is not None else ""
+                _is_non_attn = ("Mamba" in _spec_name or "Linear" in _spec_name or "SSM" in _spec_name)
+                _bs = int(getattr(_spec, "block_size", 0) or 0)
+                for _ln in getattr(_g, "layer_names", ()) or ():
+                    if _is_non_attn or "linear_attn" in _ln or "mamba" in _ln:
+                        _non_attn_layers.add(_ln)
+                    elif _bs > 0:
+                        _layer_bs[_ln] = _bs
+            _slib_hp = _load_qsa_span_lib()
+            _pin_ovf = _use_pinned_overflow(ob)
 
             kv_cache_raw_tensors = m.allocate_host_kv_cache_pool(kv_cache_config, device)
             for kv_cache_tensor in keep_gpu_tensors:
@@ -852,11 +878,38 @@ def _hook_attn_utils_v2(m) -> None:
                 per_blk = kv_cache_tensor.size // num_blocks
                 gpu_size = per_blk * n_gpu
                 cpu_size = kv_cache_tensor.size - gpu_size
-                gpu_t = torch.zeros(gpu_size, dtype=torch.int8, device=device)
-                cpu_t = _alloc_cpu_overflow(cpu_size, _use_pinned_overflow(ob))
+                hot_vllm = 0
+                _is_qsa_kv = (
+                    keep_idx
+                    and _span_cache_on
+                    and per_blk > 0
+                    and any(
+                        (_ln not in _non_attn_layers and "linear_attn" not in _ln and "mamba" not in _ln)
+                        for _ln in kv_cache_tensor.shared_by
+                    )
+                )
+                if _is_qsa_kv:
+                    _bs0 = 32
+                    for _ln in kv_cache_tensor.shared_by:
+                        if _ln in _layer_bs:
+                            _bs0 = _layer_bs[_ln]
+                            break
+                    _max_hb = max(1, (10 << 20) // per_blk)
+                    hot_vllm = max(1, min(_max_hb, (_hot_spans_cfg * 4 + _bs0 - 1) // _bs0))
+                if hot_vllm > 0:
+                    backing = torch.zeros(gpu_size + hot_vllm * per_blk, dtype=torch.int8, device=device)
+                    gpu_t = backing[:gpu_size]
+                else:
+                    backing = None
+                    gpu_t = torch.zeros(gpu_size, dtype=torch.int8, device=device)
+                cpu_t = _alloc_cpu_overflow(cpu_size, _pin_ovf)
+                if not _pin_ovf and _slib_hp is not None and hasattr(_slib_hp, "p12_qsa_advise_hugepage"):
+                    _slib_hp.p12_qsa_advise_hugepage(cpu_t.data_ptr(), cpu_size)
                 for layer_name in kv_cache_tensor.shared_by:
                     kv_cache_raw_tensors[layer_name] = gpu_t
                     _STATE["cpu_raw"][layer_name] = cpu_t
+                    if backing is not None:
+                        _STATE["unified_raw"][layer_name] = (backing, hot_vllm)
 
             gpu_gib = (keep_gpu_bytes + sum(t.size // num_blocks * n_gpu for t in split_tensors)) / (1 << 30)
             cpu_gib = sum(t.size - (t.size // num_blocks * n_gpu) for t in split_tensors) / (1 << 30)
@@ -908,6 +961,15 @@ def _hook_attn_utils_v2(m) -> None:
                 gpu_t._yuzuri_cpu_overflow = cpu_view
                 gpu_t._yuzuri_n_gpu = n_gpu_k
                 _STATE.setdefault("layer_n_gpu", {})[layer_name] = n_gpu_k
+                _uni_entry = (_STATE.get("unified_raw") or {}).get(layer_name)
+                if _uni_entry is not None and blk_dim == 0 and gpu_t.is_contiguous():
+                    _backing, _hot_vllm = _uni_entry
+                    _hot_k = _hot_vllm * ratio
+                    _uni_shape = (n_gpu_k + _hot_k, *gpu_t.shape[1:])
+                    _need_bytes = (n_gpu_k + _hot_k) * gpu_t[0].numel() * gpu_t.element_size()
+                    if _backing.numel() >= _need_bytes:
+                        gpu_t._yuzuri_unified_kv = _backing[:_need_bytes].view(gpu_t.dtype).view(_uni_shape)
+                        gpu_t._yuzuri_hot_blocks = _hot_k
             return kv_caches
 
         return _reshape_kv_cache
@@ -1169,6 +1231,15 @@ def _load_qsa_span_lib():
                 c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i, c_i, c_i, c_sz, c_sz, c_sz, c_vp,
             ]
             lib.p12_qsa_span_update_cuda.restype = c_i
+        if hasattr(lib, "p12_qsa_span_cache_step_direct"):
+            lib.p12_qsa_span_cache_step_direct.argtypes = lib.p12_qsa_span_cache_step.argtypes
+            lib.p12_qsa_span_cache_step_direct.restype = c_i
+        if hasattr(lib, "p12_qsa_decode_step_bt_direct"):
+            lib.p12_qsa_decode_step_bt_direct.argtypes = lib.p12_qsa_decode_step_bt.argtypes
+            lib.p12_qsa_decode_step_bt_direct.restype = c_i
+        if hasattr(lib, "p12_qsa_advise_hugepage"):
+            lib.p12_qsa_advise_hugepage.argtypes = [c_vp, c_sz]
+            lib.p12_qsa_advise_hugepage.restype = None
         if hasattr(lib, "p12_qsa_bridge_cuda"):
             lib.p12_qsa_bridge_cuda.argtypes = [
                 c_vp, c_vp, c_vp, c_i,
@@ -1184,6 +1255,9 @@ def _load_qsa_span_lib():
                 c_vp,
             ]
             lib.p12_qsa_bridge_cuda.restype = c_i
+        if hasattr(lib, "p12_qsa_bridge_cuda_direct"):
+            lib.p12_qsa_bridge_cuda_direct.argtypes = lib.p12_qsa_bridge_cuda.argtypes
+            lib.p12_qsa_bridge_cuda_direct.restype = c_i
         _QSA_SPAN_LIB = lib
     except Exception as exc:
         logger.warning("Failed to load QSA span hot-cache helpers: %s", exc)
@@ -1210,6 +1284,7 @@ class _QsaSpanHotCache:
         n_cpu: int,
         hot_spans_target: int = 1600,
         span_size: int = 4,
+        unified_kv=None,
     ):
         import torch
 
@@ -1232,19 +1307,30 @@ class _QsaSpanHotCache:
         self.kv_plane_bytes = page_size * self.tok_bytes
         self.blk_bytes = 2 * self.kv_plane_bytes
 
-        max_hot_blocks = max(24, (16 << 20) // max(1, self.blk_bytes))
-        self.hot_blocks = max(
-            6,
-            min(max_hot_blocks, (hot_spans_target + self.spans_per_block - 1) // self.spans_per_block),
-        )
+        if (
+            unified_kv is not None
+            and unified_kv.is_contiguous()
+            and int(unified_kv.shape[0]) > n_gpu
+        ):
+            self.unified = True
+            self.attn_kv = unified_kv
+            self.hot_kv = unified_kv[n_gpu:]
+            self.hot_blocks = int(unified_kv.shape[0]) - n_gpu
+        else:
+            self.unified = False
+            max_hot_blocks = max(24, (16 << 20) // max(1, self.blk_bytes))
+            self.hot_blocks = max(
+                6,
+                min(max_hot_blocks, (hot_spans_target + self.spans_per_block - 1) // self.spans_per_block),
+            )
+            # Per-layer GPU hot KV cache: [hot_blocks, 2, page_size, H_kv, D]
+            self.hot_kv = torch.empty(
+                (self.hot_blocks, 2, page_size, num_kv_heads, head_dim),
+                dtype=dtype,
+                device=dev,
+            )
+            self.attn_kv = self.hot_kv
         self.n_slots = self.hot_blocks * self.spans_per_block
-
-        # Per-layer GPU hot KV cache: [hot_blocks, 2, page_size, H_kv, D]
-        self.hot_kv = torch.empty(
-            (self.hot_blocks, 2, page_size, num_kv_heads, head_dim),
-            dtype=dtype,
-            device=dev,
-        )
         self.hot_bt = None
 
         # Per-layer CPU metadata (O(1) direct lookup arrays)
@@ -1285,10 +1371,11 @@ class _QsaSpanHotCache:
 
     def get_hot_bt(self, num_reqs: int):
         import torch
-        if self.hot_bt is None or self.hot_bt.shape[0] < num_reqs:
+        n_bt = (self.n_gpu + self.hot_blocks) if self.unified else self.hot_blocks
+        if self.hot_bt is None or self.hot_bt.shape[0] < num_reqs or self.hot_bt.shape[1] != n_bt:
             cap = max(num_reqs, 8)
             self.hot_bt = (
-                torch.arange(self.hot_blocks, dtype=torch.int32, device=self.dev)
+                torch.arange(n_bt, dtype=torch.int32, device=self.dev)
                 .unsqueeze(0)
                 .expand(cap, -1)
                 .contiguous()
@@ -1420,7 +1507,8 @@ class _QsaSpanHotCache:
             self.slot_stamp.zero_()
             self.step_id = 1
 
-        rc = lib.p12_qsa_span_cache_step(
+        _step_fn = lib.p12_qsa_span_cache_step_direct if (self.unified and hasattr(lib, 'p12_qsa_span_cache_step_direct')) else lib.p12_qsa_span_cache_step
+        rc = _step_fn(
             pspan_cpu.data_ptr(),
             idx_cpu.data_ptr(),
             n_elems,
@@ -1548,7 +1636,8 @@ class _QsaSpanHotCache:
             bt_stride = int(bt_cpu.shape[1])
             bt_ptr = int(bt_cpu.ctypes.data) if hasattr(bt_cpu, "ctypes") else int(bt_cpu.data_ptr())
             stream_ptr = int(torch.cuda.current_stream(self.dev).cuda_stream)
-            rc = lib.p12_qsa_bridge_cuda(
+            _br_fn = lib.p12_qsa_bridge_cuda_direct if (self.unified and hasattr(lib, 'p12_qsa_bridge_cuda_direct')) else lib.p12_qsa_bridge_cuda
+            rc = _br_fn(
                 wr_slots_gpu.data_ptr() if n_wr > 0 else 0,
                 wr_k_gpu.data_ptr() if n_wr > 0 else 0,
                 wr_v_gpu.data_ptr() if n_wr > 0 else 0,
@@ -1641,7 +1730,8 @@ class _QsaSpanHotCache:
 
         bt_stride = int(bt_cpu.shape[1])
         bt_ptr = int(bt_cpu.ctypes.data) if hasattr(bt_cpu, "ctypes") else int(bt_cpu.data_ptr())
-        rc = lib.p12_qsa_decode_step_bt(
+        _bt_fn = lib.p12_qsa_decode_step_bt_direct if (self.unified and hasattr(lib, 'p12_qsa_decode_step_bt_direct')) else lib.p12_qsa_decode_step_bt
+        rc = _bt_fn(
             pin["wr_slots"].data_ptr() if n_wr > 0 else 0,
             pin["wr_k"].data_ptr() if n_wr > 0 else 0,
             pin["wr_v"].data_ptr() if n_wr > 0 else 0,
@@ -1858,7 +1948,7 @@ def _hook_qwen4_qsa(m) -> None:
                             if _has_dsp:
                                 _kw["dense_short_prefill"] = False
                             impl.forward_qsa(
-                                self, prepared, prepared, prepared, hc.hot_kv, meta_s, output[:num_tokens], **_kw
+                                self, prepared, prepared, prepared, hc.attn_kv, meta_s, output[:num_tokens], **_kw
                             )
                         finally:
                             self.topk_indices_buffer = old_top
@@ -2002,7 +2092,7 @@ def _hook_qwen4_qsa(m) -> None:
                             if _has_dsp:
                                 _kw["dense_short_prefill"] = False
                             impl.forward_qsa(
-                                self, prepared, prepared, prepared, hc.hot_kv, meta_s, output[:num_tokens], **_kw
+                                self, prepared, prepared, prepared, hc.attn_kv, meta_s, output[:num_tokens], **_kw
                             )
                         finally:
                             self.topk_indices_buffer = old_top
@@ -2150,6 +2240,7 @@ def _hook_qwen4_qsa(m) -> None:
                     n_gpu=n_gpu,
                     n_cpu=int(cpu_kv.shape[0]),
                     hot_spans_target=_hot_spans_target,
+                    unified_kv=getattr(self.kv_cache, '_yuzuri_unified_kv', None),
                 )
                 _QSA_SPAN_CACHE[_span_key] = hc
                 if not _STATE.get("logged_span_cache"):
@@ -2157,7 +2248,7 @@ def _hook_qwen4_qsa(m) -> None:
                     print(
                         f"[yuzuri-1cat] qsa_span_hot_cache active on {dev}: "
                         f"page_size={page_size}, hot_blocks={hc.hot_blocks}, "
-                        f"n_slots={hc.n_slots} ({hc.hot_blocks * hc.blk_bytes / (1 << 20):.1f} MiB/layer, fused=1)",
+                        f"n_slots={hc.n_slots} ({hc.hot_blocks * hc.blk_bytes / (1 << 20):.1f} MiB/layer, fused=1, unified=%d)" % int(hc.unified),
                         flush=True,
                     )
             if query.dim() == 2:
@@ -2252,7 +2343,7 @@ def _hook_qwen4_qsa(m) -> None:
                     )
                     if _has_dsp:
                         _kw["dense_short_prefill"] = False
-                    impl.forward_qsa(self, prepared, prepared, prepared, hc.hot_kv, meta_s, output[:num_tokens], **_kw)
+                    impl.forward_qsa(self, prepared, prepared, prepared, hc.attn_kv, meta_s, output[:num_tokens], **_kw)
                 finally:
                     self.topk_indices_buffer = old_top
                 if num_tokens < output.shape[0]:
@@ -2518,6 +2609,7 @@ def _hook_qwen4_qsa(m) -> None:
                             n_gpu=n_gpu,
                             n_cpu=int(cpu_kv.shape[0]),
                             hot_spans_target=_hot_spans_target,
+                            unified_kv=getattr(self.kv_cache, '_yuzuri_unified_kv', None),
                         )
                         _QSA_SPAN_CACHE[_span_key] = hc
                         if not _STATE.get("logged_span_cache"):
@@ -2549,7 +2641,7 @@ def _hook_qwen4_qsa(m) -> None:
                             )
                             if _has_dsp:
                                 _kw["dense_short_prefill"] = False
-                            impl.forward_qsa(self, q_s, q_s, q_s, hc.hot_kv, meta_s, out_s, **_kw)
+                            impl.forward_qsa(self, q_s, q_s, q_s, hc.attn_kv, meta_s, out_s, **_kw)
                         finally:
                             self.topk_indices_buffer = old_top
                         if _prof_on:
@@ -3068,18 +3160,20 @@ def _hook_v2_cudagraph(m) -> None:
                         n_gpu=_ng,
                         n_cpu=int(_ckv.shape[0]),
                         hot_spans_target=_hot_spans_target,
+                        unified_kv=getattr(_kv, '_yuzuri_unified_kv', None),
                     )
                     _QSA_SPAN_CACHE[_skey] = _hc
                     if not _STATE.get("logged_span_cache"):
                         _STATE["logged_span_cache"] = True
                         print(
-                            "[yuzuri-1cat] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1)"
+                            "[yuzuri-1cat] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1, unified=%d)"
                             % (
                                 self.device,
                                 _ps,
                                 _hc.hot_blocks,
                                 _hc.n_slots,
                                 _hc.hot_blocks * _hc.blk_bytes / (1 << 20),
+                                int(_hc.unified),
                             ),
                             flush=True,
                         )

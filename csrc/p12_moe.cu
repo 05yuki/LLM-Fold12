@@ -10,6 +10,7 @@
 //     L2::evict_first streaming loads (sm_90+), and Programmatic Dependent Launch (sm_90+).
 #include "p12_common.cuh"
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <stdint.h>
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t u) {
@@ -1139,6 +1140,378 @@ __global__ void __launch_bounds__(256, 4) k_moe_gather_reduce_h16(
 }
 
 
+
+// ============================================================================
+// 4. Fused SMEM-PRMT + FP16 WMMA (HMMA.884 16x16x16) MoE Prefill Kernels
+//    Eliminates unpack-to-VRAM, x_pad, gu buffer, and y_unpad round-trips.
+//    Tile geometry: MT=128, BK=64 (supports K % 16 == 0), 256 threads (8 warps),
+//    27 KiB shared memory (union of tile & per-warp epilogue), exact FP32 CSR escapes.
+//    - MT=128 avoids splitting typical 64..100-token expert slices (zero 2x weight reads).
+//    - BK=64 gives 4 consecutive threads per weight row: 64B sm + 32B ex = 100% HBM sector
+//      utilization and 128B full cache-line activation loads.
+// ============================================================================
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
+
+__global__ void __launch_bounds__(256, 3) k_p12_moe_w13_act_wmma_h16(
+    const uint8_t* __restrict__ w13_sm,
+    const uint8_t* __restrict__ w13_ex,
+    const int* __restrict__ w13_rowptr,
+    const int* __restrict__ w13_ecol,
+    const float* __restrict__ w13_eval,
+    const uint8_t* __restrict__ w13_luts,
+    const __half* __restrict__ x_sorted,
+    const int* __restrict__ tile_e,
+    const int* __restrict__ tile_st,
+    const int* __restrict__ tile_cnt,
+    __half* __restrict__ act_sorted,
+    int N,
+    int H,
+    int act_type) {
+  using namespace nvcuda;
+  constexpr int LD = 72;  // 64 + 8 halves = 144 B (16B aligned, bank-conflict free)
+  __shared__ union {
+    struct {
+      __half x[128][LD];   // 18,432 B
+      __half wg[32][LD];   //  4,608 B
+      __half wu[32][LD];   //  4,608 B
+    } tile;                // 27,648 B
+    struct {
+      float g[8][16][16];  //  8,192 B
+      float u[8][16][16];  //  8,192 B
+    } ep;                  // 16,384 B
+  } smem;
+
+  const int n_base = (int)blockIdx.x * 32;
+  const int tile_idx = (int)blockIdx.y;
+  const int e = __ldg(tile_e + tile_idx);
+  const int st = __ldg(tile_st + tile_idx);
+  const int cnt = __ldg(tile_cnt + tile_idx);
+
+  const int tid = (int)threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  // 4 warps in M (32 rows each = 128 total) x 2 warps in N (16 gate + 16 up each = 32 total)
+  const int warp_m = wid >> 1;
+  const int warp_n = wid & 1;
+  const int m_off = warp_m * 32;
+  const int n_off = warp_n * 16;
+
+  const P12Lut4 lut = p12_load_expert_lut4(w13_luts, e);
+
+  // Per-thread X tile load coordinates: 8 threads/row (128B full cache line), 32 rows/step x 4 steps.
+  const int xm_row0 = tid >> 3;         // 0..31
+  const int xm_k = (tid & 7) << 3;      // 0, 8, 16, 24, 32, 40, 48, 56
+
+  // Per-thread W13 tile load coordinates: 128 threads for 32 gate rows, 128 threads for 32 up rows.
+  // 4 consecutive threads per row -> 64B sm + 32B ex (100% HBM sector utilization).
+  const int is_up = tid >> 7;
+  const int wtid = tid & 127;
+  const int w_r = wtid >> 2;            // 0..31
+  const int w_k = (wtid & 3) << 4;      // 0, 16, 32, 48
+  const int w_n = n_base + w_r;
+  const bool w_valid = (w_n < N);
+  const int w_gr = e * (2 * N) + (is_up ? N : 0) + w_n;
+  const uint8_t* w_sm_ptr = w13_sm + (size_t)w_gr * H + w_k;
+  const uint8_t* w_ex_ptr = w13_ex + (size_t)w_gr * (H >> 1) + (w_k >> 1);
+  __half* s_w_dst = is_up ? &smem.tile.wu[w_r][w_k] : &smem.tile.wg[w_r][w_k];
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_g[2];
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_u[2];
+  wmma::fill_fragment(acc_g[0], 0.0f);
+  wmma::fill_fragment(acc_g[1], 0.0f);
+  wmma::fill_fragment(acc_u[0], 0.0f);
+  wmma::fill_fragment(acc_u[1], 0.0f);
+
+  const bool do_m0 = (m_off < cnt);
+  const bool do_m1 = (m_off + 16 < cnt);
+
+  for (int k = 0; k < H; k += 64) {
+    const int k_rem = H - k;
+    const bool xk_ok = (xm_k < k_rem);
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int mr = xm_row0 + (step << 5);
+      if (mr < cnt && xk_ok) {
+        *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) =
+            __ldg(reinterpret_cast<const uint4*>(x_sorted + (size_t)(st + mr) * H + k + xm_k));
+      } else {
+        *reinterpret_cast<uint4*>(&smem.tile.x[mr][xm_k]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    if (w_valid && (w_k < k_rem)) {
+      const uint4 sv = p12_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
+      const uint2 ev = p12_ld_stream_u2(reinterpret_cast<const uint2*>(w_ex_ptr + (k >> 1)));
+      __half2 h[8];
+      p12_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
+      p12_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
+      p12_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
+      p12_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+      *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
+      *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
+    } else {
+      *reinterpret_cast<uint4*>(s_w_dst) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(s_w_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __syncthreads();
+
+    if (do_m0) {
+      const int k_steps = (k_rem >= 64) ? 4 : (k_rem >> 4);
+      #pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        if (ks < k_steps) {
+          const int ko = ks << 4;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+          wmma::load_matrix_sync(fb, &smem.tile.wg[n_off][ko], LD);
+          wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
+          wmma::mma_sync(acc_g[0], fa, fb, acc_g[0]);
+          if (do_m1) {
+            wmma::load_matrix_sync(fa, &smem.tile.x[m_off + 16][ko], LD);
+            wmma::mma_sync(acc_g[1], fa, fb, acc_g[1]);
+          }
+          wmma::load_matrix_sync(fb, &smem.tile.wu[n_off][ko], LD);
+          wmma::load_matrix_sync(fa, &smem.tile.x[m_off][ko], LD);
+          wmma::mma_sync(acc_u[0], fa, fb, acc_u[0]);
+          if (do_m1) {
+            wmma::load_matrix_sync(fa, &smem.tile.x[m_off + 16][ko], LD);
+            wmma::mma_sync(acc_u[1], fa, fb, acc_u[1]);
+          }
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+  if (!do_m0) return;
+
+  // Check CSR escapes once for 16 gate rows (lanes 0..15) and 16 up rows (lanes 16..31).
+  int es = 0, ee = 0;
+  const int rn_lane = lane & 15;
+  const int n_lane = n_base + n_off + rn_lane;
+  if (w13_rowptr != nullptr && n_lane < N) {
+    const int gr = e * (2 * N) + ((lane >= 16) ? N : 0) + n_lane;
+    es = __ldg(w13_rowptr + gr);
+    ee = __ldg(w13_rowptr + gr + 1);
+  }
+  const bool warp_has_esc = (__any_sync(0xFFFFFFFFu, es < ee) != 0);
+
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const int m_base = m_off + (mi << 4);
+    if (m_base >= cnt) break;
+    wmma::store_matrix_sync(&smem.ep.g[wid][0][0], acc_g[mi], 16, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.ep.u[wid][0][0], acc_u[mi], 16, wmma::mem_row_major);
+    __syncwarp();
+
+    if (warp_has_esc) {
+      if (es < ee) {
+        float (*ep_dst)[16] = (lane < 16) ? smem.ep.g[wid] : smem.ep.u[wid];
+        for (int i = es; i < ee; ++i) {
+          const int col = __ldg(w13_ecol + i);
+          const float ev = __ldg(w13_eval + i);
+          for (int lm = 0; lm < 16; ++lm) {
+            if (m_base + lm < cnt) {
+              const float xv = __half2float(__ldg(x_sorted + (size_t)(st + m_base + lm) * H + col));
+              ep_dst[lm][rn_lane] = fmaf(ev, xv, ep_dst[lm][rn_lane]);
+            }
+          }
+        }
+      }
+      __syncwarp();
+    }
+
+    if (n_lane < N) {
+      #pragma unroll
+      for (int lm = (lane >> 4); lm < 16; lm += 2) {
+        const int m = m_base + lm;
+        if (m < cnt) {
+          const float g = smem.ep.g[wid][lm][rn_lane];
+          const float u = smem.ep.u[wid][lm][rn_lane];
+          act_sorted[(size_t)(st + m) * N + n_lane] = __float2half(apply_moe_act(g, act_type) * u);
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+__global__ void __launch_bounds__(256, 3) k_p12_moe_w2_wmma_h16(
+    const uint8_t* __restrict__ w2_sm,
+    const uint8_t* __restrict__ w2_ex,
+    const int* __restrict__ w2_rowptr,
+    const int* __restrict__ w2_ecol,
+    const float* __restrict__ w2_eval,
+    const uint8_t* __restrict__ w2_luts,
+    const __half* __restrict__ act_sorted,
+    const int* __restrict__ tile_e,
+    const int* __restrict__ tile_st,
+    const int* __restrict__ tile_cnt,
+    __half* __restrict__ y_sorted,
+    int H,
+    int N) {
+  using namespace nvcuda;
+  constexpr int LD = 72;  // 64 + 8 halves = 144 B (16B aligned, bank-conflict free)
+  __shared__ union {
+    struct {
+      __half a[128][LD];  // 18,432 B
+      __half w[64][LD];   //  9,216 B
+    } tile;               // 27,648 B
+    float ep[8][16][32];  // 16,384 B
+  } smem;
+
+  const int h_base = (int)blockIdx.x * 64;
+  const int tile_idx = (int)blockIdx.y;
+  const int e = __ldg(tile_e + tile_idx);
+  const int st = __ldg(tile_st + tile_idx);
+  const int cnt = __ldg(tile_cnt + tile_idx);
+
+  const int tid = (int)threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  // 4 warps in M (32 rows each = 128 total) x 2 warps in H (32 cols each = 64 total)
+  const int warp_m = wid >> 1;
+  const int warp_h = wid & 1;
+  const int m_off = warp_m * 32;
+  const int h_off = warp_h * 32;
+
+  const P12Lut4 lut = p12_load_expert_lut4(w2_luts, e);
+
+  // Per-thread A tile load coordinates: 8 threads/row, 32 rows/step x 4 steps.
+  const int am_row0 = tid >> 3;         // 0..31
+  const int am_k = (tid & 7) << 3;      // 0, 8, 16, 24, 32, 40, 48, 56
+
+  // Per-thread W2 tile load coordinates: 256 threads = 64 rows x 4 chunks (16 weights each).
+  // 4 consecutive threads per row -> 64B sm + 32B ex (100% HBM sector utilization).
+  const int w_r = tid >> 2;             // 0..63
+  const int w_k = (tid & 3) << 4;       // 0, 16, 32, 48
+  const int w_h = h_base + w_r;
+  const bool w_valid = (w_h < H);
+  const int w_gr = e * H + w_h;
+  const uint8_t* w_sm_ptr = w2_sm + (size_t)w_gr * N + w_k;
+  const uint8_t* w_ex_ptr = w2_ex + (size_t)w_gr * (N >> 1) + (w_k >> 1);
+  __half* s_w_dst = &smem.tile.w[w_r][w_k];
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+  wmma::fill_fragment(acc[0][0], 0.0f);
+  wmma::fill_fragment(acc[0][1], 0.0f);
+  wmma::fill_fragment(acc[1][0], 0.0f);
+  wmma::fill_fragment(acc[1][1], 0.0f);
+
+  const bool do_m0 = (m_off < cnt);
+  const bool do_m1 = (m_off + 16 < cnt);
+
+  for (int k = 0; k < N; k += 64) {
+    const int k_rem = N - k;
+    const bool ak_ok = (am_k < k_rem);
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int mr = am_row0 + (step << 5);
+      if (mr < cnt && ak_ok) {
+        *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) =
+            __ldg(reinterpret_cast<const uint4*>(act_sorted + (size_t)(st + mr) * N + k + am_k));
+      } else {
+        *reinterpret_cast<uint4*>(&smem.tile.a[mr][am_k]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    if (w_valid && (w_k < k_rem)) {
+      const uint4 sv = p12_ld_stream_u4(reinterpret_cast<const uint4*>(w_sm_ptr + k));
+      const uint2 ev = p12_ld_stream_u2(reinterpret_cast<const uint2*>(w_ex_ptr + (k >> 1)));
+      __half2 h[8];
+      p12_decode4_h2(sv.x, ev.x & 0xFFFFu, lut, h[0], h[1]);
+      p12_decode4_h2(sv.y, ev.x >> 16, lut, h[2], h[3]);
+      p12_decode4_h2(sv.z, ev.y & 0xFFFFu, lut, h[4], h[5]);
+      p12_decode4_h2(sv.w, ev.y >> 16, lut, h[6], h[7]);
+      *reinterpret_cast<uint4*>(s_w_dst) = *reinterpret_cast<uint4*>(&h[0]);
+      *reinterpret_cast<uint4*>(s_w_dst + 8) = *reinterpret_cast<uint4*>(&h[4]);
+    } else {
+      *reinterpret_cast<uint4*>(s_w_dst) = make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(s_w_dst + 8) = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __syncthreads();
+
+    if (do_m0) {
+      const int k_steps = (k_rem >= 64) ? 4 : (k_rem >> 4);
+      #pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        if (ks < k_steps) {
+          const int ko = ks << 4;
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+          wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+          wmma::load_matrix_sync(fb, &smem.tile.w[h_off][ko], LD);
+          wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
+          wmma::mma_sync(acc[0][0], fa, fb, acc[0][0]);
+          if (do_m1) {
+            wmma::load_matrix_sync(fa, &smem.tile.a[m_off + 16][ko], LD);
+            wmma::mma_sync(acc[1][0], fa, fb, acc[1][0]);
+          }
+          wmma::load_matrix_sync(fb, &smem.tile.w[h_off + 16][ko], LD);
+          wmma::load_matrix_sync(fa, &smem.tile.a[m_off][ko], LD);
+          wmma::mma_sync(acc[0][1], fa, fb, acc[0][1]);
+          if (do_m1) {
+            wmma::load_matrix_sync(fa, &smem.tile.a[m_off + 16][ko], LD);
+            wmma::mma_sync(acc[1][1], fa, fb, acc[1][1]);
+          }
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+  if (!do_m0) return;
+
+  // Each of the 32 lanes owns 1 output row h_out = h_base + h_off + lane.
+  const int h_out = h_base + h_off + lane;
+  int es = 0, ee = 0;
+  if (w2_rowptr != nullptr && h_out < H) {
+    const int gr = e * H + h_out;
+    es = __ldg(w2_rowptr + gr);
+    ee = __ldg(w2_rowptr + gr + 1);
+  }
+  const bool warp_has_esc = (__any_sync(0xFFFFFFFFu, es < ee) != 0);
+
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const int m_base = m_off + (mi << 4);
+    if (m_base >= cnt) break;
+    wmma::store_matrix_sync(&smem.ep[wid][0][0], acc[mi][0], 32, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.ep[wid][0][16], acc[mi][1], 32, wmma::mem_row_major);
+    __syncwarp();
+
+    if (warp_has_esc && es < ee) {
+      for (int i = es; i < ee; ++i) {
+        const int col = __ldg(w2_ecol + i);
+        const float ev = __ldg(w2_eval + i);
+        for (int lm = 0; lm < 16; ++lm) {
+          if (m_base + lm < cnt) {
+            const float av = __half2float(__ldg(act_sorted + (size_t)(st + m_base + lm) * N + col));
+            smem.ep[wid][lm][lane] = fmaf(ev, av, smem.ep[wid][lm][lane]);
+          }
+        }
+      }
+    }
+
+    if (h_out < H) {
+      #pragma unroll
+      for (int lm = 0; lm < 16; ++lm) {
+        const int m = m_base + lm;
+        if (m < cnt) {
+          y_sorted[(size_t)(st + m) * H + h_out] = __float2half(smem.ep[wid][lm][lane]);
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+#endif  // !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
+
+
 template <bool IS_BF16>
 static inline void launch_moe_ungrouped(
     const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
@@ -1403,6 +1776,29 @@ void p12_moe_unpad_y_h16(
   k_moe_unpad_y_h16<<<dim3((H8 + 127) / 128, max_c, ec), 128, 0, s>>>(
       (const __half*)y_pad, (const int*)exp_starts, (const int*)exp_counts,
       (__half*)y_sorted, ec, max_c, H);
+}
+
+
+void p12_moe_prefill_wmma_h16(
+    const void* w13_sm, const void* w13_ex, const void* w13_rowptr, const void* w13_ecol,
+    const void* w13_eval, const void* w13_luts,
+    const void* w2_sm, const void* w2_ex, const void* w2_rowptr, const void* w2_ecol,
+    const void* w2_eval, const void* w2_luts,
+    const void* x_sorted, void* act_sorted, void* y_sorted,
+    const void* tile_e, const void* tile_st, const void* tile_cnt,
+    int num_tiles, int H, int N, int act_type, void* stream) {
+  if (num_tiles <= 0) return;
+  cudaStream_t s = (cudaStream_t)stream;
+  k_p12_moe_w13_act_wmma_h16<<<dim3((unsigned)((N + 31) / 32), (unsigned)num_tiles), 256, 0, s>>>(
+      (const uint8_t*)w13_sm, (const uint8_t*)w13_ex, (const int*)w13_rowptr,
+      (const int*)w13_ecol, (const float*)w13_eval, (const uint8_t*)w13_luts,
+      (const __half*)x_sorted, (const int*)tile_e, (const int*)tile_st, (const int*)tile_cnt,
+      (__half*)act_sorted, N, H, act_type);
+  k_p12_moe_w2_wmma_h16<<<dim3((unsigned)((H + 63) / 64), (unsigned)num_tiles), 256, 0, s>>>(
+      (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
+      (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
+      (const __half*)act_sorted, (const int*)tile_e, (const int*)tile_st, (const int*)tile_cnt,
+      (__half*)y_sorted, H, N);
 }
 
 void p12_moe_gather_reduce_h16(

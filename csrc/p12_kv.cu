@@ -21,6 +21,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1372,7 +1375,7 @@ void p12_qsa_span_invalidate(
     }
 }
 
-int p12_qsa_span_cache_step(
+static int p12_qsa_span_cache_step_impl(
     const int32_t* pspan_in,
     const int32_t* idx_in,
     int n_elems,
@@ -1398,15 +1401,19 @@ int p12_qsa_span_cache_step(
     int32_t* gpu_miss_dst_slots,
     int32_t* scratch_miss_pspans,
     int32_t* scratch_cpu_miss_pspans,
-    int32_t* out_counts
+    int32_t* out_counts,
+    bool direct_gpu
 ) {
     int n_miss = 0;
     int n_protected = 0;
 
     // Pass 1: mark hits as protected for this step, collect unique misses.
+    // In direct_gpu mode, spans already resident in gpu_kv (p < n_gpu_spans) bypass
+    // hot_kv completely (zero eviction, zero GPU->GPU copy, gmiss == 0).
     for (int i = 0; i < n_elems; ++i) {
         int32_t p = pspan_in[i];
         if (p < 0 || p >= max_pspans) continue;
+        if (direct_gpu && p < n_gpu_spans) continue;
         int32_t s = pspan_to_slot[p];
         if (s >= 0) {
             if (slot_stamp[s] != step_id) {
@@ -1428,8 +1435,7 @@ int p12_qsa_span_cache_step(
         return -1;
     }
 
-    // Pass 2: assign slots via Second-Chance Clock (protects current step and gives
-    // spans hit in the previous step a second chance before eviction).
+    // Pass 2: assign slots via Second-Chance Clock.
     int32_t hand = *clock_hand_io;
     if (hand < 0 || hand >= n_slots) hand = 0;
     int n_cpu_miss = 0;
@@ -1473,18 +1479,30 @@ int p12_qsa_span_cache_step(
     }
     *clock_hand_io = hand;
 
-    // Pass 3: remap logical indices -> compact hot_kv indices.
-    for (int i = 0; i < n_elems; ++i) {
-        int32_t p = pspan_in[i];
-        if (p < 0 || p >= max_pspans) {
-            compact_idx_out[i] = -1;
-        } else {
-            compact_idx_out[i] = pspan_to_slot[p] * span_size + (idx_in[i] % span_size);
+    // Pass 3: remap logical indices -> unified_kv (direct_gpu) or compact hot_kv indices.
+    if (direct_gpu) {
+        for (int i = 0; i < n_elems; ++i) {
+            int32_t p = pspan_in[i];
+            if (p < 0 || p >= max_pspans) {
+                compact_idx_out[i] = -1;
+            } else if (p < n_gpu_spans) {
+                compact_idx_out[i] = p * span_size + (idx_in[i] % span_size);
+            } else {
+                compact_idx_out[i] = (n_gpu_spans + pspan_to_slot[p]) * span_size + (idx_in[i] % span_size);
+            }
+        }
+    } else {
+        for (int i = 0; i < n_elems; ++i) {
+            int32_t p = pspan_in[i];
+            if (p < 0 || p >= max_pspans) {
+                compact_idx_out[i] = -1;
+            } else {
+                compact_idx_out[i] = pspan_to_slot[p] * span_size + (idx_in[i] % span_size);
+            }
         }
     }
 
-    // Pass 4: single-threaded CPU gather into contiguous pinned staging buffers
-    // (avoids multi-process OpenMP spin-wait thrashing across TP ranks on small CPUs).
+    // Pass 4: single-threaded CPU gather into contiguous pinned staging buffers.
     if (n_cpu_miss > 0) {
         for (int m = 0; m < n_cpu_miss; ++m) {
             int32_t rel = scratch_cpu_miss_pspans[m] - n_gpu_spans;
@@ -1501,6 +1519,42 @@ int p12_qsa_span_cache_step(
     out_counts[0] = n_cpu_miss;
     out_counts[1] = n_gpu_miss;
     return 0;
+}
+
+int p12_qsa_span_cache_step(
+    const int32_t* pspan_in, const int32_t* idx_in, int n_elems,
+    int span_size, int spans_per_block, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io, const uint8_t* cpu_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes,
+    uint8_t* pin_k_out, uint8_t* pin_v_out, int32_t* compact_idx_out,
+    int32_t* cpu_miss_dst_slots, int32_t* gpu_miss_src_pspans, int32_t* gpu_miss_dst_slots,
+    int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans, int32_t* out_counts
+) {
+    return p12_qsa_span_cache_step_impl(
+        pspan_in, idx_in, n_elems, span_size, spans_per_block, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io, cpu_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, pin_k_out, pin_v_out, compact_idx_out,
+        cpu_miss_dst_slots, gpu_miss_src_pspans, gpu_miss_dst_slots,
+        scratch_miss_pspans, scratch_cpu_miss_pspans, out_counts, false);
+}
+
+int p12_qsa_span_cache_step_direct(
+    const int32_t* pspan_in, const int32_t* idx_in, int n_elems,
+    int span_size, int spans_per_block, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io, const uint8_t* cpu_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes,
+    uint8_t* pin_k_out, uint8_t* pin_v_out, int32_t* compact_idx_out,
+    int32_t* cpu_miss_dst_slots, int32_t* gpu_miss_src_pspans, int32_t* gpu_miss_dst_slots,
+    int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans, int32_t* out_counts
+) {
+    return p12_qsa_span_cache_step_impl(
+        pspan_in, idx_in, n_elems, span_size, spans_per_block, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io, cpu_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, pin_k_out, pin_v_out, compact_idx_out,
+        cpu_miss_dst_slots, gpu_miss_src_pspans, gpu_miss_dst_slots,
+        scratch_miss_pspans, scratch_cpu_miss_pspans, out_counts, true);
 }
 
 int p12_qsa_span_scatter_cuda(
@@ -1559,7 +1613,7 @@ int p12_qsa_span_copy_gpu_cuda(
     return p12_kv_check_launch("p12_qsa_span_copy_gpu_cuda");
 }
 
-int p12_qsa_decode_step_bt(
+static int p12_qsa_decode_step_bt_impl(
     const int64_t* wr_slots,
     const uint8_t* wr_k,
     const uint8_t* wr_v,
@@ -1597,7 +1651,8 @@ int p12_qsa_decode_step_bt(
     int32_t* scratch_cpu_miss_pspans,
     int32_t* scratch_gpu_src,
     int32_t* scratch_gpu_dst,
-    int32_t* out_counts
+    int32_t* out_counts,
+    bool direct_gpu
 ) {
     // Phase 0: write overflow KV tokens directly into cpu_kv and invalidate written spans.
     if (n_wr > 0 && wr_slots != nullptr) {
@@ -1613,7 +1668,7 @@ int p12_qsa_decode_step_bt(
                 memcpy(dst + kv_plane_bytes, wr_v + (size_t)w * tok_bytes, tok_bytes);
             }
             int64_t p64 = s / span_size;
-            if (p64 >= 0 && p64 < max_pspans) {
+            if ((!direct_gpu || p64 >= n_gpu_spans) && p64 >= 0 && p64 < max_pspans) {
                 int32_t p = (int32_t)p64;
                 int32_t slot = pspan_to_slot[p];
                 if (slot >= 0 && slot < n_slots) {
@@ -1638,6 +1693,8 @@ int p12_qsa_decode_step_bt(
     }
 
     // Phase 1: compute physical span from bt_cpu + idx_in, protect hits, collect unique misses.
+    // In direct_gpu mode, spans in gpu_kv (p < n_gpu_spans) are referenced directly in unified_kv
+    // without consuming any hot_kv slot, causing zero GPU->GPU copies and zero GPU-induced evictions.
     for (int q = 0; q < n_q; ++q) {
         int req = (bt_rows == 1 || t2r_in == nullptr) ? 0 : t2r_in[q];
         if (req < 0) req = 0;
@@ -1660,6 +1717,7 @@ int p12_qsa_decode_step_bt(
             }
             pspan_tmp[i] = p;
             if (p < 0 || p >= max_pspans) continue;
+            if (direct_gpu && p < n_gpu_spans) continue;
             int32_t s = pspan_to_slot[p];
             if (s >= 0) {
                 if (slot_stamp[s] != step_id) {
@@ -1732,8 +1790,32 @@ int p12_qsa_decode_step_bt(
         memcpy(meta_out + n_elems + n_cpu_miss + n_gpu_miss, scratch_gpu_dst, (size_t)n_gpu_miss * sizeof(int32_t));
     }
 
-    // Phase 3: remap logical indices -> compact hot_kv indices.
-    if (pow2_layout) {
+    // Phase 3: remap logical indices -> unified_kv (direct_gpu) or compact hot_kv indices.
+    if (direct_gpu) {
+        if (pow2_layout) {
+            for (int i = 0; i < n_elems; ++i) {
+                int32_t p = pspan_tmp[i];
+                if (p < 0 || p >= max_pspans) {
+                    meta_out[i] = -1;
+                } else if (p < n_gpu_spans) {
+                    meta_out[i] = (p << span_shift) + (idx_in[i] & span_mask);
+                } else {
+                    meta_out[i] = ((n_gpu_spans + pspan_to_slot[p]) << span_shift) + (idx_in[i] & span_mask);
+                }
+            }
+        } else {
+            for (int i = 0; i < n_elems; ++i) {
+                int32_t p = pspan_tmp[i];
+                if (p < 0 || p >= max_pspans) {
+                    meta_out[i] = -1;
+                } else if (p < n_gpu_spans) {
+                    meta_out[i] = p * span_size + (idx_in[i] % span_size);
+                } else {
+                    meta_out[i] = (n_gpu_spans + pspan_to_slot[p]) * span_size + (idx_in[i] % span_size);
+                }
+            }
+        }
+    } else if (pow2_layout) {
         for (int i = 0; i < n_elems; ++i) {
             int32_t p = pspan_tmp[i];
             if (p < 0 || p >= max_pspans) {
@@ -1774,15 +1856,72 @@ int p12_qsa_decode_step_bt(
             const uint8_t* blk_base = cpu_kv + (size_t)b_cpu * blk_bytes;
             const uint8_t* src_k = blk_base + (size_t)off_s * span_bytes;
             const uint8_t* src_v = blk_base + kv_plane_bytes + (size_t)off_s * span_bytes;
-            uint8_t* dst_m = pin_kv_out + (size_t)m * pair_bytes;
-            memcpy(dst_m, src_k, span_bytes);
-            memcpy(dst_m + span_bytes, src_v, span_bytes);
+            uint8_t* dst_pair = pin_kv_out + (size_t)m * pair_bytes;
+            memcpy(dst_pair, src_k, span_bytes);
+            memcpy(dst_pair + span_bytes, src_v, span_bytes);
         }
     }
 
     out_counts[0] = n_cpu_miss;
     out_counts[1] = n_gpu_miss;
     return 0;
+}
+
+int p12_qsa_decode_step_bt(
+    const int64_t* wr_slots, const uint8_t* wr_k, const uint8_t* wr_v, int n_wr,
+    const int32_t* idx_in, int n_q, int k_w,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride, const int32_t* t2r_in,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io, uint8_t* cpu_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes, size_t tok_bytes,
+    uint8_t* pin_kv_out, int32_t* meta_out, int32_t* pspan_tmp,
+    int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts
+) {
+    return p12_qsa_decode_step_bt_impl(
+        wr_slots, wr_k, wr_v, n_wr, idx_in, n_q, k_w, bt_cpu, bt_rows, bt_cols, bt_stride, t2r_in,
+        page_size, span_size, spans_per_block, n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io, cpu_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, tok_bytes, pin_kv_out, meta_out, pspan_tmp,
+        scratch_miss_pspans, scratch_cpu_miss_pspans, scratch_gpu_src, scratch_gpu_dst, out_counts, false);
+}
+
+int p12_qsa_decode_step_bt_direct(
+    const int64_t* wr_slots, const uint8_t* wr_k, const uint8_t* wr_v, int n_wr,
+    const int32_t* idx_in, int n_q, int k_w,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride, const int32_t* t2r_in,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io, uint8_t* cpu_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes, size_t tok_bytes,
+    uint8_t* pin_kv_out, int32_t* meta_out, int32_t* pspan_tmp,
+    int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts
+) {
+    return p12_qsa_decode_step_bt_impl(
+        wr_slots, wr_k, wr_v, n_wr, idx_in, n_q, k_w, bt_cpu, bt_rows, bt_cols, bt_stride, t2r_in,
+        page_size, span_size, spans_per_block, n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots,
+        pspan_to_slot, slot_to_pspan, slot_stamp, step_id, clock_hand_io, cpu_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, tok_bytes, pin_kv_out, meta_out, pspan_tmp,
+        scratch_miss_pspans, scratch_cpu_miss_pspans, scratch_gpu_src, scratch_gpu_dst, out_counts, true);
+}
+
+void p12_qsa_advise_hugepage(void* ptr, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (!ptr || bytes < (2u << 20)) return;
+    uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t end = a + bytes;
+    uintptr_t start = (a + 4095u) & ~uintptr_t(4095u);
+    if (end > start) {
+        (void)madvise(reinterpret_cast<void*>(start), (size_t)(end - start), MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
 }
 
 int p12_qsa_write_gpu_slots_cuda(
@@ -1850,7 +1989,7 @@ int p12_qsa_span_update_cuda(
     return p12_kv_check_launch("p12_qsa_span_update_cuda");
 }
 
-int p12_qsa_bridge_cuda(
+static int p12_qsa_bridge_cuda_impl(
     const void* wr_slots_gpu,
     const void* wr_k_gpu,
     const void* wr_v_gpu,
@@ -1898,7 +2037,8 @@ int p12_qsa_bridge_cuda(
     int32_t* scratch_gpu_src,
     int32_t* scratch_gpu_dst,
     int32_t* out_counts,
-    void* stream_ptr
+    void* stream_ptr,
+    bool direct_gpu
 ) {
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream_ptr);
     cudaError_t err = cudaSuccess;
@@ -1925,7 +2065,7 @@ int p12_qsa_bridge_cuda(
     err = cudaStreamSynchronize(st);
     if (err != cudaSuccess) return (int)err;
 
-    int rc = p12_qsa_decode_step_bt(
+    int rc = p12_qsa_decode_step_bt_impl(
         n_wr > 0 ? reinterpret_cast<const int64_t*>(pin_wr_slots) : nullptr,
         n_wr > 0 ? reinterpret_cast<const uint8_t*>(pin_wr_k) : nullptr,
         n_wr > 0 ? reinterpret_cast<const uint8_t*>(pin_wr_v) : nullptr,
@@ -1963,7 +2103,8 @@ int p12_qsa_bridge_cuda(
         scratch_cpu_miss_pspans,
         scratch_gpu_src,
         scratch_gpu_dst,
-        out_counts
+        out_counts,
+        direct_gpu
     );
     if (rc != 0) return -1;
 
@@ -2000,6 +2141,61 @@ int p12_qsa_bridge_cuda(
         return p12_kv_check_launch("p12_qsa_bridge_cuda");
     }
     return 0;
+}
+
+
+int p12_qsa_bridge_cuda(
+    const void* wr_slots_gpu, const void* wr_k_gpu, const void* wr_v_gpu, int n_wr,
+    const void* idx_gpu, int n_q, int k_w, const void* t2r_gpu,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io,
+    const void* gpu_kv, uint8_t* cpu_kv, void* hot_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes, size_t tok_bytes,
+    void* pin_wr_slots, void* pin_wr_k, void* pin_wr_v, void* pin_idx, void* pin_t2r,
+    void* pin_kv_out, void* pin_meta_out, void* gpu_stage_kv, void* gpu_meta,
+    int32_t* pspan_tmp, int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts, void* stream_ptr
+) {
+    return p12_qsa_bridge_cuda_impl(
+        wr_slots_gpu, wr_k_gpu, wr_v_gpu, n_wr, idx_gpu, n_q, k_w, t2r_gpu,
+        bt_cpu, bt_rows, bt_cols, bt_stride, page_size, span_size, spans_per_block,
+        n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots, pspan_to_slot, slot_to_pspan,
+        slot_stamp, step_id, clock_hand_io, gpu_kv, cpu_kv, hot_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, tok_bytes,
+        pin_wr_slots, pin_wr_k, pin_wr_v, pin_idx, pin_t2r,
+        pin_kv_out, pin_meta_out, gpu_stage_kv, gpu_meta,
+        pspan_tmp, scratch_miss_pspans, scratch_cpu_miss_pspans,
+        scratch_gpu_src, scratch_gpu_dst, out_counts, stream_ptr, false);
+}
+
+int p12_qsa_bridge_cuda_direct(
+    const void* wr_slots_gpu, const void* wr_k_gpu, const void* wr_v_gpu, int n_wr,
+    const void* idx_gpu, int n_q, int k_w, const void* t2r_gpu,
+    const int32_t* bt_cpu, int bt_rows, int bt_cols, int bt_stride,
+    int page_size, int span_size, int spans_per_block,
+    int n_gpu, int n_cpu, int n_gpu_spans, int max_pspans, int n_slots,
+    int32_t* pspan_to_slot, int32_t* slot_to_pspan, uint32_t* slot_stamp,
+    uint32_t step_id, int32_t* clock_hand_io,
+    const void* gpu_kv, uint8_t* cpu_kv, void* hot_kv,
+    size_t blk_bytes, size_t kv_plane_bytes, size_t span_bytes, size_t tok_bytes,
+    void* pin_wr_slots, void* pin_wr_k, void* pin_wr_v, void* pin_idx, void* pin_t2r,
+    void* pin_kv_out, void* pin_meta_out, void* gpu_stage_kv, void* gpu_meta,
+    int32_t* pspan_tmp, int32_t* scratch_miss_pspans, int32_t* scratch_cpu_miss_pspans,
+    int32_t* scratch_gpu_src, int32_t* scratch_gpu_dst, int32_t* out_counts, void* stream_ptr
+) {
+    return p12_qsa_bridge_cuda_impl(
+        wr_slots_gpu, wr_k_gpu, wr_v_gpu, n_wr, idx_gpu, n_q, k_w, t2r_gpu,
+        bt_cpu, bt_rows, bt_cols, bt_stride, page_size, span_size, spans_per_block,
+        n_gpu, n_cpu, n_gpu_spans, max_pspans, n_slots, pspan_to_slot, slot_to_pspan,
+        slot_stamp, step_id, clock_hand_io, gpu_kv, cpu_kv, hot_kv,
+        blk_bytes, kv_plane_bytes, span_bytes, tok_bytes,
+        pin_wr_slots, pin_wr_k, pin_wr_v, pin_idx, pin_t2r,
+        pin_kv_out, pin_meta_out, gpu_stage_kv, gpu_meta,
+        pspan_tmp, scratch_miss_pspans, scratch_cpu_miss_pspans,
+        scratch_gpu_src, scratch_gpu_dst, out_counts, stream_ptr, true);
 }
 
 } // extern "C"

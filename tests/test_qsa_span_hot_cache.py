@@ -249,6 +249,121 @@ class TestQsaSpanHotCache(unittest.TestCase):
                 self.assertTrue(torch.equal(hot_cpu[hb, 1, ho], ref_v), f"V mismatch at ({q},{c}) tok={t}")
 
 
+
+
+    def test_qsa_span_unified_gpu_kv_zero_gmiss_bit_exact(self):
+        """Unified [n_gpu + hot_blocks] layout skips GPU->hot copies (gmiss==0) and stays bit-exact."""
+        import numpy as np
+        import torch
+        from yuzuri_1cat.hooks.cpu_overflow_kv import _QsaSpanHotCache, _load_qsa_span_lib
+
+        if not torch.cuda.is_available():
+            self.skipTest("no CUDA")
+        lib = _load_qsa_span_lib()
+        if lib is None or not hasattr(lib, "p12_qsa_bridge_cuda"):
+            self.skipTest("p12_qsa_bridge_cuda unavailable")
+
+        dev = torch.device("cuda:0")
+        page_size = 32
+        n_gpu, hot_blocks, n_cpu = 8, 16, 16
+        H, D = 1, 256
+        unified_kv = torch.zeros((n_gpu + hot_blocks, 2, page_size, H, D), dtype=torch.float16, device=dev)
+        gpu_kv = unified_kv[:n_gpu]
+        torch.manual_seed(77)
+        gpu_kv.copy_(torch.randn_like(gpu_kv))
+        cpu_kv = torch.randn((n_cpu, 2, page_size, H, D), dtype=torch.float16)
+
+        bt_np = np.zeros((2, 16), dtype=np.int32)
+        bt_np[0, :12] = np.array([0, 1, 8, 9, 2, 10, 11, 3, 12, 13, 14, 15], dtype=np.int32)
+        bt_np[1, :12] = np.array([4, 16, 17, 5, 18, 19, 6, 20, 21, 7, 22, 23], dtype=np.int32)
+
+        hc = _QsaSpanHotCache(
+            dev=dev, dtype=torch.float16, page_size=page_size,
+            num_kv_heads=H, head_dim=D, n_gpu=n_gpu, n_cpu=n_cpu,
+            hot_spans_target=hot_blocks * 8,
+            unified_kv=unified_kv,
+        )
+        self.assertTrue(hc.unified)
+        self.assertEqual(hc.attn_kv.data_ptr(), unified_kv.data_ptr())
+        self.assertEqual(hc.hot_kv.data_ptr(), gpu_kv.data_ptr() + n_gpu * hc.blk_bytes)
+
+        def _ref_kv(req_i: int, tok: int):
+            pblk = int(bt_np[req_i, tok // page_size])
+            off = tok % page_size
+            if pblk < n_gpu:
+                return gpu_kv[pblk, 0, off].cpu(), gpu_kv[pblk, 1, off].cpu()
+            return cpu_kv[pblk - n_gpu, 0, off], cpu_kv[pblk - n_gpu, 1, off]
+
+        t2r = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=dev)
+        idx = torch.randint(0, 12 * page_size, (4, 64), dtype=torch.int32, device=dev)
+        idx[0, 0] = -1
+        compact, hot_bt = hc.decode_step_fused(
+            gpu_kv, cpu_kv, bt_np, 2, 12, t2r, idx, None, None, None, lib
+        )
+        torch.cuda.synchronize()
+        self.assertIsNotNone(compact)
+        self.assertEqual(int(hot_bt.shape[1]), n_gpu + hot_blocks)
+        self.assertEqual(int(hc.out_counts[1].item()), 0, "gmiss must be strictly 0 in unified mode")
+        self.assertGreater(int(hc.out_counts[0].item()), 0)
+
+        attn_cpu = hc.attn_kv.cpu()
+        comp_cpu = compact.cpu()
+        idx_cpu = idx.cpu()
+        for q in range(4):
+            req_i = int(t2r[q].item())
+            for c in range(64):
+                tok = int(idx_cpu[q, c].item())
+                ci = int(comp_cpu[q, c].item())
+                if tok < 0:
+                    self.assertEqual(ci, -1)
+                else:
+                    rk, rv = _ref_kv(req_i, tok)
+                    hk = attn_cpu[ci // page_size, 0, ci % page_size]
+                    hv = attn_cpu[ci // page_size, 1, ci % page_size]
+                    self.assertTrue(torch.equal(hk, rk) and torch.equal(hv, rv))
+
+        # Write new GPU + CPU tokens and verify immediate bit-exact readback with gmiss==0
+        wr_slots = torch.tensor([
+            int(bt_np[0, 0]) * page_size + 3,
+            int(bt_np[0, 2]) * page_size + 5,
+            int(bt_np[1, 0]) * page_size + 7,
+            int(bt_np[1, 1]) * page_size + 11,
+        ], dtype=torch.int64, device=dev)
+        wr_k = torch.randn((4, H, D), dtype=torch.float16, device=dev)
+        wr_v = torch.randn((4, H, D), dtype=torch.float16, device=dev)
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        err = lib.p12_qsa_write_gpu_slots_cuda(
+            wr_k.data_ptr(), wr_v.data_ptr(), gpu_kv.data_ptr(), wr_slots.data_ptr(),
+            4, n_gpu * page_size, page_size, hc.blk_bytes, hc.kv_plane_bytes, hc.tok_bytes, stream_ptr
+        )
+        self.assertEqual(err, 0)
+        idx2 = idx.clone()
+        idx2[0, 1] = 0 * page_size + 3
+        idx2[1, 1] = 2 * page_size + 5
+        idx2[2, 1] = 0 * page_size + 7
+        idx2[3, 1] = 1 * page_size + 11
+        compact2, _ = hc.decode_step_fused(
+            gpu_kv, cpu_kv, bt_np, 2, 12, t2r, idx2, wr_slots, wr_k, wr_v, lib
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(int(hc.out_counts[1].item()), 0, "gmiss must remain 0 after writes")
+        attn_cpu2 = hc.attn_kv.cpu()
+        comp_cpu2 = compact2.cpu()
+        idx_cpu2 = idx2.cpu()
+        for q in range(4):
+            req_i = int(t2r[q].item())
+            for c in range(64):
+                tok = int(idx_cpu2[q, c].item())
+                ci = int(comp_cpu2[q, c].item())
+                if tok < 0:
+                    self.assertEqual(ci, -1)
+                else:
+                    rk, rv = _ref_kv(req_i, tok)
+                    hk = attn_cpu2[ci // page_size, 0, ci % page_size]
+                    hv = attn_cpu2[ci // page_size, 1, ci % page_size]
+                    self.assertTrue(torch.equal(hk, rk) and torch.equal(hv, rv))
+
+
 if __name__ == "__main__":
     unittest.main()
 

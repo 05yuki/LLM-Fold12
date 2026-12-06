@@ -120,6 +120,11 @@ def _lib():
         if hasattr(_LIB, "p12_moe_gather_reduce_h16"):
             _LIB.p12_moe_gather_reduce_h16.restype = None
             _LIB.p12_moe_gather_reduce_h16.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        if hasattr(_LIB, "p12_moe_prefill_wmma_h16"):
+            _LIB.p12_moe_prefill_wmma_h16.restype = None
+            _LIB.p12_moe_prefill_wmma_h16.argtypes = (
+                [ctypes.c_void_p] * 18 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+            )
     return _LIB
 
 
@@ -310,6 +315,64 @@ def _ensure_custom_op():
         # In fast_h16 path, each active expert slice in x_sorted is copied to xpad before writing y_sorted,
         # so reusing x_sorted in-place saves 128 MiB peak VRAM at M=4096 (0 extra allocation).
         y_sorted = x_sorted
+
+        use_wmma_h16 = (
+            os.environ.get("YUZURI_1CAT_P12_MOE_FAST_H16", "1") != "0"
+            and work_dtype == torch.float16
+            and (H & 15) == 0
+            and (N & 15) == 0
+            and hasattr(lib, "p12_moe_prefill_wmma_h16")
+            and hasattr(lib, "p12_moe_gather_reduce_h16")
+        )
+
+        if use_wmma_h16:
+            tile_e = []
+            tile_st = []
+            tile_cnt = []
+            acc = 0
+            for e, c in enumerate(counts):
+                if c > 0:
+                    st = acc
+                    rem = c
+                    while rem > 0:
+                        chunk = 128 if rem > 128 else rem
+                        tile_e.append(e)
+                        tile_st.append(st)
+                        tile_cnt.append(chunk)
+                        st += chunk
+                        rem -= chunk
+                    acc += c
+            num_tiles = len(tile_e)
+            if num_tiles == 0:
+                return torch.zeros(x.shape, dtype=x.dtype, device=x.device)
+            if num_tiles <= 65535:
+                tiles_dev = torch.tensor(
+                    [tile_e, tile_st, tile_cnt], dtype=torch.int32, device=x.device
+                )
+                need_act = acc * N
+                act_buf = _SCRATCH.get("act")
+                if act_buf is None or act_buf.numel() < need_act or act_buf.device != x.device:
+                    act_buf = torch.empty(need_act, dtype=torch.float16, device=x.device)
+                    _SCRATCH["act"] = act_buf
+                act_sorted = act_buf[:need_act].view(acc, N)
+                lib.p12_moe_prefill_wmma_h16(
+                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                    _ptr(x_sorted), _ptr(act_sorted), _ptr(y_sorted),
+                    _ptr(tiles_dev[0]), _ptr(tiles_dev[1]), _ptr(tiles_dev[2]),
+                    num_tiles, H, N, act_type, stream,
+                )
+                order32 = order.to(torch.int32)
+                inv_order = torch.empty(order32.numel(), dtype=torch.int32, device=x.device)
+                wt_f = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
+                if not wt_f.is_contiguous():
+                    wt_f = wt_f.contiguous()
+                out_h = torch.empty((M, H), dtype=torch.float16, device=x.device)
+                lib.p12_moe_gather_reduce_h16(
+                    _ptr(y_sorted), _ptr(order32), _ptr(inv_order), _ptr(wt_f), _ptr(out_h),
+                    M, H, top_k, stream,
+                )
+                return out_h.to(x.dtype).reshape(x.shape)
 
         use_fast_h16 = (
             os.environ.get("YUZURI_1CAT_P12_MOE_FAST_H16", "1") != "0"
