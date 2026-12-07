@@ -10,6 +10,8 @@ Attributions & Lineage:
 - The 2-stage split-K FlashDecoding kernel structure in csrc/p12_kv.cu and
   csrc/sm70_fp8_decode.cu follows the split-K paged-attention pattern popularized by
   FlashDecoding / vLLM.
-- The 12-bit BF16 exponent-table + outlier-escape format draws inspiration from
-  ZipServ (arXiv:2603.17435), DFloat11 (arXiv:2504.11651), ZipNN (arXiv:2411.05239),
-  and Cloudflare Unweight (Cf-TR-2026.04).
+- The 12-bit BF16 exponent-table + outlier-escape format shares the same 12-bit
+  family as vLLM RFC #63626 (2026-10-26) and draws inspiration from ZipServ
+  (arXiv:2603.17435), DFloat11 (arXiv:2504.11651), ZipNN (arXiv:2411.05239),
+  Cloudflare Unweight (Cf-TR-2026.04), and GAAC (arXiv:2610.38210, 3/4-bit
+  base+offset KV cache compression).

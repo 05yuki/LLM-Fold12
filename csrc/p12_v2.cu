@@ -102,9 +102,23 @@ __global__ void __launch_bounds__(256, 4) k_esc_h16(const int* __restrict__ rowp
   for (int i = s0; i < s1; i++) out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(__ldg(eval + i));
 }
 
+__global__ void __launch_bounds__(256, 4) k_esc_h16_scaled(
+    const int* __restrict__ rowptr, const int* __restrict__ ecol,
+    const float* __restrict__ eval, __half* __restrict__ out,
+    int rows, int cols, float esc_scale) {
+  int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  int s0 = __ldg(rowptr + r), s1 = __ldg(rowptr + r + 1);
+  if (s0 >= s1) return;
+  p12_pdl_wait();
+  for (int i = s0; i < s1; i++) {
+    out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(__ldg(eval + i) * esc_scale);
+  }
+}
+
 // Warp-per-row, 128-bit coalesced, direct FP16 I/O, batched M=1..16 GEMV.
-// M==1: 4-wide PRMT decode + uint4 x loads + FP32 FMA (highest single-token bandwidth, zero FP16 rounding).
-// M>=2: 4-wide PRMT decode -> __half2 + uint4 x loads + chunked __hfma2 flushed to FP32 every 8/16 elems.
+// M<=8 (dispatches all M<=12 decode): 4-wide PRMT decode -> FP32 + FP32 FMA (0 FP16 weight rounding & 0 __hfma2 overflow).
+// M==16: 4-wide PRMT decode -> __half2 + uint4 x loads + chunked __hfma2 flushed every 8 elems.
 template <int M_BATCH>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __global__ void __launch_bounds__(128, M_BATCH <= 2 ? 6 : (M_BATCH <= 8 ? 4 : 3)) k_gemv_p12_h16_vec16(
@@ -167,40 +181,72 @@ __global__ void __launch_bounds__(128, M_BATCH <= 2 ? 8 : (M_BATCH <= 4 ? 6 : 4)
       a = fmaf(w0, f0.x, a); a = fmaf(w1, f0.y, a); a = fmaf(w2, f1.x, a); a = fmaf(w3, f1.y, a);
     }
     acc[0] = a;
-  } else if constexpr (M_BATCH <= 8) {
+  } else if constexpr (M_BATCH <= 4) {
     const uint4* x8_base = reinterpret_cast<const uint4*>(x);
     for (int q = lane; q < n16; q += 32) {
       const uint4 v4 = p12_ld_stream_u4(a16 + q);
       const uint2 c2 = p12_ld_stream_u2(e16 + q);
-      __half2 hacc[M_BATCH];
-      __half2 wh0, wh1, wh2, wh3;
+      float w0, w1, w2, w3, w4, w5, w6, w7;
 
-      p12_decode4_h2(v4.x, c2.x & 0xFFFFu, lut, wh0, wh1);
-      p12_decode4_h2(v4.y, c2.x >> 16, lut, wh2, wh3);
+      p12_decode4_f32(v4.x, c2.x & 0xFFFFu, lut, w0, w1, w2, w3);
+      p12_decode4_f32(v4.y, c2.x >> 16, lut, w4, w5, w6, w7);
 #pragma unroll
       for (int m = 0; m < M_BATCH; ++m) {
         const uint4 xv = p12_ld_ca_u4(x8_base + (size_t)m * n8 + (q << 1));
         const __half2* xh = reinterpret_cast<const __half2*>(&xv);
-        __half2 ha = __hmul2(wh0, xh[0]);
-        ha = __hfma2(wh1, xh[1], ha);
-        ha = __hfma2(wh2, xh[2], ha);
-        ha = __hfma2(wh3, xh[3], ha);
-        hacc[m] = ha;
+        float2 f0 = __half22float2(xh[0]);
+        float2 f1 = __half22float2(xh[1]);
+        float2 f2 = __half22float2(xh[2]);
+        float2 f3 = __half22float2(xh[3]);
+        float a = acc[m];
+        a = fmaf(w0, f0.x, a); a = fmaf(w1, f0.y, a);
+        a = fmaf(w2, f1.x, a); a = fmaf(w3, f1.y, a);
+        a = fmaf(w4, f2.x, a); a = fmaf(w5, f2.y, a);
+        a = fmaf(w6, f3.x, a); a = fmaf(w7, f3.y, a);
+        acc[m] = a;
       }
 
-      p12_decode4_h2(v4.z, c2.y & 0xFFFFu, lut, wh0, wh1);
-      p12_decode4_h2(v4.w, c2.y >> 16, lut, wh2, wh3);
+      p12_decode4_f32(v4.z, c2.y & 0xFFFFu, lut, w0, w1, w2, w3);
+      p12_decode4_f32(v4.w, c2.y >> 16, lut, w4, w5, w6, w7);
 #pragma unroll
       for (int m = 0; m < M_BATCH; ++m) {
         const uint4 xv = p12_ld_ca_u4(x8_base + (size_t)m * n8 + (q << 1) + 1);
         const __half2* xh = reinterpret_cast<const __half2*>(&xv);
-        __half2 ha = hacc[m];
-        ha = __hfma2(wh0, xh[0], ha);
-        ha = __hfma2(wh1, xh[1], ha);
-        ha = __hfma2(wh2, xh[2], ha);
-        ha = __hfma2(wh3, xh[3], ha);
-        const float2 fa = __half22float2(ha);
-        acc[m] += fa.x + fa.y;
+        float2 f0 = __half22float2(xh[0]);
+        float2 f1 = __half22float2(xh[1]);
+        float2 f2 = __half22float2(xh[2]);
+        float2 f3 = __half22float2(xh[3]);
+        float a = acc[m];
+        a = fmaf(w0, f0.x, a); a = fmaf(w1, f0.y, a);
+        a = fmaf(w2, f1.x, a); a = fmaf(w3, f1.y, a);
+        a = fmaf(w4, f2.x, a); a = fmaf(w5, f2.y, a);
+        a = fmaf(w6, f3.x, a); a = fmaf(w7, f3.y, a);
+        acc[m] = a;
+      }
+    }
+  } else if constexpr (M_BATCH <= 8) {
+    // M=5..8 (and M=9..12 via 8 + remainder): 4 weights at a time -> FP32 FMA (0 spills, exact BF16).
+    const int n4 = cols >> 2;
+    const uint2* x4_base = reinterpret_cast<const uint2*>(x);
+    for (int q = lane; q < n16; q += 32) {
+      const uint4 v4 = p12_ld_stream_u4(a16 + q);
+      const uint2 c2 = p12_ld_stream_u2(e16 + q);
+      const uint32_t va[4] = {v4.x, v4.y, v4.z, v4.w};
+      const uint32_t ca[4] = {c2.x & 0xFFFFu, c2.x >> 16, c2.y & 0xFFFFu, c2.y >> 16};
+#pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        float w0, w1, w2, w3;
+        p12_decode4_f32(va[sub], ca[sub], lut, w0, w1, w2, w3);
+#pragma unroll
+        for (int m = 0; m < M_BATCH; ++m) {
+          const uint2 xv = __ldg(x4_base + (size_t)m * n4 + (q << 2) + sub);
+          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+          float a = acc[m];
+          a = fmaf(w0, f0.x, a); a = fmaf(w1, f0.y, a);
+          a = fmaf(w2, f1.x, a); a = fmaf(w3, f1.y, a);
+          acc[m] = a;
+        }
       }
     }
   } else {
@@ -686,12 +732,12 @@ __global__ void __launch_bounds__(128, M_BATCH <= 2 ? 6 : 4) k_gemv_p12_h16_act_
   if (r >= half_rows) return;
   const int r_up = r + half_rows;
   const int n16 = cols >> 4;
-  const int n8 = cols >> 3;
+  const int n4 = cols >> 2;
   const uint4* ag = reinterpret_cast<const uint4*>(sm + (size_t)r * cols);
   const uint2* eg = reinterpret_cast<const uint2*>(ex + (size_t)r * (cols >> 1));
   const uint4* au = reinterpret_cast<const uint4*>(sm + (size_t)r_up * cols);
   const uint2* eu = reinterpret_cast<const uint2*>(ex + (size_t)r_up * (cols >> 1));
-  const uint4* x8_base = reinterpret_cast<const uint4*>(x);
+  const uint2* x4_base = reinterpret_cast<const uint2*>(x);
 
   float acc_g[M_BATCH], acc_u[M_BATCH];
 #pragma unroll
@@ -702,52 +748,29 @@ __global__ void __launch_bounds__(128, M_BATCH <= 2 ? 6 : 4) k_gemv_p12_h16_act_
     const uint2 cg = p12_ld_stream_u2(eg + q);
     const uint4 vu = p12_ld_stream_u4(au + q);
     const uint2 cu = p12_ld_stream_u2(eu + q);
-    __half2 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
+    const uint32_t vg_arr[4] = {vg.x, vg.y, vg.z, vg.w};
+    const uint32_t cg_arr[4] = {cg.x & 0xFFFFu, cg.x >> 16, cg.y & 0xFFFFu, cg.y >> 16};
+    const uint32_t vu_arr[4] = {vu.x, vu.y, vu.z, vu.w};
+    const uint32_t cu_arr[4] = {cu.x & 0xFFFFu, cu.x >> 16, cu.y & 0xFFFFu, cu.y >> 16};
 
-    // First 8 elements
-    p12_decode4_h2(vg.x, cg.x & 0xFFFFu, lut, wg0, wg1);
-    p12_decode4_h2(vg.y, cg.x >> 16, lut, wg2, wg3);
-    p12_decode4_h2(vu.x, cu.x & 0xFFFFu, lut, wu0, wu1);
-    p12_decode4_h2(vu.y, cu.x >> 16, lut, wu2, wu3);
 #pragma unroll
-    for (int m = 0; m < M_BATCH; ++m) {
-      const uint4 xv = p12_ld_ca_u4(x8_base + (size_t)m * n8 + (q << 1));
-      const __half2* xh = reinterpret_cast<const __half2*>(&xv);
-      __half2 hg = __hmul2(wg0, xh[0]);
-      hg = __hfma2(wg1, xh[1], hg);
-      hg = __hfma2(wg2, xh[2], hg);
-      hg = __hfma2(wg3, xh[3], hg);
-      const float2 fg = __half22float2(hg);
-      acc_g[m] += fg.x + fg.y;
-      __half2 hu = __hmul2(wu0, xh[0]);
-      hu = __hfma2(wu1, xh[1], hu);
-      hu = __hfma2(wu2, xh[2], hu);
-      hu = __hfma2(wu3, xh[3], hu);
-      const float2 fu = __half22float2(hu);
-      acc_u[m] += fu.x + fu.y;
-    }
-
-    // Second 8 elements
-    p12_decode4_h2(vg.z, cg.y & 0xFFFFu, lut, wg0, wg1);
-    p12_decode4_h2(vg.w, cg.y >> 16, lut, wg2, wg3);
-    p12_decode4_h2(vu.z, cu.y & 0xFFFFu, lut, wu0, wu1);
-    p12_decode4_h2(vu.w, cu.y >> 16, lut, wu2, wu3);
+    for (int sub = 0; sub < 4; ++sub) {
+      float wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3;
+      p12_decode4_f32(vg_arr[sub], cg_arr[sub], lut, wg0, wg1, wg2, wg3);
+      p12_decode4_f32(vu_arr[sub], cu_arr[sub], lut, wu0, wu1, wu2, wu3);
 #pragma unroll
-    for (int m = 0; m < M_BATCH; ++m) {
-      const uint4 xv = p12_ld_ca_u4(x8_base + (size_t)m * n8 + (q << 1) + 1);
-      const __half2* xh = reinterpret_cast<const __half2*>(&xv);
-      __half2 hg = __hmul2(wg0, xh[0]);
-      hg = __hfma2(wg1, xh[1], hg);
-      hg = __hfma2(wg2, xh[2], hg);
-      hg = __hfma2(wg3, xh[3], hg);
-      const float2 fg = __half22float2(hg);
-      acc_g[m] += fg.x + fg.y;
-      __half2 hu = __hmul2(wu0, xh[0]);
-      hu = __hfma2(wu1, xh[1], hu);
-      hu = __hfma2(wu2, xh[2], hu);
-      hu = __hfma2(wu3, xh[3], hu);
-      const float2 fu = __half22float2(hu);
-      acc_u[m] += fu.x + fu.y;
+      for (int m = 0; m < M_BATCH; ++m) {
+        const uint2 xv = __ldg(x4_base + (size_t)m * n4 + (q << 2) + sub);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+        float g = acc_g[m], u = acc_u[m];
+        g = fmaf(wg0, f0.x, g); g = fmaf(wg1, f0.y, g);
+        g = fmaf(wg2, f1.x, g); g = fmaf(wg3, f1.y, g);
+        u = fmaf(wu0, f0.x, u); u = fmaf(wu1, f0.y, u);
+        u = fmaf(wu2, f1.x, u); u = fmaf(wu3, f1.y, u);
+        acc_g[m] = g;
+        acc_u[m] = u;
+      }
     }
   }
   if (rowptr != nullptr) {
@@ -1331,6 +1354,25 @@ void unpack_h16(const void* sm, const void* ex, const void* rowptr, const void* 
   if (rowptr != nullptr) {
     p12_launch_pdl(k_esc_h16, dim3((rows + 255) / 256), 256, 0, (cudaStream_t)stream,
         (const int*)rowptr, (const int*)ecol, (const float*)eval, (__half*)out, rows, cols);
+  }
+}
+
+void unpack_h16_scaled(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
+                       void* out, int rows, int cols, int64_t lut_lo, int64_t lut_hi, float esc_scale, void* stream) {
+  const P12Lut4 lut = p12_make_lut4((uint64_t)lut_lo, (uint64_t)lut_hi);
+  size_t total = (size_t)rows * cols;
+  if ((total & 15) == 0 && (((uintptr_t)sm & 15) == 0) && (((uintptr_t)ex & 7) == 0) && (((uintptr_t)out & 15) == 0)) {
+    size_t n16 = total >> 4;
+    p12_launch_pdl(k_unpack_h16_vec16, dim3((unsigned)((n16 + 255) / 256)), 256, 0, (cudaStream_t)stream,
+        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n16, lut);
+  } else {
+    size_t n4 = total >> 2;
+    k_unpack_h16<<<(unsigned)((n4 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)sm, (const uint8_t*)ex, (__half*)out, n4, lut);
+  }
+  if (rowptr != nullptr) {
+    p12_launch_pdl(k_esc_h16_scaled, dim3((rows + 255) / 256), 256, 0, (cudaStream_t)stream,
+        (const int*)rowptr, (const int*)ecol, (const float*)eval, (__half*)out, rows, cols, esc_scale);
   }
 }
 

@@ -515,7 +515,9 @@ class TestP12ProductionCUDA(unittest.TestCase):
 
         torch = self.torch
         torch.manual_seed(999)
-        with tempfile.TemporaryDirectory() as tmpd:
+        import shutil
+        _tdir = "/dev/shm" if (os.path.isdir("/dev/shm") and shutil.disk_usage("/tmp").free < (5 << 30) and shutil.disk_usage("/dev/shm").free >= (5 << 30)) else None
+        with tempfile.TemporaryDirectory(dir=_tdir) as tmpd:
             prev = os.environ.get("YUZURI_1CAT_P12_CACHE_DIR")
             os.environ["YUZURI_1CAT_P12_CACHE_DIR"] = tmpd
             try:
@@ -547,6 +549,180 @@ class TestP12ProductionCUDA(unittest.TestCase):
                     os.environ.pop("YUZURI_1CAT_P12_CACHE_DIR", None)
                 else:
                     os.environ["YUZURI_1CAT_P12_CACHE_DIR"] = prev
+
+    def test_sm70_m2_m4_fp32_subnormal_and_no_hfma2_overflow(self):
+        """M=2..4 GEMV and fused gate_up_act decode weights to FP32 and accumulate in FP32."""
+        torch = self.torch
+        import ctypes
+        from yuzuri_1cat.hooks.p12_linear import _lib, pack_gpu
+
+        lib = _lib()
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.dev).cuda_stream)
+        R, C = 128, 256
+        # Case 1: tiny 2e-8 BF16 weights (< 5.96e-8 -> naive FP16 flushes to 0.0!)
+        w_tiny = torch.full((R, C), 2e-8, dtype=torch.bfloat16)
+        p_tiny = pack_gpu(w_tiny, self.dev)
+        for M in (2, 3, 4):
+            x = torch.full((M, C), 1024.0, dtype=torch.float16, device=self.dev)
+            y = torch.empty((M, R), dtype=torch.float16, device=self.dev)
+            rp = ctypes.c_void_p(p_tiny["rowptr"].data_ptr()) if p_tiny["ecol"].numel() > 0 else ctypes.c_void_p(0)
+            lib.gemv_p12_h16(
+                ctypes.c_void_p(p_tiny["sm"].data_ptr()),
+                ctypes.c_void_p(p_tiny["ex"].data_ptr()),
+                rp,
+                ctypes.c_void_p(p_tiny["ecol"].data_ptr()),
+                ctypes.c_void_p(p_tiny["ev"].data_ptr()),
+                ctypes.c_void_p(x.data_ptr()),
+                ctypes.c_void_p(y.data_ptr()),
+                M, R, C, p_tiny["lut_lo"], p_tiny["lut_hi"], stream,
+            )
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w_tiny.to(self.dev).float().t()).half()
+            self.assertTrue(torch.allclose(y.float(), ref.float(), rtol=1e-2, atol=1e-5))
+            self.assertGreater(float(y.abs().min().item()), 1e-3)
+
+        # Case 2: opposing large products (+16384 * 2, -16384 * 2) that would overflow FP16 __hfma2!
+        w_big = torch.full((R, C), 2.0, dtype=torch.bfloat16)
+        w_big[:, 4::8] = -2.0
+        w_big[:, 5::8] = -2.0
+        w_big[:, 6::8] = -2.0
+        w_big[:, 7::8] = -2.0
+        p_big = pack_gpu(w_big, self.dev)
+        x_big = torch.full((4, C), 12000.0, dtype=torch.float16, device=self.dev)
+        y_big = torch.empty((4, R), dtype=torch.float16, device=self.dev)
+        rp = ctypes.c_void_p(p_big["rowptr"].data_ptr()) if p_big["ecol"].numel() > 0 else ctypes.c_void_p(0)
+        lib.gemv_p12_h16(
+            ctypes.c_void_p(p_big["sm"].data_ptr()),
+            ctypes.c_void_p(p_big["ex"].data_ptr()),
+            rp,
+            ctypes.c_void_p(p_big["ecol"].data_ptr()),
+            ctypes.c_void_p(p_big["ev"].data_ptr()),
+            ctypes.c_void_p(x_big.data_ptr()),
+            ctypes.c_void_p(y_big.data_ptr()),
+            4, R, C, p_big["lut_lo"], p_big["lut_hi"], stream,
+        )
+        # Also verify fused gate_up_act_m (M=4, SwiGLU) does not overflow!
+        y_act = torch.empty((4, R // 2), dtype=torch.float16, device=self.dev)
+        lib.gemv_p12_h16_act_m(
+            ctypes.c_void_p(p_big["sm"].data_ptr()),
+            ctypes.c_void_p(p_big["ex"].data_ptr()),
+            rp,
+            ctypes.c_void_p(p_big["ecol"].data_ptr()),
+            ctypes.c_void_p(p_big["ev"].data_ptr()),
+            ctypes.c_void_p(x_big.data_ptr()),
+            ctypes.c_void_p(y_act.data_ptr()),
+            4, R // 2, C, p_big["lut_lo"], p_big["lut_hi"], 1, stream,
+        )
+        torch.cuda.synchronize(self.dev)
+        self.assertTrue(bool(torch.isfinite(y_big).all()))
+        self.assertTrue(torch.allclose(y_big.float(), torch.zeros_like(y_big, dtype=torch.float32), atol=1e-2))
+        self.assertTrue(bool(torch.isfinite(y_act).all()))
+
+    def test_prefill_exp_shift_preserves_subnormals_without_overflow(self):
+        """Prefill LUT exponent-shift unpack + cuBLAS FP32 alpha epilogue preserves 2e-8 weights."""
+        torch = self.torch
+        from yuzuri_1cat.hooks.p12_linear import (
+            _compute_prefill_exp_shift,
+            _ensure_custom_op,
+            _shift_lut_i64_pair,
+            pack_gpu,
+        )
+
+        _ensure_custom_op()
+        R, C, M = 64, 128, 32  # M=32 > gemv_max -> prefill unpack path
+        # Mixed normal (1.0) + tiny (2e-8, flushed to 0 by naive FP16!) weights + CSR escape
+        w = torch.full((R, C), 2e-8, dtype=torch.bfloat16)
+        w[0, :] = 1.0  # forces e_max = 127 -> shift = 14 (2^14 = 16384), unscaled row0 dot = 128*16384 = 2M > 65504!
+        p = pack_gpu(w, self.dev)
+        self.assertEqual(p["prefill_shift"], 14)
+
+        x = torch.full((M, C), 1.0, dtype=torch.float16, device=self.dev)
+        y = torch.ops.p12.linear(
+            x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+            R, p["lut_lo"], p["lut_hi"], p["prefill_shift"],
+        )
+        torch.cuda.synchronize(self.dev)
+        ref = (x.float() @ w.to(self.dev).float().t()).half()
+        self.assertTrue(bool(torch.isfinite(y).all()))
+        # Row 0: dot=128.0 exact despite unscaled 2,097,152 >> 65504!
+        self.assertAlmostEqual(float(y[0, 0].item()), 128.0, places=2)
+        # Rows 1..63: tiny 2e-8 weights preserved (naive FP16 would give 0.0!)
+        self.assertTrue(torch.allclose(y[:, 1:].float(), ref[:, 1:].float(), rtol=2e-2, atol=1e-7))
+        self.assertGreater(float(y[0, 1].item()), 2e-6)
+
+        # Verify _shift_lut_i64_pair leaves zero slots untouched
+        lo_s, hi_s = _shift_lut_i64_pair(p["lut_lo"], p["lut_hi"], 10)
+        self.assertEqual((hi_s >> 56) & 0xFF, 0)
+        self.assertEqual(_compute_prefill_exp_shift([0] * 16, torch.empty(0)), 0)
+
+    def test_small_linear_fp32_auto_promotion_heuristic(self):
+        """High-subnormal small BF16 weights (>=1%) trigger FP32 promotion; clean weights stay FP16."""
+        torch = self.torch
+        from yuzuri_1cat.hooks.p12_linear import _should_promote_small_fp32
+
+        w_clean = torch.randn((128, 256), dtype=torch.bfloat16) * 0.1
+        ok_clean, frac_clean = _should_promote_small_fp32(w_clean)
+        self.assertFalse(ok_clean)
+        self.assertLess(frac_clean, 0.01)
+
+        # Simulate linear_attn.in_proj_a with ~10% weights < 6.1e-5
+        w_sub = w_clean.clone()
+        w_sub[:13, :] = 1e-6
+        ok_sub, frac_sub = _should_promote_small_fp32(w_sub)
+        self.assertTrue(ok_sub)
+        self.assertGreaterEqual(frac_sub, 0.09)
+
+
+    def test_prefill_shift_no_splitk_inf_nan_and_m8_m12_fp32(self):
+        """Regression: prefill_shift>0 must not hit cuBLAS FP16 split-K inf/NaN, and M=8..12 must use FP32 FMA."""
+        torch = self.torch
+        from yuzuri_1cat.hooks.p12_linear import _ensure_custom_op, pack_gpu
+
+        _ensure_custom_op()
+        torch.manual_seed(0)
+        R, C = 512, 2048
+        w = (torch.randn(R, C) * 0.05).to(torch.bfloat16)
+        w[0, :8] = torch.tensor([1e-6, -1e-6, 1e-7, 1e-12, 1e-20, -1e-20, 6.1e-5, 7.5e-6], dtype=torch.bfloat16)
+        w[1, :] = (torch.randn(C) * 1e-6).to(torch.bfloat16)
+        w[2, :] = 1.0
+        p = pack_gpu(w, self.dev)
+        shift = int(p["prefill_shift"])
+        self.assertGreater(shift, 0)
+        w32 = w.float().to(self.dev)
+
+        # Force default reduced-precision reduction ON before call to verify p12_linear guards it!
+        prev_rpr = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+        try:
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+            for M, xscale in ((32, 5.0), (128, 300.0)):
+                x = (torch.randn(M, C) * xscale).to(torch.float16).to(self.dev)
+                y = torch.ops.p12.linear(
+                    x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+                    R, p["lut_lo"], p["lut_hi"], shift,
+                )
+                torch.cuda.synchronize(self.dev)
+                self.assertFalse(bool(torch.isinf(y).any()), f"inf at M={M}, xscale={xscale}")
+                self.assertFalse(bool(torch.isnan(y).any()), f"NaN at M={M}, xscale={xscale}")
+                ref = (x.float() @ w32.t()).to(torch.float16)
+                max_ref = float(ref.abs().max().item())
+                max_err = float((y.float() - ref.float()).abs().max().item())
+                self.assertLessEqual(max_err, max(1e-3, 2e-3 * max_ref), f"M={M} max_err={max_err} max_ref={max_ref}")
+                # Subnormal row 1 preserved cleanly
+                self.assertTrue(torch.allclose(y[:, 1].float(), ref[:, 1].float(), rtol=2e-2, atol=1e-5))
+        finally:
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = prev_rpr
+
+        # Verify M=8 and M=12 decode GEMV preserve subnormal row 1 with FP32 FMA
+        for M in (8, 12):
+            x = (torch.randn(M, C) * 0.5).to(torch.float16).to(self.dev)
+            y = torch.ops.p12.linear(
+                x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+                R, p["lut_lo"], p["lut_hi"], 0,
+            )
+            torch.cuda.synchronize(self.dev)
+            ref = (x.float() @ w32.t()).to(torch.float16)
+            self.assertTrue(torch.allclose(y[:, 1].float(), ref[:, 1].float(), rtol=1e-2, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

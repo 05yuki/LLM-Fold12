@@ -55,6 +55,13 @@ def _lib():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
         ]
+        if hasattr(_LIB, "unpack_h16_scaled"):
+            _LIB.unpack_h16_scaled.restype = None
+            _LIB.unpack_h16_scaled.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_float, ctypes.c_void_p,
+            ]
         if hasattr(_LIB, "gemv_p12_h16"):
             _LIB.gemv_p12_h16.restype = None
             _LIB.gemv_p12_h16.argtypes = [
@@ -222,6 +229,99 @@ def _ptr(t):
     return ctypes.c_void_p(t.data_ptr())
 
 
+_ZERO_H16_CACHE: dict = {}
+_SMALL_FP32_STATS = {"n": 0, "bytes": 0, "max_sub": 0.0}
+
+
+def _get_zero_h16(device):
+    import torch
+    z = _ZERO_H16_CACHE.get(device)
+    if z is None:
+        z = torch.zeros(1, dtype=torch.float16, device=device)
+        _ZERO_H16_CACHE[device] = z
+    return z
+
+
+def _ensure_fp32_fp16_reduction() -> None:
+    """Disable cuBLAS FP16 reduced-precision split-K reduction so exponent-shifted GEMMs never overflow."""
+    import torch
+    if getattr(torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", None) is not False:
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+
+
+def _shift_lut_i64_pair(lut_lo: int, lut_hi: int, shift: int) -> tuple[int, int]:
+    """Add +shift to every non-zero exponent byte in a packed (lut_lo, lut_hi) pair."""
+    if shift <= 0:
+        return lut_lo, lut_hi
+    u_lo = lut_lo & 0xFFFFFFFFFFFFFFFF
+    u_hi = lut_hi & 0xFFFFFFFFFFFFFFFF
+    out_lo = 0
+    out_hi = 0
+    for i in range(8):
+        b0 = (u_lo >> (i * 8)) & 0xFF
+        if b0 > 0:
+            b0 = min(254, b0 + shift)
+        out_lo |= b0 << (i * 8)
+        b1 = (u_hi >> (i * 8)) & 0xFF
+        if b1 > 0:
+            b1 = min(254, b1 + shift)
+        out_hi |= b1 << (i * 8)
+    if out_lo >= (1 << 63):
+        out_lo -= (1 << 64)
+    if out_hi >= (1 << 63):
+        out_hi -= (1 << 64)
+    return out_lo, out_hi
+
+
+def _compute_prefill_exp_shift(exp_lut_list: list[int], ev) -> int:
+    """Compute safe power-of-2 exponent boost for SM70 FP16 prefill unpack.
+
+    Only engages when Top-15 exponents actually include FP16 subnormal range
+    (0 < e < 113, i.e. |w| < 6.10e-5) so tensors already 100% inside FP16 normal
+    range keep cuBLAS alpha==1.0 peak speed, while subnormal-heavy tensors lift
+    their weights into FP16 full 10-bit normal range (max(|w|)*2^shift < 32768)
+    and undo the shift in cuBLAS FP32 epilogue via alpha = 2^(-shift).
+    """
+    import struct
+    e_max = 0
+    has_subnorm_lut = False
+    for e in exp_lut_list[:15]:
+        ei = int(e)
+        if ei > e_max:
+            e_max = ei
+        if 0 < ei < 113:
+            has_subnorm_lut = True
+    if not has_subnorm_lut:
+        return 0
+    if ev is not None and ev.numel() > 0:
+        mv = float(ev.abs().max().item())
+        if mv > 0.0:
+            u = struct.unpack("<I", struct.pack("<f", mv))[0]
+            ee = (u >> 23) & 0xFF
+            if ee > e_max:
+                e_max = ee
+    if e_max <= 0 or e_max >= 141:
+        return 0
+    return min(14, 141 - e_max)
+
+
+def _bf16_fp16_oob_frac(w_bf16) -> float:
+    """Fraction of elements in a BF16 tensor that hit FP16 subnormal/overflow (<6.1e-5 or >65504)."""
+    import torch
+    if w_bf16.dtype != torch.bfloat16 or w_bf16.numel() == 0:
+        return 0.0
+    u = w_bf16.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    nz = (u & 0x7FFF) != 0
+    e = (u >> 7) & 0xFF
+    oob = nz & ((e < 113) | (e >= 143))
+    return float(oob.sum().item()) / float(w_bf16.numel())
+
+
+def _should_promote_small_fp32(w_bf16, min_oob_frac: float = 0.01) -> tuple[bool, float]:
+    frac = _bf16_fp16_oob_frac(w_bf16)
+    return (frac >= min_oob_frac), frac
+
+
 def lut_to_i64_pair(exp_lut) -> tuple[int, int]:
     """Pack a 16-byte uint8 exponent LUT into two signed int64 scalars (lo, hi)."""
     b = bytes(int(x) & 0xFF for x in exp_lut[:16])
@@ -267,7 +367,9 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         ebits = u[rows, cols].to(torch.int16)
         ev = ebits.view(torch.bfloat16).float()
         n_esc = int(esc.sum().item())
-        lut_lo, lut_hi = lut_to_i64_pair(exp_lut.cpu().tolist())
+        exp_lut_list = exp_lut.cpu().tolist()
+        lut_lo, lut_hi = lut_to_i64_pair(exp_lut_list)
+        prefill_shift = _compute_prefill_exp_shift(exp_lut_list, ev)
         del w, u, e, nz_val, h, top15, inv, code_u8, esc, idx, rows, ebits
         return dict(
             sm=sm,
@@ -278,6 +380,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
             exp_lut=exp_lut,
             lut_lo=lut_lo,
             lut_hi=lut_hi,
+            prefill_shift=prefill_shift,
             shape=(R, C),
             n_esc=n_esc,
         )
@@ -297,7 +400,8 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
     exp_lut[:15] = top15.to(torch.uint8)
     inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
     inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
-    lut_lo, lut_hi = lut_to_i64_pair(exp_lut.cpu().tolist())
+    exp_lut_list = exp_lut.cpu().tolist()
+    lut_lo, lut_hi = lut_to_i64_pair(exp_lut_list)
 
     # Pass 2: pack sm/ex directly into final GPU tensors + collect CSR escapes per chunk
     sm = torch.empty((R, C), dtype=torch.uint8, device=dev)
@@ -332,6 +436,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
     rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
     ecol = torch.cat(ecol_parts, dim=0) if ecol_parts else torch.empty(0, dtype=torch.int32, device=dev)
     ev = torch.cat(ev_parts, dim=0) if ev_parts else torch.empty(0, dtype=torch.float32, device=dev)
+    prefill_shift = _compute_prefill_exp_shift(exp_lut_list, ev)
     del h, top15, inv, row_counts, ecol_parts, ev_parts
     return dict(
         sm=sm,
@@ -342,6 +447,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         exp_lut=exp_lut,
         lut_lo=lut_lo,
         lut_hi=lut_hi,
+        prefill_shift=prefill_shift,
         shape=(R, C),
         n_esc=n_esc,
     )
@@ -377,6 +483,7 @@ def _ensure_custom_op():
         rows: int,
         lut_lo: int,
         lut_hi: int,
+        prefill_shift: int = 0,
     ) -> torch.Tensor:
         R, C = rows, x.shape[-1]
         lib = _lib()
@@ -458,14 +565,27 @@ def _ensure_custom_op():
                         max(_SCRATCH["need"], R * C), dtype=torch.float16, device=x.device
                     )
                 buf = _SCRATCH["buf"].view(torch.float16)
-                lib.unpack_h16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, lut_lo, lut_hi, stream
-                )
-                out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
+                if prefill_shift > 0 and hasattr(lib, "unpack_h16_scaled"):
+                    _ensure_fp32_fp16_reduction()
+                    lo_sh, hi_sh = _shift_lut_i64_pair(lut_lo, lut_hi, prefill_shift)
+                    lib.unpack_h16_scaled(
+                        _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
+                        R, C, lo_sh, hi_sh, float(1 << prefill_shift), stream,
+                    )
+                    z = _get_zero_h16(x.device).expand(M, R)
+                    out = torch.addmm(
+                        z, x2.to(torch.float16), buf[: R * C].view(R, C).t(),
+                        beta=0.0, alpha=float(2.0 ** (-prefill_shift)),
+                    ).to(x.dtype)
+                else:
+                    lib.unpack_h16(
+                        _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, lut_lo, lut_hi, stream
+                    )
+                    out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
         return out.reshape(*x.shape[:-1], R)
 
     @p12_linear.register_fake
-    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi):
+    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift=0):
         return x.new_empty((*x.shape[:-1], rows))
 
     @torch.library.custom_op("p12::gate_up_act", mutates_args=())
@@ -480,6 +600,7 @@ def _ensure_custom_op():
         lut_lo: int,
         lut_hi: int,
         act_type: int,
+        prefill_shift: int = 0,
     ) -> torch.Tensor:
         half_rows = rows // 2
         C = x.shape[-1]
@@ -526,7 +647,7 @@ def _ensure_custom_op():
                     _ptr(xh), _ptr(out), half_rows, C, lut_lo, lut_hi, act_type, stream,
                 )
             return out.reshape(*x.shape[:-1], half_rows)
-        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi)
+        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift)
         g, u = gu.chunk(2, dim=-1)
         if act_type == 0:
             out = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(g.dtype)
@@ -535,7 +656,7 @@ def _ensure_custom_op():
         return out.reshape(*x.shape[:-1], half_rows)
 
     @p12_gate_up_act.register_fake
-    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, act_type):
+    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, act_type, prefill_shift=0):
         return x.new_empty((*x.shape[:-1], rows // 2))
 
     @torch.library.custom_op("p12::gemma4_post_add_pre_norm", mutates_args=())
@@ -732,6 +853,7 @@ def _pack(layer) -> None:
     layer._p12_rows = p["shape"][0]
     layer._p12_lut_lo = p["lut_lo"]
     layer._p12_lut_hi = p["lut_hi"]
+    layer._p12_prefill_shift = int(p.get("prefill_shift", 0))
     nbytes = (
         p["sm"].numel()
         + p["ex"].numel()
@@ -805,6 +927,70 @@ def _hook(m) -> None:
                         _f = _f.f_back
                 except Exception:
                     pass
+            _fp32_small_on = os.environ.get("YUZURI_1CAT_P12_FP32_SMALL", "1") != "0"
+            _small_max_elems = int(os.environ.get("YUZURI_1CAT_P12_FP32_SMALL_MAX", str(1 << 20)))
+            if (
+                _fp32_small_on
+                and not _skip_draft
+                and "conv1d" not in _prefix
+                and params_dtype == torch.float16
+                and 4096 <= rows * cols < min_weights
+                and rows * cols <= _small_max_elems
+                and "weight_loader" in extra
+            ):
+                ret = orig(
+                    self,
+                    layer,
+                    input_size_per_partition,
+                    output_partition_sizes,
+                    input_size,
+                    output_size,
+                    params_dtype,
+                    **extra,
+                )
+                w_param = getattr(layer, "weight", None)
+                orig_wl = getattr(w_param, "weight_loader", None) if w_param is not None else None
+                if (
+                    w_param is not None
+                    and orig_wl is not None
+                    and w_param.ndim == 2
+                    and w_param.dtype == torch.float16
+                ):
+                    st_s = dict(
+                        done=False,
+                        saw_bf16=False,
+                        non_bf16=False,
+                        shadow=None,
+                    )
+
+                    def wl_small(param, *a, **k):
+                        lw = a[0] if a else k.get("loaded_weight")
+                        orig_wl(param, *a, **k)
+                        if lw is None or lw.dtype != torch.bfloat16:
+                            st_s["non_bf16"] = True
+                            st_s["shadow"] = None
+                            return
+                        if st_s["non_bf16"]:
+                            return
+                        st_s["saw_bf16"] = True
+                        if st_s["shadow"] is None:
+                            sh = torch.Tensor._make_subclass(
+                                type(param),
+                                torch.empty(param.shape, dtype=torch.bfloat16, device="cpu"),
+                                False,
+                            )
+                            sh.__dict__.update(param.__dict__)
+                            st_s["shadow"] = sh
+                        try:
+                            orig_wl(st_s["shadow"], *a, **k)
+                        except Exception:
+                            st_s["non_bf16"] = True
+                            st_s["shadow"] = None
+
+                    w_param.weight_loader = wl_small
+                    layer._p12_small_state = st_s
+                return ret
+
             if _skip_draft or rows * cols < min_weights or cols % 4 or params_dtype not in (torch.float16, torch.bfloat16):
                 return orig(
                     self,
@@ -863,6 +1049,33 @@ def _hook(m) -> None:
 
     def _make_after(orig):
         def process_weights_after_loading(self, layer):
+            st_s = getattr(layer, "_p12_small_state", None)
+            if st_s is not None and not st_s["done"]:
+                sh = st_s.pop("shadow", None)
+                st_s["done"] = True
+                if sh is not None and st_s["saw_bf16"] and not st_s["non_bf16"] and sh.ndim == 2:
+                    promote, frac = _should_promote_small_fp32(sh)
+                    if promote:
+                        dev_s = layer.weight.device
+                        layer.register_buffer(
+                            "_p12_w_fp32",
+                            sh.to(device=dev_s, dtype=torch.float32),
+                            persistent=False,
+                        )
+                        _SMALL_FP32_STATS["n"] += 1
+                        _SMALL_FP32_STATS["bytes"] += int(sh.numel()) * 4
+                        if frac > _SMALL_FP32_STATS["max_sub"]:
+                            _SMALL_FP32_STATS["max_sub"] = frac
+                        if dev_s.index in (None, 0):
+                            _pfx = str(getattr(layer, "prefix", "") or "small_linear")
+                            print(
+                                f"[yuzuri-1cat:p12_linear] promoted {_pfx} {tuple(sh.shape)} to FP32 "
+                                f"(fp16_oob={100.0 * frac:.2f}%, total={_SMALL_FP32_STATS['n']} / "
+                                f"{_SMALL_FP32_STATS['bytes'] / (1 << 20):.2f} MiB)",
+                                flush=True,
+                            )
+                del sh
+                return orig(self, layer)
             st = getattr(layer, "_p12_state", None)
             if st is None:
                 return orig(self, layer)
@@ -878,6 +1091,13 @@ def _hook(m) -> None:
 
     def _make_apply(orig):
         def apply(self, layer, x, bias=None):
+            w_f32 = getattr(layer, "_p12_w_fp32", None)
+            if w_f32 is not None:
+                return torch.nn.functional.linear(
+                    x.float(),
+                    w_f32,
+                    bias.float() if bias is not None else None,
+                ).to(x.dtype)
             if hasattr(layer, "_p12_lut_lo"):
                 out = torch.ops.p12.linear(
                     x,
@@ -889,6 +1109,7 @@ def _hook(m) -> None:
                     layer._p12_rows,
                     layer._p12_lut_lo,
                     layer._p12_lut_hi,
+                    getattr(layer, "_p12_prefill_shift", 0),
                 )
                 return out if bias is None else out + bias
             return orig(self, layer, x, bias)
@@ -932,6 +1153,7 @@ def _hook_gemma4_mlp(m) -> None:
                     gup._p12_lut_lo,
                     gup._p12_lut_hi,
                     0,
+                    getattr(gup, "_p12_prefill_shift", 0),
                 )
                 x, _ = self.down_proj(x)
                 return x
@@ -1054,6 +1276,7 @@ def _pack_lm_head(layer) -> bool:
     layer._p12_cols = int(p["shape"][1])
     layer._p12_lut_lo = p["lut_lo"]
     layer._p12_lut_hi = p["lut_hi"]
+    layer._p12_prefill_shift = int(p.get("prefill_shift", 0))
     nbytes = (
         p["sm"].numel()
         + p["ex"].numel()
@@ -1083,7 +1306,7 @@ def _pack_lm_head(layer) -> bool:
     return True
 
 
-def _unpack_lm_head_temp(layer, dtype, dev):
+def _unpack_lm_head_temp(layer, dtype, dev, prefill_shift: int = 0):
     """Temporarily unpack a p12-packed lm_head into a transient FP16/BF16 GPU tensor."""
     import torch
 
@@ -1101,11 +1324,19 @@ def _unpack_lm_head_temp(layer, dtype, dev):
         )
         return buf
     buf = torch.empty((rows, cols), dtype=torch.float16, device=dev)
-    lib.unpack_h16(
-        _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
-        _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
-        rows, cols, layer._p12_lut_lo, layer._p12_lut_hi, stream,
-    )
+    if prefill_shift > 0 and hasattr(lib, "unpack_h16_scaled"):
+        lo_sh, hi_sh = _shift_lut_i64_pair(layer._p12_lut_lo, layer._p12_lut_hi, prefill_shift)
+        lib.unpack_h16_scaled(
+            _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
+            _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
+            rows, cols, lo_sh, hi_sh, float(1 << prefill_shift), stream,
+        )
+    else:
+        lib.unpack_h16(
+            _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
+            _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
+            rows, cols, layer._p12_lut_lo, layer._p12_lut_hi, stream,
+        )
     return buf
 
 
@@ -1224,9 +1455,18 @@ def _hook_lm_head(m) -> None:
                     use_bf16 = x2.dtype == torch.bfloat16
                     comp_dtype = torch.bfloat16 if use_bf16 else torch.float16
                     xc = x2 if x2.dtype == comp_dtype else x2.to(comp_dtype)
-                    tmp_w = _unpack_lm_head_temp(layer, comp_dtype, x.device)
+                    lm_shift = 0 if use_bf16 else int(getattr(layer, "_p12_prefill_shift", 0))
+                    tmp_w = _unpack_lm_head_temp(layer, comp_dtype, x.device, lm_shift)
                     try:
-                        out = torch.mm(xc, tmp_w.t())
+                        if lm_shift > 0 and hasattr(_lib(), "unpack_h16_scaled"):
+                            _ensure_fp32_fp16_reduction()
+                            z = _get_zero_h16(x.device).expand(M, rows)
+                            out = torch.addmm(
+                                z, xc, tmp_w.t(),
+                                beta=0.0, alpha=float(2.0 ** (-lm_shift)),
+                            )
+                        else:
+                            out = torch.mm(xc, tmp_w.t())
                     finally:
                         del tmp_w
                     if out.dtype != x.dtype:
@@ -1393,6 +1633,7 @@ def _make_swiglu_mlp_hook(cls_name: str):
                         gup._p12_lut_lo,
                         gup._p12_lut_hi,
                         1,
+                        getattr(gup, "_p12_prefill_shift", 0),
                     )
                     x, _ = self.down_proj(x)
                     return x

@@ -69,9 +69,14 @@ def _use_pinned_overflow(total_overflow_bytes: int) -> bool:
     return total_overflow_bytes <= (2 << 30)
 
 
+def _is_cuda_capturing() -> bool:
+    import torch
+    return bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+
+
 def _alloc_cpu_overflow(cpu_size: int, pinned: bool):
     import torch
-    if pinned:
+    if pinned and torch.cuda.is_available():
         return torch.zeros(cpu_size, dtype=torch.int8, device="cpu", pin_memory=True)
     return torch.empty(cpu_size, dtype=torch.int8, device="cpu")
 
@@ -1024,7 +1029,7 @@ def _hook_triton_attn(m) -> None:
             if (
                 not _STATE["step_has_overflow"]
                 or cpu_kv is None
-                or torch.cuda.is_current_stream_capturing()
+                or _is_cuda_capturing()
             ):
                 return orig(self, layer, key, value, kv_cache, slot_mapping)
 
@@ -1085,7 +1090,7 @@ def _hook_triton_attn(m) -> None:
                 or cpu_kv is None
                 or attn_metadata is None
                 or output is None
-                or torch.cuda.is_current_stream_capturing()
+                or _is_cuda_capturing()
             ):
                 return orig(
                     self,
@@ -1548,7 +1553,7 @@ def _hook_attn_utils_v2(m) -> None:
             n_gpu = _STATE["n_gpu"]
             has_overflow = False
             layer_ng = _STATE.get("layer_n_gpu") or {}
-            if n_gpu > 0 and isinstance(meta, dict) and not torch.cuda.is_current_stream_capturing():
+            if n_gpu > 0 and isinstance(meta, dict) and not _is_cuda_capturing():
                 if _STATE.get("mr_ovf_checked"):
                     has_overflow = bool(_STATE["step_has_overflow"])
                 else:
@@ -1576,7 +1581,7 @@ def _hook_attn_utils_v2(m) -> None:
                     flush=True,
                 )
                 _STATE["logged_overflow"] = True
-            if isinstance(meta, dict) and not torch.cuda.is_current_stream_capturing():
+            if isinstance(meta, dict) and not _is_cuda_capturing():
                 _STATE["last_attn_metadata"] = meta
             return meta
 
@@ -1669,7 +1674,7 @@ def _hook_flash_v100(m) -> None:
                 or cpu_kv is None
                 or attn_metadata is None
                 or output is None
-                or torch.cuda.is_current_stream_capturing()
+                or _is_cuda_capturing()
             ):
                 return orig(
                     self,
@@ -2918,7 +2923,7 @@ def _hook_qwen4_qsa(m) -> None:
         if (
             cpu_kv is None
             or getattr(self, "host_kv_enabled", False)
-            or torch.cuda.is_current_stream_capturing()
+            or _is_cuda_capturing()
         ):
             return orig_run_qsa(
                 self, hidden_states, positions, query, key, value, output, output_gate=output_gate
@@ -3625,7 +3630,7 @@ def _hook_qwen4_qsa(m) -> None:
 
         def _do_kv_cache_update_ovf(self, layer, key, value, kv_cache, slot_mapping):
             cpu_kv = getattr(kv_cache, "_yuzuri_cpu_overflow", None)
-            if cpu_kv is None or torch.cuda.is_current_stream_capturing():
+            if cpu_kv is None or _is_cuda_capturing():
                 return orig_store(self, layer, key, value, kv_cache, slot_mapping)
             n_tok = min(int(key.shape[0]), int(slot_mapping.shape[0]))
             if n_tok <= 0:
