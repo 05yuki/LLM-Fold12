@@ -586,14 +586,16 @@ if __name__ == "__main__":
 
 class TestQsaSpanHotCacheFused(unittest.TestCase):
     def test_qsa_span_decode_step_fused_bit_exact(self):
-        import numpy as np
         import torch
         from yuzuri_1cat.hooks.cpu_overflow_kv import _QsaSpanHotCache, _load_qsa_span_lib
 
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
+        import numpy as np
         lib = _load_qsa_span_lib()
-        assert lib is not None and hasattr(lib, "p12_qsa_decode_step_bt")
+        if lib is None:
+            self.skipTest("libp12_kv.so not built")
+        assert hasattr(lib, "p12_qsa_decode_step_bt")
 
         dev = torch.device("cuda:0")
         page_size = 32
@@ -711,7 +713,8 @@ class TestQsaSpanHotCacheFused(unittest.TestCase):
         )
 
         lib = _load_qsa_span_lib()
-        self.assertIsNotNone(lib)
+        if lib is None:
+            self.skipTest("libp12_kv.so not built")
         self.assertTrue(hasattr(lib, "p12_shm_mmap_aligned"))
         self.assertTrue(hasattr(lib, "p12_shm_munmap"))
 

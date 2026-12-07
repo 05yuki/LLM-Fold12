@@ -2655,7 +2655,11 @@ def _hook_qwen4_qsa(m) -> None:
 
     import copy
     import torch
-    from vllm.forward_context import get_forward_context
+    try:
+        from vllm.forward_context import get_forward_context
+    except ImportError:
+        def get_forward_context():  # type: ignore[misc]
+            raise RuntimeError("vllm.forward_context is unavailable")
 
     max_stage_bytes = int(os.environ.get("YUZURI_1CAT_QSA_STAGE_MIB", "200")) << 20
     _PIN_STAGE_CACHE: dict = {}
