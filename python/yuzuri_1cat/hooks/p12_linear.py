@@ -346,8 +346,11 @@ def _lut_h16_windows(lut_lo: int, lut_hi: int) -> tuple[tuple[int, int, int], ..
             out_lo -= (1 << 64)
         if out_hi >= (1 << 63):
             out_hi -= (1 << 64)
-        windows.append((out_lo, out_hi, s))
-    return tuple(windows)
+        windows.append((out_lo, out_hi, s, w_max))
+    # Put the main normal-magnitude window first (smallest |shift|, then highest w_max)
+    # so CSR escapes use its small esc_scale instead of a tiny subnormal outlier shift.
+    windows.sort(key=lambda w: (abs(w[2]), -w[3]))
+    return tuple((lo_w, hi_w, sh_w) for lo_w, hi_w, sh_w, _ in windows)
 
 
 def _compute_prefill_exp_shift(exp_lut_list: list[int], ev=None) -> int:
@@ -713,9 +716,14 @@ def _ensure_custom_op():
                                 _ptr(sm), _ptr(ex), ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_void_p(0),
                                 _ptr(buf), R, C, w_lo, w_hi, stream,
                             )
-                        part = torch.mm(xh, w_view).float()
                         if w_sh != 0:
-                            part.mul_(float(2.0 ** (-w_sh)))
+                            z = _get_zero_h16(x.device).expand(M, R)
+                            part = torch.addmm(
+                                z, xh, w_view,
+                                beta=0.0, alpha=float(2.0 ** (-w_sh)),
+                            ).float()
+                        else:
+                            part = torch.mm(xh, w_view).float()
                         y_acc.add_(part)
                     out_h = y_acc.to(torch.float16)
                 eff_oob_shift = eff_shift if len(wins) == 1 else wins[0][2]
@@ -1650,9 +1658,14 @@ def _hook_lm_head(m) -> None:
                                         ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_void_p(0),
                                         _ptr(tmp_w), rows, cols, w_lo, w_hi, stream,
                                     )
-                                part = torch.mm(xc, tmp_w.t()).float()
                                 if w_sh != 0:
-                                    part.mul_(float(2.0 ** (-w_sh)))
+                                    z = _get_zero_h16(x.device).expand(M, rows)
+                                    part = torch.addmm(
+                                        z, xc, tmp_w.t(),
+                                        beta=0.0, alpha=float(2.0 ** (-w_sh)),
+                                    ).float()
+                                else:
+                                    part = torch.mm(xc, tmp_w.t()).float()
                                 y_acc.add_(part)
                         finally:
                             del tmp_w

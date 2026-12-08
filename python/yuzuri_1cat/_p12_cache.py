@@ -161,13 +161,16 @@ _REGISTERED_SLABS: list = []
 
 
 def pin_exact_host_slab(slab) -> bool:
-    """Pin a contiguous CPU uint8 slab via cudaHostRegister (zero power-of-2 waste)."""
+    """Pin any contiguous CPU tensor in-place via cudaHostRegister (zero copy, zero power-of-2 waste)."""
     import torch
-    if slab.numel() == 0 or not torch.cuda.is_available():
+    if slab is None or slab.numel() == 0 or not torch.cuda.is_available():
         return False
+    if not slab.is_contiguous():
+        return False
+    nbytes = int(slab.numel() * slab.element_size())
     try:
         cudart = torch.cuda.cudart()
-        rc = cudart.cudaHostRegister(int(slab.data_ptr()), int(slab.numel()), 2)  # cudaHostRegisterMapped
+        rc = cudart.cudaHostRegister(int(slab.data_ptr()), nbytes, 2)  # cudaHostRegisterMapped
         if int(rc) == 0:
             _REGISTERED_SLABS.append(slab)
             return True

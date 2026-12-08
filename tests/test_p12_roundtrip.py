@@ -799,5 +799,23 @@ class TestP12ProductionCUDA(unittest.TestCase):
         self.assertTrue(bool(torch.isfinite(y_gu).all()))
         self.assertTrue(torch.allclose(y_gu.float(), ref_gu.to(torch.float16).float(), rtol=5e-3, atol=5e-2))
 
+        # (e) Bimodal exp=4 outlier + normal [110..123] + exp=19 escape (Qwen3.5 in_proj_qkv pattern):
+        # main window must be ordered first and multi-window matmul must unscale in FP32 epilogue
+        # so shifted escapes near FP16 max never overflow intermediate FP16 output to Inf.
+        w_qkv = (torch.randn(R, C) * 0.05).to(torch.bfloat16)
+        w_qkv[: R // 4, :] = torch.full((R // 4, C), ((4 << 7) | 0x20), dtype=torch.int16).view(torch.bfloat16)
+        w_qkv[0, :64] = torch.full((64,), ((19 << 7) | 0x70), dtype=torch.int16).view(torch.bfloat16)
+        p_qkv = pack_gpu(w_qkv, self.dev)
+        self.assertLess(abs(p_qkv["prefill_shift"]), 32)
+        x_qkv = torch.randn(M, C, dtype=torch.float16, device=self.dev) * 0.5
+        y_qkv = torch.ops.p12.linear(
+            x_qkv, p_qkv["sm"], p_qkv["ex"], p_qkv["rowptr"], p_qkv["ecol"], p_qkv["ev"],
+            R, p_qkv["lut_lo"], p_qkv["lut_hi"], p_qkv["prefill_shift"], p_qkv["oob_rows"],
+        )
+        torch.cuda.synchronize(self.dev)
+        ref_qkv = (x_qkv.float() @ w_qkv.to(self.dev).float().t()).to(torch.float16)
+        self.assertTrue(bool(torch.isfinite(y_qkv).all()))
+        self.assertTrue(torch.allclose(y_qkv.float(), ref_qkv.float(), rtol=5e-3, atol=5e-3))
+
 if __name__ == "__main__":
     unittest.main()

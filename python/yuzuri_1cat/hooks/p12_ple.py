@@ -440,50 +440,20 @@ class P12PackedEmbeddingTable:
                 nnz_l.append(0); rows_l.append(0)
             else:
                 if not sh.sm.is_cuda and not sh.sm.is_pinned():
-                    # Cold (uncached) shards: pack into one exact-size pinned slab to avoid
-                    # CachingHostAllocator power-of-2 rounding across shards.
+                    # Cold (uncached) shards: register existing shard buffers in-place via
+                    # cudaHostRegister (zero 2x host-RAM peak copy, zero power-of-2 waste).
                     from yuzuri_1cat import _p12_cache
-                    need_idxs = [
-                        j for j, s in enumerate(self.shards)
-                        if s is not None and not s.sm.is_cuda and not s.sm.is_pinned()
-                    ]
                     fields = ("sm", "ex", "esc_bitmap", "esc_row", "esc_col", "esc_val")
-                    align = 256
-                    off = 0
-                    plan = []
-                    for j in need_idxs:
-                        sj = self.shards[j]
-                        for fn in fields:
-                            t = getattr(sj, fn)
-                            if t.numel() > 0:
-                                nb = t.numel() * t.element_size()
-                                plan.append((j, fn, t, off, nb))
-                                off = (off + nb + align - 1) & ~(align - 1)
-                    if off > 0:
-                        slab = torch.empty(off, dtype=torch.uint8, device="cpu")
-                        views: dict[tuple[int, str], torch.Tensor] = {}
-                        for j, fn, t, o, nb in plan:
-                            v = slab[o : o + nb].view(t.dtype).view(t.shape)
-                            v.copy_(t)
-                            views[(j, fn)] = v
-                        if _p12_cache.pin_exact_host_slab(slab):
-                            for j in need_idxs:
-                                sj = self.shards[j]
-                                self.shards[j] = P12EmbeddingShard(
-                                    rows=sj.rows,
-                                    dim=sj.dim,
-                                    sm=views.get((j, "sm"), sj.sm),
-                                    ex=views.get((j, "ex"), sj.ex),
-                                    exp_lut=sj.exp_lut.cpu().contiguous(),
-                                    esc_bitmap=views.get((j, "esc_bitmap"), sj.esc_bitmap),
-                                    esc_row=views.get((j, "esc_row"), sj.esc_row),
-                                    esc_col=views.get((j, "esc_col"), sj.esc_col),
-                                    esc_val=views.get((j, "esc_val"), sj.esc_val),
-                                )
-                            sh = self.shards[i]
-                        else:
-                            sh = sh.pin_memory()
-                            self.shards[i] = sh
+                    all_ok = True
+                    for fn in fields:
+                        t = getattr(sh, fn)
+                        if t is not None and t.numel() > 0 and not t.is_pinned():
+                            if not _p12_cache.pin_exact_host_slab(t):
+                                all_ok = False
+                                break
+                    if not all_ok:
+                        sh = sh.pin_memory()
+                        self.shards[i] = sh
                 sm_l.append(_dptr(sh.sm))
                 ex_l.append(_dptr(sh.ex))
                 lut_bytes = bytes(sh.exp_lut.cpu().tolist())
