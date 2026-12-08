@@ -318,8 +318,11 @@ class P12PackedEmbeddingTable:
         shard_size: int | None = None,
         tp_start: int = 0,
         tp_end: int | None = None,
-        output_dtype: torch.dtype = torch.bfloat16,
+        output_dtype: "torch.dtype | None" = None,
     ) -> None:
+        if output_dtype is None:
+            import torch
+            output_dtype = torch.bfloat16
         self.num_embeddings = int(num_embeddings)
         self.embedding_dim = int(embedding_dim)
         self.num_shards = int(num_shards)

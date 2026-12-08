@@ -1,4 +1,4 @@
-"""wrap(), rewrite(), define(), check(), put(): attach to 1Cat-vLLM functions and methods
+"""wrap(), define(), check(), put(): attach to 1Cat-vLLM functions and methods
 only after verifying the seam matches what the hook was written against.
 """
 import functools
@@ -237,81 +237,3 @@ def define(module, source: str, label: str) -> None:
         return
     for n, v in _compile_into(dict(vars(module)), source, label).items():
         put(module, n, v)
-
-
-def _spaced(old: str):
-    """Match `old` across arbitrary whitespace/line-wrapping changes."""
-    words = old.split()
-    head = r"[ \t]*" if old[:1].isspace() else ""
-    tail = r"[ \t]*\n" if old.endswith("\n") else ""
-    return re.compile(head + r"\s+".join(re.escape(w) for w in words) + tail)
-
-
-def rewrite(owner, attr: str, edits: list, adds: tuple = ()) -> None:
-    """Recompile owner.attr from its source with exact (old, new) edits applied."""
-    import __future__
-    import textwrap
-
-    _tried()
-    where = _where(owner)
-    raw = inspect.getattr_static(owner, attr, None)
-    if raw is None:
-        raise SeamError(f"yuzuri-1cat: {where} has no {attr}: this 1Cat-vLLM is not the one the hook was written for")
-    kind = type(raw) if isinstance(raw, (staticmethod, classmethod)) else None
-    fn = raw.__func__ if kind else raw
-    fn = getattr(fn, "fn", fn)  # Triton JITFunction keeps its Python function on .fn
-    jit = fn is not (raw.__func__ if kind else raw)
-    fn = inspect.unwrap(fn)
-    try:
-        src = textwrap.dedent(inspect.getsource(fn))
-    except (OSError, TypeError):
-        raise SeamError(f"yuzuri-1cat: the source of {where}.{attr} cannot be read: the hook changes a line inside it")
-    if getattr(fn, "__closure__", None) and any(n != "__class__" for n in fn.__code__.co_freevars):
-        raise SeamError(
-            f"yuzuri-1cat: {where}.{attr} closes over {list(fn.__code__.co_freevars)}: it cannot be compiled again"
-        )
-    have = [t for t in adds if t in src]
-    if have:
-        _carried(f"{where}.{attr}", have)
-        return
-    for old, new in edits:
-        if src.count(old) == 1:
-            src = src.replace(old, new)
-            continue
-        found = _spaced(old).findall(src) if src.count(old) == 0 else []
-        if len(found) != 1:
-            raise SeamError(
-                f"yuzuri-1cat: {where}.{attr} has {src.count(old)} of {old!r}, the hook was written for one: "
-                f"this 1Cat-vLLM changed the line the hook rewrites"
-            )
-        print(
-            f"[yuzuri-1cat] {where}.{attr}: a line the hook rewrites is spaced differently in this 1Cat-vLLM, "
-            f"matched by its words",
-            flush=True,
-        )
-        src = src.replace(found[0], new)
-    flags = fn.__code__.co_flags & __future__.annotations.compiler_flag
-    if inspect.isclass(owner):
-        body = "def __yuzuri_method(__class__):\n" + textwrap.indent(src, "    ") + f"\n    return {fn.__name__}\n"
-        made = _compile_into(fn.__globals__, body, f"{where}.{attr}", flags)["__yuzuri_method"](owner)
-        if isinstance(made, (staticmethod, classmethod)):
-            made = made.__func__
-        made.__qualname__ = fn.__qualname__
-    elif not jit and inspect.getattr_static(owner, attr) is not fn:
-        lines = src.splitlines(True)
-        body = "".join(lines[next(i for i, l in enumerate(lines) if l.startswith(("def ", "async def "))):])
-        made = _compile_into(fn.__globals__, body, f"{where}.{attr}", flags)[fn.__name__]
-        if (
-            made.__code__.co_freevars
-            or made.__defaults__ != fn.__defaults__
-            or made.__kwdefaults__ != fn.__kwdefaults__
-        ):
-            raise SeamError(
-                f"yuzuri-1cat: {where}.{attr} cannot take a new body in place "
-                f"(its defaults or free variables would change)"
-            )
-        put(fn, "__code__", made.__code__)
-        return
-    else:
-        made = _compile_into(fn.__globals__, src, f"{where}.{attr}", flags)[fn.__name__]
-    put(owner, attr, kind(made) if kind else made)

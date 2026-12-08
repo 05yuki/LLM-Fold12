@@ -50,4 +50,5 @@ jobs:
             for src in csrc/p12_v2.cu csrc/p12_moe.cu csrc/p12_kv.cu csrc/sm70_fp8_decode.cu; do
               nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC "$src" -o "/tmp/$(basename "$src" .cu)_${arch}.so"
             done
+            nvcc -O3 -arch="${arch}" --shared -Xcompiler "-fPIC -fopenmp" csrc/p12_ple.cu -o "/tmp/p12_ple_${arch}.so"
           done

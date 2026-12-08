@@ -60,8 +60,9 @@ def run_server(url: str, model: str, out_json: str | None) -> None:
     toks = lp["tokens"][1:-1]
     lps = lp["token_logprobs"][1:-1]
     start = _find_asst_start(toks)
-    all_nll = -sum(lps) / len(lps)
-    asst_lps = lps[start:]
+    valid_all = [v for v in lps if v is not None]
+    all_nll = -sum(valid_all) / len(valid_all)
+    asst_lps = [v for v in lps[start:] if v is not None]
     asst_nll = -sum(asst_lps) / len(asst_lps)
     print(f"CHAT all : n={len(lps):3d}  nll={all_nll:.6f}  ppl={math.exp(all_nll):.4f}")
     print(f"CHAT asst: n={len(asst_lps):3d}  nll={asst_nll:.6f}  ppl={math.exp(asst_nll):.4f}")

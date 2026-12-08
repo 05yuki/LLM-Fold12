@@ -20,22 +20,29 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 FORMAT_VERSION = 1
 _MIN_FREE_MARGIN_BYTES = 4 << 30  # Keep at least 4 GiB free after writing.
 
-_DTYPE_NAME = {
-    torch.uint8: "uint8",
-    torch.int8: "int8",
-    torch.int16: "int16",
-    torch.uint16: "uint16",
-    torch.int32: "int32",
-    torch.int64: "int64",
-    torch.float16: "float16",
-    torch.bfloat16: "bfloat16",
-    torch.float32: "float32",
-}
+_DTYPE_NAME = (
+    {
+        torch.uint8: "uint8",
+        torch.int8: "int8",
+        torch.int16: "int16",
+        torch.uint16: "uint16",
+        torch.int32: "int32",
+        torch.int64: "int64",
+        torch.float16: "float16",
+        torch.bfloat16: "bfloat16",
+        torch.float32: "float32",
+    }
+    if torch is not None
+    else {}
+)
 _NAME_DTYPE = {v: k for k, v in _DTYPE_NAME.items()}
 
 

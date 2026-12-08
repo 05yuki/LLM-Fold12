@@ -1003,12 +1003,6 @@ def _pack(layer) -> None:
     w = layer.weight.data
     dev = st["dev"]
     p = pack_gpu(w, dev)
-    for k in ("sm", "ex", "rowptr", "ecol", "ev", "oob_rows"):
-        layer.register_buffer("p12_" + k, p[k], persistent=False)
-    layer._p12_rows = p["shape"][0]
-    layer._p12_lut_lo = p["lut_lo"]
-    layer._p12_lut_hi = p["lut_hi"]
-    layer._p12_prefill_shift = int(p.get("prefill_shift", 0))
     nbytes = (
         p["sm"].numel()
         + p["ex"].numel()
@@ -1016,6 +1010,29 @@ def _pack(layer) -> None:
         + p["ecol"].numel() * 4
         + p["ev"].numel() * 4
     )
+    raw_bytes = w.numel() * 2
+    max_esc_rate = float(os.environ.get("YUZURI_1CAT_P12_MAX_ESC_RATE", "0.05"))
+    esc_rate = (p["n_esc"] / w.numel()) if w.numel() > 0 else 0.0
+    if nbytes >= raw_bytes or esc_rate > max_esc_rate:
+        if dev.index in (None, 0):
+            _pfx = str(getattr(layer, "prefix", "") or "linear")
+            print(
+                f"[yuzuri-1cat:p12_linear] skipping p12 for {_pfx} {tuple(w.shape)}: "
+                f"esc_rate={100.0 * esc_rate:.2f}% (packed={nbytes}B >= raw={raw_bytes}B or >{100.0 * max_esc_rate:.1f}%)",
+                flush=True,
+            )
+        del p
+        layer.weight = torch.nn.Parameter(
+            w.to(device=dev, dtype=st["params_dtype"]), requires_grad=False
+        )
+        st["done"] = True
+        return
+    for k in ("sm", "ex", "rowptr", "ecol", "ev", "oob_rows"):
+        layer.register_buffer("p12_" + k, p[k], persistent=False)
+    layer._p12_rows = p["shape"][0]
+    layer._p12_lut_lo = p["lut_lo"]
+    layer._p12_lut_hi = p["lut_hi"]
+    layer._p12_prefill_shift = int(p.get("prefill_shift", 0))
     _TOT["n"] += 1
     _TOT["packed"] += nbytes
     _TOT["fp16"] += w.numel() * 2

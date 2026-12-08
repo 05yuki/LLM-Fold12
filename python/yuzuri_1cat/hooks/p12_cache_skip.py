@@ -1,6 +1,9 @@
 """Skip reading safetensors weights that are already present in YUZURI_1CAT_P12_CACHE_DIR."""
 import os
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 from yuzuri_1cat import _features, _finder, _p12_cache
 
 HOOK = "p12_cache_skip"

@@ -69,15 +69,21 @@ PY
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
 export YUZURI_1CAT=1
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
+MTP="${MTP:-0}"
+if [[ "$MTP" -gt 0 && -z "${MTP_MODEL:-}" && -f "${MODEL%/}-assistant/config.json" ]]; then
+  MTP_MODEL="${MODEL%/}-assistant"
+  echo "[LLM-Fold12] Auto-detected sibling assistant checkpoint: $MTP_MODEL"
+fi
 AUTO_PLAN="${AUTO_PLAN:-1}"
 _P_CGMODE=""
 _P_CGSIZES=""
 _P_MEM_MAX=""
 _P_MEM_MIN=""
 if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
-  _VIS_FLAG=""
-  if [[ "${TEXT_ONLY:-1}" == "0" ]]; then _VIS_FLAG="--vision"; fi
-  _PLAN_JSON="$(python3 "$ROOT/tools/plan_launch.py" --model "$MODEL" --tp "$TP" --max-model-len "${CTX:-32768}" --max-num-seqs "${SEQS:-1}" --mtp "${MTP:-0}" $_VIS_FLAG --json 2>/dev/null || true)"
+  _PLAN_ARGS=(--model "$MODEL" --tp "$TP" --max-model-len "${CTX:-32768}" --max-num-seqs "${SEQS:-1}" --mtp "$MTP" --json)
+  if [[ "${TEXT_ONLY:-1}" == "0" ]]; then _PLAN_ARGS+=(--vision); fi
+  if [[ -n "${MTP_MODEL:-}" ]]; then _PLAN_ARGS+=(--mtp-model "$MTP_MODEL"); fi
+  _PLAN_JSON="$(python3 "$ROOT/tools/plan_launch.py" "${_PLAN_ARGS[@]}" 2>/dev/null || true)"
   if [[ -n "$_PLAN_JSON" ]]; then
     read -r _P_UTIL _P_BT _P_CGM _P_EMB _P_VIS _P_VMM _P_OVF _P_KB _P_QSTAGE _P_CGMODE _P_CGSIZES _P_MEM_MAX _P_MEM_MIN _P_CACHE < <(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d[\"gpu_memory_utilization\"], d[\"max_num_batched_tokens\"], d.get(\"vllm_v2_cudagraph_mem_mib\",64), int(d[\"p12_embed_uva\"]), int(d[\"on_demand_vision\"]), int(d.get(\"vmm_lend_mtp\", False)), d.get(\"cpu_overflow_gib\", 0), d.get(\"gemm_attn_kb\", 1024), d.get(\"qsa_stage_mib\", 0), d.get(\"cudagraph_mode\",\"FULL_DECODE_ONLY\"), json.dumps(d.get(\"cudagraph_capture_sizes\",[1,2,4,8]), separators=(\",\",\":\")), d.get(\"mem_max_gib\", 48), d.get(\"mem_min_free_gib\", 8), d.get(\"vllm_cache_root\") or \"-\")" "$_PLAN_JSON")
     UTIL="${UTIL:-$_P_UTIL}"
@@ -141,7 +147,12 @@ if [[ "${P12_CACHE:-0}" == "1" && -z "${YUZURI_1CAT_P12_CACHE_DIR:-}" ]]; then
   export YUZURI_1CAT_P12_CACHE_DIR="$(dirname "$MODEL")/.p12-cache/$(basename "$MODEL")-tp${TP}"
 fi
 if [[ -z "${CUDA_HOME:-}" ]]; then
-  _CUDA_DIR="$(ls -d /usr/local/cuda /home/*/cuda-12.* /home/*/cuda-* 2>/dev/null | head -n 1 || true)"
+  _NVCC_BIN="$(command -v nvcc 2>/dev/null || true)"
+  if [[ -n "$_NVCC_BIN" ]]; then
+    _CUDA_DIR="$(dirname "$(dirname "$_NVCC_BIN")")"
+  else
+    _CUDA_DIR="$(ls -d /usr/local/cuda /usr/local/cuda-* 2>/dev/null | head -n 1 || true)"
+  fi
   if [[ -n "$_CUDA_DIR" && -x "$_CUDA_DIR/bin/nvcc" ]]; then
     export CUDA_HOME="$_CUDA_DIR"
     export CUDA_PATH="$_CUDA_DIR"
@@ -256,7 +267,7 @@ elif [[ "$MTP" -gt 0 ]]; then
     export VLLM_SM70_DFLASH2_FUSED_GDN_SPLIT=0
   fi
   _CG_MODE="${_P_CGMODE:-$([[ "$IS_QSA" == "1" || "$IS_HYBRID" == "0" ]] && echo FULL_AND_PIECEWISE || echo FULL_DECODE_ONLY)}"
-  _CG_SIZES="${_P_CGSIZES:-$([[ "$MTP" == "2" ]] && echo "[1,2,3]" || ([[ "$MTP" == "3" ]] && echo "[1,2,4]" || echo "[1,2,4,8]"))}"
+  _CG_SIZES="${_P_CGSIZES:-$([[ "$MTP" -ge 2 ]] && echo "[1,2,$((MTP+1))]" || echo "[1,2]")}"
   EXTRA_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"${_CG_MODE}\",\"cudagraph_capture_sizes\":${_CG_SIZES}}")
 else
   EXTRA_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[1,2,4,8]}")

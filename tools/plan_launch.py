@@ -47,6 +47,28 @@ def _query_host_mem_gib() -> tuple[float, float]:
     return tot, avail
 
 
+def _safetensors_total_bytes(model_dir: Path) -> int:
+    total = 0
+    idx_path = model_dir / "model.safetensors.index.json"
+    if idx_path.exists():
+        idx = json.loads(idx_path.read_text())
+        files = sorted(set(idx["weight_map"].values()))
+    else:
+        files = sorted(p.name for p in model_dir.glob("*.safetensors"))
+    for fn in files:
+        fp = model_dir / fn
+        if not fp.exists():
+            continue
+        with open(fp, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(n))
+        for k, v in hdr.items():
+            if k == "__metadata__":
+                continue
+            total += v["data_offsets"][1] - v["data_offsets"][0]
+    return total
+
+
 def _inspect_model(model_dir: Path) -> dict:
     cfg = json.loads((model_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
@@ -197,6 +219,7 @@ def plan(
     max_model_len: int,
     max_num_seqs: int = 1,
     mtp: int = 0,
+    mtp_model: str | None = None,
     vision: bool = False,
     p12: bool = True,
 ) -> dict:
@@ -211,7 +234,12 @@ def plan(
     p12_factor = 0.75 if p12 else 1.0
     core_gpu = (m["cats"]["gpu_core"] * p12_factor) / tp
     embed_gpu = m["cats"]["embed"] / tp
-    mtp_gpu = (m["cats"]["mtp"] * p12_factor) / tp if mtp > 0 else 0.0
+    ext_mtp_gib = 0.0
+    if mtp > 0 and mtp_model:
+        mp = Path(mtp_model)
+        if mp.is_dir():
+            ext_mtp_gib = (_safetensors_total_bytes(mp) / (1 << 30)) / tp
+    mtp_gpu = ((m["cats"]["mtp"] * p12_factor) / tp if mtp > 0 else 0.0) + ext_mtp_gib
     vis_gpu = (m["cats"]["visual"] * p12_factor) / tp if vision else 0.0
     ple_host_gib = m["cats"]["ple"] * (p12_factor if p12 else 1.0)
     base_overhead = 0.78
@@ -312,8 +340,9 @@ def plan(
     can_embed_uva = not m["tie_word_embeddings"]
     embed_uva_init = can_embed_uva and tot_gib <= 16.5 and core_gpu >= 11.0
     w_init = core_gpu + (0.0 if embed_uva_init else embed_gpu) + mtp_gpu + vis_gpu
-    u_init = safe_util_for(bt_candidates[0], w_init, 0.0)
-    gpu_kv_cap = max(0.25, u_init * tot_gib - w_init - base_overhead - kv_pinned_gib - 0.35)
+    bt_min = bt_candidates[-1]
+    u_init = safe_util_for(bt_min, w_init, 0.0)
+    gpu_kv_cap = max(0.25, u_init * tot_gib - w_init - base_overhead - kv_pinned_gib - act_peak_gib(bt_min))
     if kv_main_eff_gib > gpu_kv_cap:
         # 2-tier GPU-first + CPU demand-paged overflow (raw FP16 KV; p12-KV off)
         kv_gpu_target = max(0.30, min(0.55, gpu_kv_cap))
@@ -364,7 +393,7 @@ def plan(
 
     # Architecture-derived CUDA graph mode: FULL_DECODE_ONLY has mixed_mode() == NONE,
     # disabling MTP drafter graphs. Use FULL_AND_PIECEWISE for sparse/non-legacy-hybrid MTP.
-    capture_sizes = [1, 2, 3] if mtp == 2 else ([1, 2, 4] if mtp == 3 else [1, 2, 4, 8])
+    capture_sizes = sorted({1, 2, mtp + 1}) if mtp >= 2 else ([1, 2] if mtp == 1 else [1, 2, 4, 8])
     cg_mode = "FULL_AND_PIECEWISE" if (mtp > 0 and (m["has_qsa"] or not m["has_hybrid"])) else "FULL_DECODE_ONLY"
 
     root_free_gib = shutil.disk_usage("/").free / (1 << 30)
@@ -413,6 +442,7 @@ def main() -> None:
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--max-num-seqs", type=int, default=1)
     ap.add_argument("--mtp", type=int, default=0)
+    ap.add_argument("--mtp-model", default=None)
     ap.add_argument("--vision", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -422,6 +452,7 @@ def main() -> None:
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,
         mtp=args.mtp,
+        mtp_model=args.mtp_model,
         vision=args.vision,
     )
     if args.json:

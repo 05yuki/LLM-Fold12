@@ -9,7 +9,10 @@ Opt-in via YUZURI_1CAT_ON_DEMAND_VISION=1.
 from __future__ import annotations
 
 import os
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 from yuzuri_1cat import _features, _finder, _seam
 

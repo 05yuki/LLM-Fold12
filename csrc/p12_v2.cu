@@ -790,7 +790,7 @@ __global__ void __launch_bounds__(128, M_BATCH <= 2 ? 8 : (M_BATCH <= 4 ? 6 : 4)
 // Batched M=2..4 fused gate_up + GeGLU/SwiGLU (32-lane warp-per-pair, reads p12 weights ONCE for all M).
 // Uses 4-wide PRMT decode -> __half2 + uint4 x loads + chunked __hfma2 flushed every 8 elems (0 spills).
 template <int M_BATCH>
-__global__ void __launch_bounds__(128, M_BATCH <= 2 ? 6 : 4) k_gemv_p12_h16_act_m(
+__global__ void __launch_bounds__(128, M_BATCH <= 2 ? 6 : (M_BATCH <= 4 ? 4 : 2)) k_gemv_p12_h16_act_m(
     const uint8_t* __restrict__ sm,
     const uint8_t* __restrict__ ex,
     const int* __restrict__ rowptr,
@@ -1397,6 +1397,15 @@ void gemv_p12_h16(const void* sm, const void* ex, const void* rowptr, const void
     } else if (rem >= 8) {
       LAUNCH_H16(8, xcur, ycur);
       off += 8;
+    } else if (rem == 7) {
+      LAUNCH_H16(7, xcur, ycur);
+      off += 7;
+    } else if (rem == 6) {
+      LAUNCH_H16(6, xcur, ycur);
+      off += 6;
+    } else if (rem == 5) {
+      LAUNCH_H16(5, xcur, ycur);
+      off += 5;
     } else if (rem >= 4) {
       LAUNCH_H16(4, xcur, ycur);
       off += 4;
@@ -1579,7 +1588,27 @@ void gemv_p12_h16_act_m(const void* sm, const void* ex, const void* rowptr, cons
     int rem = M - off;
     const __half* xc = xp + (size_t)off * cols;
     __half* yc = yp + (size_t)off * half_rows;
-    if (rem >= 4) {
+    if (rem >= 8) {
+      k_gemv_p12_h16_act_m<8><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
+      off += 8;
+    } else if (rem == 7) {
+      k_gemv_p12_h16_act_m<7><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
+      off += 7;
+    } else if (rem == 6) {
+      k_gemv_p12_h16_act_m<6><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
+      off += 6;
+    } else if (rem == 5) {
+      k_gemv_p12_h16_act_m<5><<<grid, 128, 0, s>>>(
+          (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
+          (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
+      off += 5;
+    } else if (rem >= 4) {
       k_gemv_p12_h16_act_m<4><<<grid, 128, 0, s>>>(
           (const uint8_t*)sm, (const uint8_t*)ex, (const int*)rowptr, (const int*)ecol,
           (const float*)eval, xc, yc, half_rows, cols, lut, act_type);
