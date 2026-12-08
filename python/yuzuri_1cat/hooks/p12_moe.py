@@ -125,11 +125,42 @@ def _lib():
             _LIB.p12_moe_prefill_wmma_h16.argtypes = (
                 [ctypes.c_void_p] * 18 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
             )
+        if hasattr(_LIB, "p12_moe_prefill_wmma_h16_ex"):
+            _LIB.p12_moe_prefill_wmma_h16_ex.restype = None
+            _LIB.p12_moe_prefill_wmma_h16_ex.argtypes = (
+                [ctypes.c_void_p] * 18 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+            )
     return _LIB
 
 
 def _ptr(t):
     return ctypes.c_void_p(t.data_ptr())
+
+
+_LUT_MW_CACHE: dict[tuple[int, int], bool] = {}
+
+
+def _luts_need_multi_window(exp_luts) -> bool:
+    """Return True iff any expert LUT has non-zero exponent span > 29 (rare bimodal)."""
+    key = (int(exp_luts.data_ptr()), int(exp_luts.numel()))
+    cached = _LUT_MW_CACHE.get(key)
+    if cached is not None:
+        return cached
+    import torch
+    e = exp_luts[:, :15].to(torch.int32)
+    nz = e > 0
+    if not bool(nz.any().item()):
+        res = False
+    else:
+        e_min = torch.where(nz, e, torch.full_like(e, 255)).min(dim=1).values
+        e_max = torch.where(nz, e, torch.zeros_like(e)).max(dim=1).values
+        valid = nz.any(dim=1)
+        span = torch.where(valid, e_max - e_min, torch.zeros_like(e_max))
+        res = bool((span > 32).any().item())
+    if len(_LUT_MW_CACHE) > 2048:
+        _LUT_MW_CACHE.clear()
+    _LUT_MW_CACHE[key] = res
+    return res
 
 
 def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
@@ -159,10 +190,14 @@ def pack_moe_gpu(w_cpu, dev, chunk_experts: int = 32):
             exp = (u >> 7) & 0xFF
             nz_val = (u != 0) & (u != 0x8000)
             h = torch.bincount(exp[nz_val], minlength=256)
+            h[0] = 0
+            h[255] = 0
             top15 = torch.topk(h, 15).indices.sort().values
-            exp_luts[e_idx, :15] = top15.to(torch.uint8)
+            valid_m = h[top15] > 0
+            top15_nz = torch.where(valid_m, top15, torch.zeros_like(top15))
+            exp_luts[e_idx, :15] = top15_nz.to(torch.uint8)
             inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
-            inv[top15] = arange15
+            inv[top15[valid_m]] = arange15[valid_m]
             code_u8 = torch.where(nz_val, inv[exp], code15)
             esc = (code_u8 == 15) & nz_val
             sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
@@ -355,13 +390,26 @@ def _ensure_custom_op():
                     act_buf = torch.empty(need_act, dtype=torch.float16, device=x.device)
                     _SCRATCH["act"] = act_buf
                 act_sorted = act_buf[:need_act].view(acc, N)
-                lib.p12_moe_prefill_wmma_h16(
-                    _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
-                    _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
-                    _ptr(x_sorted), _ptr(act_sorted), _ptr(y_sorted),
-                    _ptr(tiles_dev[0]), _ptr(tiles_dev[1]), _ptr(tiles_dev[2]),
-                    num_tiles, H, N, act_type, stream,
+                mw_mask = (
+                    (1 if _luts_need_multi_window(w13_luts) else 0)
+                    | (2 if _luts_need_multi_window(w2_luts) else 0)
                 )
+                if mw_mask != 0 and hasattr(lib, "p12_moe_prefill_wmma_h16_ex"):
+                    lib.p12_moe_prefill_wmma_h16_ex(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(x_sorted), _ptr(act_sorted), _ptr(y_sorted),
+                        _ptr(tiles_dev[0]), _ptr(tiles_dev[1]), _ptr(tiles_dev[2]),
+                        num_tiles, H, N, act_type, mw_mask, stream,
+                    )
+                else:
+                    lib.p12_moe_prefill_wmma_h16(
+                        _ptr(w13_sm), _ptr(w13_ex), rp13, _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_luts),
+                        _ptr(w2_sm), _ptr(w2_ex), rp2, _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_luts),
+                        _ptr(x_sorted), _ptr(act_sorted), _ptr(y_sorted),
+                        _ptr(tiles_dev[0]), _ptr(tiles_dev[1]), _ptr(tiles_dev[2]),
+                        num_tiles, H, N, act_type, stream,
+                    )
                 order32 = order.to(torch.int32)
                 inv_order = torch.empty(order32.numel(), dtype=torch.int32, device=x.device)
                 wt_f = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)

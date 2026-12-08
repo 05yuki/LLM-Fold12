@@ -92,6 +92,13 @@ __global__ void __launch_bounds__(256, 4) k_unpack_h16(const uint8_t* __restrict
   ((uint2*)out)[q] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
 }
 
+__device__ __forceinline__ bool p12_fits_h16_normal(float v) {
+  uint32_t u = __float_as_uint(v);
+  if ((u & 0x7FFFFFFFu) == 0u) return true;
+  int e = (int)((u >> 23) & 0xFFu);
+  return (e >= 110 && e <= 142);
+}
+
 __global__ void __launch_bounds__(256, 4) k_esc_h16(const int* __restrict__ rowptr, const int* __restrict__ ecol,
                           const float* __restrict__ eval, __half* __restrict__ out, int rows, int cols) {
   int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -99,7 +106,12 @@ __global__ void __launch_bounds__(256, 4) k_esc_h16(const int* __restrict__ rowp
   int s0 = __ldg(rowptr + r), s1 = __ldg(rowptr + r + 1);
   if (s0 >= s1) return;
   p12_pdl_wait();
-  for (int i = s0; i < s1; i++) out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(__ldg(eval + i));
+  for (int i = s0; i < s1; i++) {
+    float v = __ldg(eval + i);
+    if (p12_fits_h16_normal(v)) {
+      out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(v);
+    }
+  }
 }
 
 __global__ void __launch_bounds__(256, 4) k_esc_h16_scaled(
@@ -112,7 +124,71 @@ __global__ void __launch_bounds__(256, 4) k_esc_h16_scaled(
   if (s0 >= s1) return;
   p12_pdl_wait();
   for (int i = s0; i < s1; i++) {
-    out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(__ldg(eval + i) * esc_scale);
+    float v = __ldg(eval + i) * esc_scale;
+    if (p12_fits_h16_normal(v)) {
+      out[(size_t)r * cols + __ldg(ecol + i)] = __float2half(v);
+    }
+  }
+}
+
+// Exact FP32 residual accumulation for CSR escapes excluded from FP16 unpack buffer.
+// Coalesced r-inner, TILE_M=8 outer layout: adjacent threads process sorted OOB rows r
+// so out[m * rows + r] is coalesced and x[m0..m0+7, :] stays L1-resident while CSR
+// metadata loads are amortized 8x across tokens. Launched ONLY when n_oob_rows > 0.
+__global__ void __launch_bounds__(256, 4) k_esc_oob_rows_h16(
+    const int* __restrict__ oob_rows,
+    const int* __restrict__ rowptr,
+    const int* __restrict__ ecol,
+    const float* __restrict__ eval,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    int M, int rows, int cols, float esc_scale, int n_oob_rows) {
+  const int r_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r_idx >= n_oob_rows) return;
+  const int m0 = blockIdx.y << 3;
+  if (m0 >= M) return;
+  const int m_rem = M - m0;
+  const int m_cnt = (m_rem < 8) ? m_rem : 8;
+  const int r = __ldg(oob_rows + r_idx);
+  const int s0 = __ldg(rowptr + r);
+  const int s1 = __ldg(rowptr + r + 1);
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  bool any = false;
+  for (int i = s0; i < s1; ++i) {
+    const float v = __ldg(eval + i);
+    if (!p12_fits_h16_normal(v * esc_scale)) {
+      any = true;
+      const int c = __ldg(ecol + i);
+      const __half* xc = x + (size_t)m0 * cols + c;
+      if (m_cnt == 8) {
+#pragma unroll
+        for (int tm = 0; tm < 8; ++tm) {
+          acc[tm] = fmaf(v, __half2float(__ldg(xc + (size_t)tm * cols)), acc[tm]);
+        }
+      } else {
+        for (int tm = 0; tm < m_cnt; ++tm) {
+          acc[tm] = fmaf(v, __half2float(__ldg(xc + (size_t)tm * cols)), acc[tm]);
+        }
+      }
+    }
+  }
+  if (!any) return;
+  __half* orow = out + (size_t)m0 * rows + r;
+  if (m_cnt == 8) {
+#pragma unroll
+    for (int tm = 0; tm < 8; ++tm) {
+      if (acc[tm] != 0.0f) {
+        const size_t off = (size_t)tm * rows;
+        orow[off] = __float2half(__half2float(orow[off]) + acc[tm]);
+      }
+    }
+  } else {
+    for (int tm = 0; tm < m_cnt; ++tm) {
+      if (acc[tm] != 0.0f) {
+        const size_t off = (size_t)tm * rows;
+        orow[off] = __float2half(__half2float(orow[off]) + acc[tm]);
+      }
+    }
   }
 }
 
@@ -1374,6 +1450,17 @@ void unpack_h16_scaled(const void* sm, const void* ex, const void* rowptr, const
     p12_launch_pdl(k_esc_h16_scaled, dim3((rows + 255) / 256), 256, 0, (cudaStream_t)stream,
         (const int*)rowptr, (const int*)ecol, (const float*)eval, (__half*)out, rows, cols, esc_scale);
   }
+}
+
+void esc_oob_rows_h16(
+    const void* oob_rows, const void* rowptr, const void* ecol, const void* eval,
+    const void* x, void* out, int M, int rows, int cols, float esc_scale, int n_oob_rows, void* stream) {
+  if (n_oob_rows <= 0 || M <= 0 || oob_rows == nullptr || rowptr == nullptr) return;
+  const int bx = (n_oob_rows < 256) ? ((n_oob_rows + 31) & ~31) : 256;
+  dim3 grid((unsigned)((n_oob_rows + bx - 1) / bx), (unsigned)((M + 7) >> 3));
+  k_esc_oob_rows_h16<<<grid, bx, 0, (cudaStream_t)stream>>>(
+      (const int*)oob_rows, (const int*)rowptr, (const int*)ecol, (const float*)eval,
+      (const __half*)x, (__half*)out, M, rows, cols, esc_scale, n_oob_rows);
 }
 
 void unpack_bf16_u16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,

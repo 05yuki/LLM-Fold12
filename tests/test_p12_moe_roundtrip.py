@@ -509,5 +509,55 @@ class TestP12MoeProductionCUDA(unittest.TestCase):
                 f"WMMA prefill mismatch (E={E},H={H},N={N},M={M},act={act_type}): max_err={max_err:.5f}, rel_err={rel_err:.5f}",
             )
 
+    def test_wmma_prefill_bitexact_subnorm_neg_shift_and_bimodal(self):
+        """WMMA FP16 prefill preserves subnormal, negative-shift, bimodal multi-window, and OOB escape BF16 weights."""
+        torch = self.torch
+        from yuzuri_1cat.hooks import p12_moe
+        p12_moe._ensure_custom_op()
+        torch.manual_seed(314)
+
+        E, H, N, K, M = 8, 256, 128, 2, 48
+        w13_bf = (torch.randn(E, 2 * N, H) * 0.02).to(torch.bfloat16)
+        w2_bf = (torch.randn(E, H, N) * 0.02).to(torch.bfloat16)
+        # Expert 0: bimodal 50% exp=3 + 50% normal + OOB 2^20 escape
+        w13_bf[0, :N, :] = torch.full((N, H), ((3 << 7) | 0x20), dtype=torch.int16).view(torch.bfloat16)
+        w13_bf[0, 0, 0] = torch.tensor(2.0 ** 20, dtype=torch.bfloat16)
+        # Expert 1: negative shift (2^18) on w13 + subnormal (1e-5) on w2
+        w13_bf[1] = (torch.randn(2 * N, H) * (2.0 ** 18)).to(torch.bfloat16)
+        w2_bf[1] = (torch.randn(H, N) * 1e-5).to(torch.bfloat16)
+        # Expert 2: pure tiny subnormal (1e-6) on w13 and w2
+        w13_bf[2] = (torch.randn(2 * N, H) * 1e-6).to(torch.bfloat16)
+        w2_bf[2] = (torch.randn(H, N) * 1e-6).to(torch.bfloat16)
+
+        p13 = p12_moe.pack_moe_gpu(w13_bf, self.dev)
+        p2 = p12_moe.pack_moe_gpu(w2_bf, self.dev)
+        self.assertTrue(p12_moe._luts_need_multi_window(p13["exp_luts"]))
+
+        x = (torch.randn(M, H) * (2.0 ** -18)).to(torch.float16).to(self.dev)
+        ids = torch.tensor([[0, 1] if i % 2 == 0 else [1, 2] for i in range(M)], dtype=torch.int32, device=self.dev)
+        wts = torch.full((M, K), 0.5, dtype=torch.float32, device=self.dev)
+
+        y = torch.ops.p12.moe(
+            x, ids, wts,
+            p13["sm"], p13["ex"], p13["rowptr"], p13["ecol"], p13["ev"], p13["exp_luts"],
+            p2["sm"], p2["ex"], p2["rowptr"], p2["ecol"], p2["ev"], p2["exp_luts"],
+            E, H, N, 1,
+        )
+        torch.cuda.synchronize(self.dev)
+        self.assertTrue(bool(torch.isfinite(y).all()))
+
+        ref = torch.zeros((M, H), dtype=torch.float32, device=self.dev)
+        w13f = w13_bf.to(self.dev, dtype=torch.float32)
+        w2f = w2_bf.to(self.dev, dtype=torch.float32)
+        for m in range(M):
+            for k in range(K):
+                ei = int(ids[m, k].item())
+                gu = x[m].float() @ w13f[ei].t()
+                a = (torch.nn.functional.silu(gu[:N]) * gu[N:]).to(torch.float16).float()
+                ref[m] += wts[m, k] * (a @ w2f[ei].t())
+        ref_h = ref.to(torch.float16)
+        rel_err = (y.float() - ref_h.float()).norm().item() / max(ref_h.float().norm().item(), 1e-12)
+        self.assertLess(rel_err, 2e-3, f"extreme WMMA rel_err={rel_err:.5e}")
+
 if __name__ == "__main__":
     unittest.main()

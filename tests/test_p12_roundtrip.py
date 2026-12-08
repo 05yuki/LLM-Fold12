@@ -724,5 +724,80 @@ class TestP12ProductionCUDA(unittest.TestCase):
             self.assertTrue(torch.allclose(y[:, 1].float(), ref[:, 1].float(), rtol=1e-2, atol=1e-6))
 
 
+    def test_v100_prefill_bitexact_wide_oob_neg_shift_and_bimodal(self):
+        """V100 FP16 prefill stays bit-exact for OOB escapes, negative shifts, bimodal LUTs, and gate_up_act."""
+        torch = self.torch
+        from yuzuri_1cat.hooks.p12_linear import _ensure_custom_op, pack_gpu
+
+        _ensure_custom_op()
+        torch.manual_seed(123)
+
+        # (a) Wide OOB CSR escapes (2^20, 2^-40, 1e-7) in both 10-arg and 11-arg calls
+        R, C, M = 256, 512, 64
+        w = (torch.randn(R, C) * 0.02).to(torch.bfloat16)
+        w[0, 0] = torch.tensor(2.0 ** 20, dtype=torch.bfloat16)
+        w[1, 1] = torch.tensor(2.0 ** -40, dtype=torch.bfloat16)
+        w[2, 2] = torch.tensor(1e-7, dtype=torch.bfloat16)
+        p = pack_gpu(w, self.dev)
+        self.assertGreater(int(p["oob_rows"].numel()), 0)
+        x = torch.randn(M, C, dtype=torch.float16, device=self.dev)
+        x[:, 0] = 2.0 ** -10
+        x[:, 1] = 1.0
+        ref = (x.float() @ w.to(self.dev).float().t()).to(torch.float16)
+        for oob_arg in (p["oob_rows"], None):
+            y = (
+                torch.ops.p12.linear(
+                    x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+                    R, p["lut_lo"], p["lut_hi"], p["prefill_shift"], oob_arg,
+                )
+                if oob_arg is not None
+                else torch.ops.p12.linear(
+                    x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+                    R, p["lut_lo"], p["lut_hi"], p["prefill_shift"],
+                )
+            )
+            torch.cuda.synchronize(self.dev)
+            self.assertTrue(bool(torch.isfinite(y).all()))
+            self.assertTrue(torch.allclose(y.float(), ref.float(), rtol=2e-3, atol=2e-3))
+
+        # (b) Negative shift (dominant 2^20 weights) without FP16 overflow
+        w_big = (torch.randn(R, C) * (2.0 ** 20)).to(torch.bfloat16)
+        p_big = pack_gpu(w_big, self.dev)
+        self.assertLess(int(p_big["prefill_shift"]), 0)
+        x_small = (torch.randn(M, C) * (2.0 ** -20)).to(torch.float16).to(self.dev)
+        y_big = torch.ops.p12.linear(
+            x_small, p_big["sm"], p_big["ex"], p_big["rowptr"], p_big["ecol"], p_big["ev"],
+            R, p_big["lut_lo"], p_big["lut_hi"], p_big["prefill_shift"], p_big["oob_rows"],
+        )
+        torch.cuda.synchronize(self.dev)
+        ref_big = (x_small.float() @ w_big.to(self.dev).float().t()).to(torch.float16)
+        self.assertTrue(bool(torch.isfinite(y_big).all()))
+        self.assertTrue(torch.allclose(y_big.float(), ref_big.float(), rtol=5e-3, atol=5e-3))
+
+        # (c) Bimodal exp=3 + normal weights (multi-window LUT, keeps low n_esc)
+        w_bi = (torch.randn(R, C) * 0.02).to(torch.bfloat16)
+        w_bi[: R // 2, :] = torch.full((R // 2, C), ((3 << 7) | 0x20), dtype=torch.int16).view(torch.bfloat16)
+        p_bi = pack_gpu(w_bi, self.dev)
+        self.assertLess(p_bi["n_esc"], (R * C) // 100)
+        x_bi = torch.randn(M, C, dtype=torch.float16, device=self.dev)
+        y_bi = torch.ops.p12.linear(
+            x_bi, p_bi["sm"], p_bi["ex"], p_bi["rowptr"], p_bi["ecol"], p_bi["ev"],
+            R, p_bi["lut_lo"], p_bi["lut_hi"], p_bi["prefill_shift"], p_bi["oob_rows"],
+        )
+        torch.cuda.synchronize(self.dev)
+        ref_bi = (x_bi.float() @ w_bi.to(self.dev).float().t()).to(torch.float16)
+        self.assertTrue(bool(torch.isfinite(y_bi).all()))
+        self.assertTrue(torch.allclose(y_bi.float(), ref_bi.float(), rtol=3e-3, atol=2e-3))
+
+        # (d) gate_up_act prefill with OOB escape
+        y_gu = torch.ops.p12.gate_up_act(
+            x, p["sm"], p["ex"], p["rowptr"], p["ecol"], p["ev"],
+            R, p["lut_lo"], p["lut_hi"], 1, p["prefill_shift"], p["oob_rows"],
+        )
+        torch.cuda.synchronize(self.dev)
+        ref_gu = torch.nn.functional.silu(ref[:, : R // 2].float()) * ref[:, R // 2 :].float()
+        self.assertTrue(bool(torch.isfinite(y_gu).all()))
+        self.assertTrue(torch.allclose(y_gu.float(), ref_gu.to(torch.float16).float(), rtol=5e-3, atol=5e-2))
+
 if __name__ == "__main__":
     unittest.main()

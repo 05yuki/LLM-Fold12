@@ -62,6 +62,14 @@ def _lib():
                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
                 ctypes.c_float, ctypes.c_void_p,
             ]
+        if hasattr(_LIB, "esc_oob_rows_h16"):
+            _LIB.esc_oob_rows_h16.restype = None
+            _LIB.esc_oob_rows_h16.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+            ]
         if hasattr(_LIB, "gemv_p12_h16"):
             _LIB.gemv_p12_h16.restype = None
             _LIB.gemv_p12_h16.argtypes = [
@@ -249,9 +257,25 @@ def _ensure_fp32_fp16_reduction() -> None:
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
 
 
+from functools import lru_cache
+
+
+def _opt_shift_for_range(e_min: int, e_max: int) -> int:
+    if e_min >= 110 and e_max <= 142:
+        return 0
+    s_lo = max(-126, 110 - e_min)
+    s_hi = min(126, 142 - e_max)
+    s = 141 - e_max
+    if s < s_lo:
+        s = s_lo
+    elif s > s_hi:
+        s = s_hi
+    return s
+
+
 def _shift_lut_i64_pair(lut_lo: int, lut_hi: int, shift: int) -> tuple[int, int]:
-    """Add +shift to every non-zero exponent byte in a packed (lut_lo, lut_hi) pair."""
-    if shift <= 0:
+    """Add signed shift to every non-zero exponent byte in a packed (lut_lo, lut_hi) pair."""
+    if shift == 0:
         return lut_lo, lut_hi
     u_lo = lut_lo & 0xFFFFFFFFFFFFFFFF
     u_hi = lut_hi & 0xFFFFFFFFFFFFFFFF
@@ -260,11 +284,11 @@ def _shift_lut_i64_pair(lut_lo: int, lut_hi: int, shift: int) -> tuple[int, int]
     for i in range(8):
         b0 = (u_lo >> (i * 8)) & 0xFF
         if b0 > 0:
-            b0 = min(254, b0 + shift)
+            b0 = max(1, min(254, b0 + shift))
         out_lo |= b0 << (i * 8)
         b1 = (u_hi >> (i * 8)) & 0xFF
         if b1 > 0:
-            b1 = min(254, b1 + shift)
+            b1 = max(1, min(254, b1 + shift))
         out_hi |= b1 << (i * 8)
     if out_lo >= (1 << 63):
         out_lo -= (1 << 64)
@@ -273,36 +297,101 @@ def _shift_lut_i64_pair(lut_lo: int, lut_hi: int, shift: int) -> tuple[int, int]
     return out_lo, out_hi
 
 
-def _compute_prefill_exp_shift(exp_lut_list: list[int], ev) -> int:
-    """Compute safe power-of-2 exponent boost for SM70 FP16 prefill unpack.
+@lru_cache(maxsize=512)
+def _lut_h16_windows(lut_lo: int, lut_hi: int) -> tuple[tuple[int, int, int], ...]:
+    """Split Top-15 LUT into disjoint <=30-wide exponent windows for bit-exact FP16 unpack.
 
-    Only engages when Top-15 exponents actually include FP16 subnormal range
-    (0 < e < 113, i.e. |w| < 6.10e-5) so tensors already 100% inside FP16 normal
-    range keep cuBLAS alpha==1.0 peak speed, while subnormal-heavy tensors lift
-    their weights into FP16 full 10-bit normal range (max(|w|)*2^shift < 32768)
-    and undo the shift in cuBLAS FP32 epilogue via alpha = 2^(-shift).
+    Returns tuple of (shifted_lo, shifted_hi, shift). Standard LLM weights have
+    span <= 29 so len == 1 (zero-overhead single pass). Rare bimodal weights with
+    span > 29 split into 2+ windows where out-of-window LUT entries are masked to 0
+    (decoding to +-0.0 in FP16 with zero extra kernel instructions).
     """
-    import struct
-    e_max = 0
-    has_subnorm_lut = False
-    for e in exp_lut_list[:15]:
-        ei = int(e)
-        if ei > e_max:
-            e_max = ei
-        if 0 < ei < 113:
-            has_subnorm_lut = True
-    if not has_subnorm_lut:
-        return 0
-    if ev is not None and ev.numel() > 0:
-        mv = float(ev.abs().max().item())
-        if mv > 0.0:
-            u = struct.unpack("<I", struct.pack("<f", mv))[0]
-            ee = (u >> 23) & 0xFF
-            if ee > e_max:
-                e_max = ee
-    if e_max <= 0 or e_max >= 141:
-        return 0
-    return min(14, 141 - e_max)
+    u_lo = lut_lo & 0xFFFFFFFFFFFFFFFF
+    u_hi = lut_hi & 0xFFFFFFFFFFFFFFFF
+    exps = [(u_lo >> (i * 8)) & 0xFF for i in range(8)] + [
+        (u_hi >> (i * 8)) & 0xFF for i in range(7)
+    ] + [0]
+    nz = sorted({e for e in exps[:15] if e > 0})
+    if not nz:
+        return ((lut_lo, lut_hi, 0),)
+    if nz[-1] - nz[0] <= 32:
+        s = _opt_shift_for_range(nz[0], nz[-1])
+        lo_s, hi_s = _shift_lut_i64_pair(lut_lo, lut_hi, s)
+        return ((lo_s, hi_s, s),)
+    windows = []
+    idx = 0
+    n = len(nz)
+    while idx < n:
+        w_min = nz[idx]
+        w_max = w_min
+        while idx + 1 < n and nz[idx + 1] - w_min <= 32:
+            idx += 1
+            w_max = nz[idx]
+        idx += 1
+        # In multi-window mode, center w_max near 127 (1.0) so each window's FP16 mm
+        # neither overflows nor underflows before FP32 unscaling and accumulation.
+        s_lo = max(-126, 110 - w_min)
+        s_hi = min(126, 142 - w_max)
+        s = max(s_lo, min(s_hi, 127 - w_max))
+        out_lo = 0
+        out_hi = 0
+        for i in range(8):
+            b0 = exps[i]
+            if w_min <= b0 <= w_max:
+                out_lo |= (b0 + s) << (i * 8)
+            b1 = exps[8 + i]
+            if i < 7 and w_min <= b1 <= w_max:
+                out_hi |= (b1 + s) << (i * 8)
+        if out_lo >= (1 << 63):
+            out_lo -= (1 << 64)
+        if out_hi >= (1 << 63):
+            out_hi -= (1 << 64)
+        windows.append((out_lo, out_hi, s))
+    return tuple(windows)
+
+
+def _compute_prefill_exp_shift(exp_lut_list: list[int], ev=None) -> int:
+    """Compute signed power-of-2 shift for window 0 of Top-15 LUT (bit-exact FP16 unpack)."""
+    lo, hi = lut_to_i64_pair(exp_lut_list)
+    return _lut_h16_windows(lo, hi)[0][2]
+
+
+_OOB_ROWS_CACHE: dict[tuple[int, int, int], object] = {}
+
+
+def _find_oob_escape_rows(rowptr, ev, prefill_shift: int, dev):
+    """Return sorted unique int32 row indices whose CSR escapes fall outside FP16 normal after shift."""
+    import torch
+    if ev is None or ev.numel() == 0:
+        return torch.empty(0, dtype=torch.int32, device=dev)
+    esc_scale = float(2.0 ** prefill_shift)
+    vs = ev * esc_scale
+    vu = vs.view(torch.int32)
+    nz = (vu & 0x7FFFFFFF) != 0
+    ve = (vu >> 23) & 0xFF
+    oob = nz & ((ve < 110) | (ve > 142))
+    if not bool(oob.any().item()):
+        res = torch.empty(0, dtype=torch.int32, device=dev)
+    else:
+        oob_idx = oob.nonzero(as_tuple=False).squeeze(-1)
+        rows = torch.searchsorted(rowptr[1:], oob_idx.to(rowptr.dtype), right=True).to(torch.int32)
+        res = torch.unique(rows, sorted=True)
+    if len(_OOB_ROWS_CACHE) > 2048:
+        _OOB_ROWS_CACHE.clear()
+    _OOB_ROWS_CACHE[(int(ev.data_ptr()), int(ev.numel()), int(prefill_shift))] = res
+    return res
+
+
+def _resolve_oob_rows(rowptr, ev, eff_shift: int, oob_rows):
+    if oob_rows is not None:
+        return oob_rows
+    if ev is None or ev.numel() == 0:
+        return None
+    key = (int(ev.data_ptr()), int(ev.numel()), int(eff_shift))
+    cached = _OOB_ROWS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    return _find_oob_escape_rows(rowptr, ev, eff_shift, ev.device)
 
 
 def _bf16_fp16_oob_frac(w_bf16) -> float:
@@ -349,11 +438,15 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         e = (u >> 7) & 0xFF
         nz_val = (u != 0) & (u != 0x8000)
         h = torch.bincount(e[nz_val], minlength=256)
+        h[0] = 0
+        h[255] = 0
         top15 = torch.topk(h, 15).indices.sort().values
+        valid_m = h[top15] > 0
+        top15_nz = torch.where(valid_m, top15, torch.zeros_like(top15))
         exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
-        exp_lut[:15] = top15.to(torch.uint8)
+        exp_lut[:15] = top15_nz.to(torch.uint8)
         inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
-        inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
+        inv[top15[valid_m]] = torch.arange(15, dtype=torch.uint8, device=dev)[valid_m]
         code_u8 = torch.where(nz_val, inv[e], torch.full((R, C), 15, dtype=torch.uint8, device=dev))
         esc = (code_u8 == 15) & nz_val
         sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
@@ -370,6 +463,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         exp_lut_list = exp_lut.cpu().tolist()
         lut_lo, lut_hi = lut_to_i64_pair(exp_lut_list)
         prefill_shift = _compute_prefill_exp_shift(exp_lut_list, ev)
+        oob_rows = _find_oob_escape_rows(rowptr, ev, prefill_shift, dev)
         del w, u, e, nz_val, h, top15, inv, code_u8, esc, idx, rows, ebits
         return dict(
             sm=sm,
@@ -377,6 +471,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
             rowptr=rowptr,
             ecol=cols.to(torch.int32),
             ev=ev,
+            oob_rows=oob_rows,
             exp_lut=exp_lut,
             lut_lo=lut_lo,
             lut_hi=lut_hi,
@@ -395,11 +490,15 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         nz_val = (u != 0) & (u != 0x8000)
         h += torch.bincount(e[nz_val], minlength=256)
         del wc, u, e, nz_val
+    h[0] = 0
+    h[255] = 0
     top15 = torch.topk(h, 15).indices.sort().values
+    valid_m = h[top15] > 0
+    top15_nz = torch.where(valid_m, top15, torch.zeros_like(top15))
     exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
-    exp_lut[:15] = top15.to(torch.uint8)
+    exp_lut[:15] = top15_nz.to(torch.uint8)
     inv = torch.full((256,), 15, dtype=torch.uint8, device=dev)
-    inv[top15] = torch.arange(15, dtype=torch.uint8, device=dev)
+    inv[top15[valid_m]] = torch.arange(15, dtype=torch.uint8, device=dev)[valid_m]
     exp_lut_list = exp_lut.cpu().tolist()
     lut_lo, lut_hi = lut_to_i64_pair(exp_lut_list)
 
@@ -437,6 +536,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
     ecol = torch.cat(ecol_parts, dim=0) if ecol_parts else torch.empty(0, dtype=torch.int32, device=dev)
     ev = torch.cat(ev_parts, dim=0) if ev_parts else torch.empty(0, dtype=torch.float32, device=dev)
     prefill_shift = _compute_prefill_exp_shift(exp_lut_list, ev)
+    oob_rows = _find_oob_escape_rows(rowptr, ev, prefill_shift, dev)
     del h, top15, inv, row_counts, ecol_parts, ev_parts
     return dict(
         sm=sm,
@@ -444,6 +544,7 @@ def pack_gpu(w_cpu, dev, chunk_rows: int = 16384):
         rowptr=rowptr,
         ecol=ecol,
         ev=ev,
+        oob_rows=oob_rows,
         exp_lut=exp_lut,
         lut_lo=lut_lo,
         lut_hi=lut_hi,
@@ -484,6 +585,7 @@ def _ensure_custom_op():
         lut_lo: int,
         lut_hi: int,
         prefill_shift: int = 0,
+        oob_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         R, C = rows, x.shape[-1]
         lib = _lib()
@@ -565,27 +667,71 @@ def _ensure_custom_op():
                         max(_SCRATCH["need"], R * C), dtype=torch.float16, device=x.device
                     )
                 buf = _SCRATCH["buf"].view(torch.float16)
-                if prefill_shift > 0 and hasattr(lib, "unpack_h16_scaled"):
-                    _ensure_fp32_fp16_reduction()
-                    lo_sh, hi_sh = _shift_lut_i64_pair(lut_lo, lut_hi, prefill_shift)
-                    lib.unpack_h16_scaled(
-                        _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
-                        R, C, lo_sh, hi_sh, float(1 << prefill_shift), stream,
-                    )
-                    z = _get_zero_h16(x.device).expand(M, R)
-                    out = torch.addmm(
-                        z, x2.to(torch.float16), buf[: R * C].view(R, C).t(),
-                        beta=0.0, alpha=float(2.0 ** (-prefill_shift)),
-                    ).to(x.dtype)
+                xh = x2 if x2.dtype == torch.float16 else x2.to(torch.float16)
+                wins = _lut_h16_windows(lut_lo, lut_hi)
+                if len(wins) == 1:
+                    lo0, hi0, sh0 = wins[0]
+                    eff_shift = prefill_shift if prefill_shift != 0 else sh0
+                    esc_scale = float(2.0 ** eff_shift)
+                    if eff_shift != 0 and hasattr(lib, "unpack_h16_scaled"):
+                        _ensure_fp32_fp16_reduction()
+                        lo_sh, hi_sh = (lo0, hi0) if eff_shift == sh0 else _shift_lut_i64_pair(lut_lo, lut_hi, eff_shift)
+                        lib.unpack_h16_scaled(
+                            _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
+                            R, C, lo_sh, hi_sh, esc_scale, stream,
+                        )
+                        z = _get_zero_h16(x.device).expand(M, R)
+                        out_h = torch.addmm(
+                            z, xh, buf[: R * C].view(R, C).t(),
+                            beta=0.0, alpha=float(2.0 ** (-eff_shift)),
+                        )
+                    else:
+                        lib.unpack_h16(
+                            _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
+                            R, C, lut_lo, lut_hi, stream,
+                        )
+                        out_h = torch.nn.functional.linear(xh, buf[: R * C].view(R, C))
                 else:
-                    lib.unpack_h16(
-                        _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf), R, C, lut_lo, lut_hi, stream
+                    _ensure_fp32_fp16_reduction()
+                    y_acc = torch.zeros((M, R), dtype=torch.float32, device=x.device)
+                    esc_scale = float(2.0 ** wins[0][2])
+                    w_view = buf[: R * C].view(R, C).t()
+                    for wi, (w_lo, w_hi, w_sh) in enumerate(wins):
+                        if wi == 0:
+                            if w_sh != 0 and hasattr(lib, "unpack_h16_scaled"):
+                                lib.unpack_h16_scaled(
+                                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
+                                    R, C, w_lo, w_hi, esc_scale, stream,
+                                )
+                            else:
+                                lib.unpack_h16(
+                                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev), _ptr(buf),
+                                    R, C, w_lo, w_hi, stream,
+                                )
+                        else:
+                            lib.unpack_h16(
+                                _ptr(sm), _ptr(ex), ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_void_p(0),
+                                _ptr(buf), R, C, w_lo, w_hi, stream,
+                            )
+                        part = torch.mm(xh, w_view).float()
+                        if w_sh != 0:
+                            part.mul_(float(2.0 ** (-w_sh)))
+                        y_acc.add_(part)
+                    out_h = y_acc.to(torch.float16)
+                eff_oob_shift = eff_shift if len(wins) == 1 else wins[0][2]
+                eff_oob = _resolve_oob_rows(rowptr, ev, eff_oob_shift, oob_rows)
+                if eff_oob is not None and eff_oob.numel() > 0 and hasattr(lib, "esc_oob_rows_h16"):
+                    xh_c = xh if xh.is_contiguous() else xh.contiguous()
+                    out_h = out_h if out_h.is_contiguous() else out_h.contiguous()
+                    lib.esc_oob_rows_h16(
+                        _ptr(eff_oob), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                        _ptr(xh_c), _ptr(out_h), M, R, C, esc_scale, int(eff_oob.numel()), stream,
                     )
-                    out = torch.nn.functional.linear(x2.to(torch.float16), buf[: R * C].view(R, C)).to(x.dtype)
+                out = out_h if out_h.dtype == x.dtype else out_h.to(x.dtype)
         return out.reshape(*x.shape[:-1], R)
 
     @p12_linear.register_fake
-    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift=0):
+    def _p12_linear_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift=0, oob_rows=None):
         return x.new_empty((*x.shape[:-1], rows))
 
     @torch.library.custom_op("p12::gate_up_act", mutates_args=())
@@ -601,6 +747,7 @@ def _ensure_custom_op():
         lut_hi: int,
         act_type: int,
         prefill_shift: int = 0,
+        oob_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         half_rows = rows // 2
         C = x.shape[-1]
@@ -647,7 +794,7 @@ def _ensure_custom_op():
                     _ptr(xh), _ptr(out), half_rows, C, lut_lo, lut_hi, act_type, stream,
                 )
             return out.reshape(*x.shape[:-1], half_rows)
-        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift)
+        gu = torch.ops.p12.linear(x2, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, prefill_shift, oob_rows)
         g, u = gu.chunk(2, dim=-1)
         if act_type == 0:
             out = (torch.nn.functional.gelu(g.float(), approximate="tanh") * u.float()).to(g.dtype)
@@ -656,7 +803,7 @@ def _ensure_custom_op():
         return out.reshape(*x.shape[:-1], half_rows)
 
     @p12_gate_up_act.register_fake
-    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, act_type, prefill_shift=0):
+    def _p12_gate_up_act_fake(x, sm, ex, rowptr, ecol, ev, rows, lut_lo, lut_hi, act_type, prefill_shift=0, oob_rows=None):
         return x.new_empty((*x.shape[:-1], rows // 2))
 
     @torch.library.custom_op("p12::gemma4_post_add_pre_norm", mutates_args=())
@@ -848,7 +995,7 @@ def _pack(layer) -> None:
     w = layer.weight.data
     dev = st["dev"]
     p = pack_gpu(w, dev)
-    for k in ("sm", "ex", "rowptr", "ecol", "ev"):
+    for k in ("sm", "ex", "rowptr", "ecol", "ev", "oob_rows"):
         layer.register_buffer("p12_" + k, p[k], persistent=False)
     layer._p12_rows = p["shape"][0]
     layer._p12_lut_lo = p["lut_lo"]
@@ -1110,6 +1257,7 @@ def _hook(m) -> None:
                     layer._p12_lut_lo,
                     layer._p12_lut_hi,
                     getattr(layer, "_p12_prefill_shift", 0),
+                    getattr(layer, "p12_oob_rows", None),
                 )
                 return out if bias is None else out + bias
             return orig(self, layer, x, bias)
@@ -1154,6 +1302,7 @@ def _hook_gemma4_mlp(m) -> None:
                     gup._p12_lut_hi,
                     0,
                     getattr(gup, "_p12_prefill_shift", 0),
+                    getattr(gup, "p12_oob_rows", None),
                 )
                 x, _ = self.down_proj(x)
                 return x
@@ -1270,7 +1419,7 @@ def _pack_lm_head(layer) -> bool:
         st["done"] = True
         return False
     p = pack_gpu(w, dev, chunk_rows=16384)
-    for k in ("sm", "ex", "rowptr", "ecol", "ev"):
+    for k in ("sm", "ex", "rowptr", "ecol", "ev", "oob_rows"):
         layer.register_buffer("p12_" + k, p[k], persistent=False)
     layer._p12_rows = int(p["shape"][0])
     layer._p12_cols = int(p["shape"][1])
@@ -1324,12 +1473,12 @@ def _unpack_lm_head_temp(layer, dtype, dev, prefill_shift: int = 0):
         )
         return buf
     buf = torch.empty((rows, cols), dtype=torch.float16, device=dev)
-    if prefill_shift > 0 and hasattr(lib, "unpack_h16_scaled"):
+    if prefill_shift != 0 and hasattr(lib, "unpack_h16_scaled"):
         lo_sh, hi_sh = _shift_lut_i64_pair(layer._p12_lut_lo, layer._p12_lut_hi, prefill_shift)
         lib.unpack_h16_scaled(
             _ptr(layer.p12_sm), _ptr(layer.p12_ex), rp_ptr,
             _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(buf),
-            rows, cols, lo_sh, hi_sh, float(1 << prefill_shift), stream,
+            rows, cols, lo_sh, hi_sh, float(2.0 ** prefill_shift), stream,
         )
     else:
         lib.unpack_h16(
@@ -1456,19 +1605,68 @@ def _hook_lm_head(m) -> None:
                     comp_dtype = torch.bfloat16 if use_bf16 else torch.float16
                     xc = x2 if x2.dtype == comp_dtype else x2.to(comp_dtype)
                     lm_shift = 0 if use_bf16 else int(getattr(layer, "_p12_prefill_shift", 0))
-                    tmp_w = _unpack_lm_head_temp(layer, comp_dtype, x.device, lm_shift)
-                    try:
-                        if lm_shift > 0 and hasattr(_lib(), "unpack_h16_scaled"):
-                            _ensure_fp32_fp16_reduction()
-                            z = _get_zero_h16(x.device).expand(M, rows)
-                            out = torch.addmm(
-                                z, xc, tmp_w.t(),
-                                beta=0.0, alpha=float(2.0 ** (-lm_shift)),
-                            )
-                        else:
-                            out = torch.mm(xc, tmp_w.t())
-                    finally:
-                        del tmp_w
+                    lm_wins = () if use_bf16 else _lut_h16_windows(layer._p12_lut_lo, layer._p12_lut_hi)
+                    if use_bf16 or len(lm_wins) <= 1:
+                        tmp_w = _unpack_lm_head_temp(layer, comp_dtype, x.device, lm_shift)
+                        try:
+                            if lm_shift != 0 and hasattr(_lib(), "unpack_h16_scaled"):
+                                _ensure_fp32_fp16_reduction()
+                                z = _get_zero_h16(x.device).expand(M, rows)
+                                out = torch.addmm(
+                                    z, xc, tmp_w.t(),
+                                    beta=0.0, alpha=float(2.0 ** (-lm_shift)),
+                                )
+                            else:
+                                out = torch.mm(xc, tmp_w.t())
+                        finally:
+                            del tmp_w
+                        eff_lm_shift = lm_shift
+                    else:
+                        _ensure_fp32_fp16_reduction()
+                        lib = _lib()
+                        stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+                        cols = int(layer._p12_cols)
+                        tmp_w = torch.empty((rows, cols), dtype=torch.float16, device=x.device)
+                        y_acc = torch.zeros((M, rows), dtype=torch.float32, device=x.device)
+                        eff_lm_shift = lm_wins[0][2]
+                        try:
+                            for wi, (w_lo, w_hi, w_sh) in enumerate(lm_wins):
+                                if wi == 0:
+                                    if w_sh != 0 and hasattr(lib, "unpack_h16_scaled"):
+                                        lib.unpack_h16_scaled(
+                                            _ptr(layer.p12_sm), _ptr(layer.p12_ex), _ptr(layer.p12_rowptr),
+                                            _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(tmp_w),
+                                            rows, cols, w_lo, w_hi, float(2.0 ** w_sh), stream,
+                                        )
+                                    else:
+                                        lib.unpack_h16(
+                                            _ptr(layer.p12_sm), _ptr(layer.p12_ex), _ptr(layer.p12_rowptr),
+                                            _ptr(layer.p12_ecol), _ptr(layer.p12_ev), _ptr(tmp_w),
+                                            rows, cols, w_lo, w_hi, stream,
+                                        )
+                                else:
+                                    lib.unpack_h16(
+                                        _ptr(layer.p12_sm), _ptr(layer.p12_ex),
+                                        ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_void_p(0),
+                                        _ptr(tmp_w), rows, cols, w_lo, w_hi, stream,
+                                    )
+                                part = torch.mm(xc, tmp_w.t()).float()
+                                if w_sh != 0:
+                                    part.mul_(float(2.0 ** (-w_sh)))
+                                y_acc.add_(part)
+                        finally:
+                            del tmp_w
+                        out = y_acc.to(torch.float16)
+                    lm_oob = getattr(layer, "p12_oob_rows", None)
+                    if not use_bf16 and lm_oob is not None and lm_oob.numel() > 0 and hasattr(_lib(), "esc_oob_rows_h16"):
+                        xc_c = xc if xc.is_contiguous() else xc.contiguous()
+                        out = out if out.is_contiguous() else out.contiguous()
+                        _lib().esc_oob_rows_h16(
+                            _ptr(lm_oob), _ptr(layer.p12_rowptr), _ptr(layer.p12_ecol), _ptr(layer.p12_ev),
+                            _ptr(xc_c), _ptr(out), M, rows, int(layer._p12_cols),
+                            float(2.0 ** eff_lm_shift), int(lm_oob.numel()),
+                            ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),
+                        )
                     if out.dtype != x.dtype:
                         out = out.to(x.dtype)
                 if bias is not None:
@@ -1634,6 +1832,7 @@ def _make_swiglu_mlp_hook(cls_name: str):
                         gup._p12_lut_hi,
                         1,
                         getattr(gup, "_p12_prefill_shift", 0),
+                        getattr(gup, "p12_oob_rows", None),
                     )
                     x, _ = self.down_proj(x)
                     return x

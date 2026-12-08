@@ -194,6 +194,117 @@ __device__ __forceinline__ void p12_decode4_h2(
   h23 = __floats2half2_rn(w2, w3);
 }
 
+// Compute optimal signed power-of-2 shift S in [-126, 126] mapping [e_min, e_max]
+// (with e_max - e_min <= 32) bit-exactly into FP16 exact-for-BF16 range [110, 142].
+// Note: FP16 subnormals with exponent 110..112 still hold 7..9 mantissa bits (>= BF16's 7 bits),
+// so EVERY BF16 value in [110, 142] converts to FP16 with zero rounding error!
+__device__ __host__ __forceinline__ int p12_opt_shift_for_range(int e_min, int e_max) {
+  if (e_min >= 110 && e_max <= 142) return 0;
+  int s_lo = 110 - e_min;
+  if (s_lo < -126) s_lo = -126;
+  int s_hi = 142 - e_max;
+  if (s_hi > 126) s_hi = 126;
+  int s = 141 - e_max;
+  if (s < s_lo) s = s_lo;
+  if (s > s_hi) s = s_hi;
+  return s;
+}
+
+__device__ __forceinline__ int p12_compute_lut_h16_shift(P12Lut4 lut) {
+  int e_min = 255, e_max = 0;
+  const uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    uint32_t w = words[wi];
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      int e = (int)((w >> (bi << 3)) & 0xFFu);
+      if (e > 0) {
+        if (e < e_min) e_min = e;
+        if (e > e_max) e_max = e;
+      }
+    }
+  }
+  if (e_min == 255 || (e_min >= 110 && e_max <= 142)) return 0;
+  return p12_opt_shift_for_range(e_min, e_max);
+}
+
+__device__ __forceinline__ P12Lut4 p12_shift_lut4(P12Lut4 lut, int shift) {
+  if (shift == 0) return lut;
+  uint32_t words[4] = {lut.w0, lut.w1, lut.w2, lut.w3 & 0x00FFFFFFu};
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    uint32_t w = words[wi];
+    uint32_t out = 0u;
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      int e = (int)((w >> (bi << 3)) & 0xFFu);
+      if (e > 0) {
+        int es = e + shift;
+        if (es < 1) es = 1;
+        if (es > 254) es = 254;
+        out |= ((uint32_t)es << (bi << 3));
+      }
+    }
+    words[wi] = out;
+  }
+  return {words[0], words[1], words[2], words[3]};
+}
+
+// Extract next exponent window (width <= 30) strictly above prev_max_e.
+// Exponents outside [w_min, w_max] are masked to 0 (which decode to +-0.0 in FP16
+// without any branch or extra instruction in p12_decode4_h2).
+__device__ __forceinline__ bool p12_next_lut_window(
+    P12Lut4 lut_raw, int prev_max_e, P12Lut4& out_lut, int& out_shift, int& out_max_e) {
+  const uint32_t words[4] = {lut_raw.w0, lut_raw.w1, lut_raw.w2, lut_raw.w3 & 0x00FFFFFFu};
+  int w_min = 255;
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    uint32_t w = words[wi];
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      int e = (int)((w >> (bi << 3)) & 0xFFu);
+      if (e > prev_max_e && e < w_min) w_min = e;
+    }
+  }
+  if (w_min == 255) return false;
+  int w_lim = w_min + 32;
+  int w_max = w_min;
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    uint32_t w = words[wi];
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      int e = (int)((w >> (bi << 3)) & 0xFFu);
+      if (e >= w_min && e <= w_lim && e > w_max) w_max = e;
+    }
+  }
+  int s = p12_opt_shift_for_range(w_min, w_max);
+  uint32_t out_w[4];
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    uint32_t w = words[wi];
+    uint32_t o = 0u;
+#pragma unroll
+    for (int bi = 0; bi < 4; ++bi) {
+      int e = (int)((w >> (bi << 3)) & 0xFFu);
+      if (e >= w_min && e <= w_max) {
+        int es = e + s;
+        o |= ((uint32_t)es << (bi << 3));
+      }
+    }
+    out_w[wi] = o;
+  }
+  out_lut = {out_w[0], out_w[1], out_w[2], out_w[3]};
+  out_shift = s;
+  out_max_e = w_max;
+  return true;
+}
+
+__device__ __forceinline__ float p12_pow2_f32(int exp_shift) {
+  return __uint_as_float((uint32_t)(127 + exp_shift) << 23);
+}
+
 // ---- Programmatic Dependent Launch (PDL / griddepcontrol) ----
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 __device__ __forceinline__ void p12_pdl_wait() {
