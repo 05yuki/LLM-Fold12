@@ -203,3 +203,33 @@ class TestP12FormatReference(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReproAndMetrics(unittest.TestCase):
+    def test_nll_compare_paired_se_and_z(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "repro"))
+        import nll_eval
+
+        ref = {"pieces": [{"id": f"p{i}", "n_tokens": 100, "nll_sum": 200.0, "mean_nll": 2.0} for i in range(4)]}
+        cand = {"pieces": [{"id": f"p{i}", "n_tokens": 100, "nll_sum": 200.0 + (i - 1.5) * 0.1, "mean_nll": 2.0 + (i - 1.5) * 0.001} for i in range(4)]}
+        cmp = nll_eval.compare_records(ref, cand)
+        self.assertEqual(cmp["n_pieces"], 4)
+        self.assertAlmostEqual(cmp["delta_nll"], 0.0, places=6)
+        self.assertGreater(cmp["se"], 0.0)
+        self.assertAlmostEqual(cmp["z"], 0.0, places=6)
+
+    def test_ruler_prompt_builders_embed_all_targets(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "repro"))
+        import ruler_eval
+
+        p_mk, ans_mk = ruler_eval.build_mk_niah_prompt(4096, seed=7)
+        self.assertEqual(len(ans_mk), 4)
+        for v in ans_mk.values():
+            self.assertIn(v, p_mk)
+        p_vt, ans_vt = ruler_eval.build_vt_prompt(4096, seed=9)
+        self.assertIn(ans_vt, p_vt)
+        self.assertIn("X_FINAL", p_vt)

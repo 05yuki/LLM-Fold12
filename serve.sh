@@ -151,7 +151,7 @@ if [[ -z "${CUDA_HOME:-}" ]]; then
   if [[ -n "$_NVCC_BIN" ]]; then
     _CUDA_DIR="$(dirname "$(dirname "$_NVCC_BIN")")"
   else
-    _CUDA_DIR="$(ls -d /usr/local/cuda /usr/local/cuda-* 2>/dev/null | head -n 1 || true)"
+    _CUDA_DIR="$(ls -d /usr/local/cuda /usr/local/cuda-* "$HOME"/cuda-12.* "$HOME"/cuda-* 2>/dev/null | head -n 1 || true)"
   fi
   if [[ -n "$_CUDA_DIR" && -x "$_CUDA_DIR/bin/nvcc" ]]; then
     export CUDA_HOME="$_CUDA_DIR"

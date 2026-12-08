@@ -28,7 +28,7 @@ class TestVllmPlugin(unittest.TestCase):
         self.assertEqual(eps.get("llm_fold12"), "yuzuri_1cat.plugin:register")
         # Ensure sitecustomize.py is NOT packaged as a top-level module in wheels
         pkg_find = data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {})
-        self.assertEqual(pkg_find.get("include"), ["yuzuri_1cat*"])
+        self.assertEqual(pkg_find.get("include"), ["yuzuri_1cat*", "llm_fold12*"])
 
     def test_register_installs_finder_idempotently(self):
         with mock.patch.dict(os.environ, {}, clear=False):

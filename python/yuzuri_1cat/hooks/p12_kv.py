@@ -247,6 +247,33 @@ def get_escape_ring_stats(impl) -> dict[str, int]:
     }
 
 
+_PROM_ESC_DROPS = None
+_PROM_ESC_DROPS_INIT = False
+
+
+def _get_prom_esc_drops():
+    global _PROM_ESC_DROPS, _PROM_ESC_DROPS_INIT
+    if _PROM_ESC_DROPS_INIT:
+        return _PROM_ESC_DROPS
+    _PROM_ESC_DROPS_INIT = True
+    try:
+        from prometheus_client import Counter, REGISTRY
+
+        name = "llm_fold12_p12_kv_escape_drops_total"
+        existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name)
+        if existing is not None:
+            _PROM_ESC_DROPS = existing
+        else:
+            _PROM_ESC_DROPS = Counter(
+                name,
+                "Total p12-KV per-block escape pool overflows clamped to the 15-exponent window boundary",
+                ["kind"],
+            )
+    except Exception:
+        _PROM_ESC_DROPS = None
+    return _PROM_ESC_DROPS
+
+
 def _check_ring_overflow(impl, k_drop, v_drop, esc_per_block: int, num_tokens: int) -> None:
     """Check GPU drop counters periodically (or on prefill chunks) so per-block overflow is never silent."""
     calls = getattr(impl, "_p12_kv_pack_calls", 0) + 1
@@ -258,9 +285,20 @@ def _check_ring_overflow(impl, k_drop, v_drop, esc_per_block: int, num_tokens: i
     total_drop = kd + vd
     if total_drop <= 0:
         return
-    prev = getattr(impl, "_p12_kv_last_dropped", 0)
-    if total_drop > prev:
+    prev_k = getattr(impl, "_p12_kv_last_k_dropped", 0)
+    prev_v = getattr(impl, "_p12_kv_last_v_dropped", 0)
+    dk = max(0, kd - prev_k)
+    dv = max(0, vd - prev_v)
+    if dk > 0 or dv > 0:
+        impl._p12_kv_last_k_dropped = kd
+        impl._p12_kv_last_v_dropped = vd
         impl._p12_kv_last_dropped = total_drop
+        ctr = _get_prom_esc_drops()
+        if ctr is not None:
+            if dk > 0:
+                ctr.labels(kind="k").inc(dk)
+            if dv > 0:
+                ctr.labels(kind="v").inc(dv)
         msg = (
             f"[yuzuri-1cat] WARNING: p12-kv per-block escape pool overflowed "
             f"(k_dropped={kd}, v_dropped={vd}, esc_per_block={esc_per_block}). "

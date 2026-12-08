@@ -1,0 +1,185 @@
+Building CUDA kernels for sm_70 with <home>/cuda-12.8/bin/nvcc...
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+Built:
+-rwxrwxr-x 1 yuki yuki  2.0M 12月  8 22:57 <repo>/csrc/libp12_kv.so
+-rwxrwxr-x 1 yuki yuki  2.0M 12月  8 22:57 <repo>/csrc/libp12_moe.so
+-rwxrwxr-x 1 yuki yuki 1014K 12月  8 22:57 <repo>/csrc/libp12_ple.so
+-rwxrwxr-x 1 yuki yuki  2.1M 12月  8 22:57 <repo>/csrc/libp12_v2.so
+-rwxrwxr-x 1 yuki yuki  1.2M 12月  8 22:57 <repo>/csrc/libsm70_fp8_decode.so
+
+Using Python: <home>/1cat-20261111/.venv/bin/python
+Running unit tests...
+test_build_attn_metadata_skips_gpu_sync_when_mr_ovf_checked (test_1cat_main_compat.Test1CatMainCompat.test_build_attn_metadata_skips_gpu_sync_when_mr_ovf_checked)
+When ModelRunner already checked cpu_block_tables, build_attn_metadata must not touch GPU bt. ... ok
+test_eagle_prefill_end_last_rows_mode_no_oob (test_1cat_main_compat.Test1CatMainCompat.test_eagle_prefill_end_last_rows_mode_no_oob)
+Regression test: run_last_rows_prefill produces shape [num_reqs, k_w] while ... ok
+test_p12_kv_esc_per_block_scales_with_block_size (test_1cat_main_compat.Test1CatMainCompat.test_p12_kv_esc_per_block_scales_with_block_size) ... ok
+test_qsa_do_kv_cache_update_splits_overflow_slots (test_1cat_main_compat.Test1CatMainCompat.test_qsa_do_kv_cache_update_splits_overflow_slots)
+forward_kv_only calls impl.do_kv_cache_update directly; verify overflow slots never write OOB. ... ok
+test_qsa_head_pad_forwards_extra_kwargs (test_1cat_main_compat.Test1CatMainCompat.test_qsa_head_pad_forwards_extra_kwargs) ... ok
+test_qsa_head_pad_steps_aside_when_allow_pad_heads_present (test_1cat_main_compat.Test1CatMainCompat.test_qsa_head_pad_steps_aside_when_allow_pad_heads_present) ... ok
+test_split_full_cg_dispatch_and_eagle_multistep_bypass (test_1cat_main_compat.Test1CatMainCompat.test_split_full_cg_dispatch_and_eagle_multistep_bypass) ... ok
+test_v2_overflow_keeps_indexer_on_gpu_and_records_layer_n_gpu (test_1cat_main_compat.Test1CatMainCompat.test_v2_overflow_keeps_indexer_on_gpu_and_records_layer_n_gpu) ... [yuzuri-1cat] allocated 2-tier KV (v2) on cpu: GPU=10 blocks (0.00 GiB, indexer_gpu=0.00 GiB) + CPU_overflow=10 blocks (0.00 GiB phys)
+[yuzuri-1cat] cpu_overflow_kv (v2): emergency CPU overflow active
+ok
+test_v2_worker_n_gpu_matches_engine_core_split_exact (test_1cat_main_compat.Test1CatMainCompat.test_v2_worker_n_gpu_matches_engine_core_split_exact)
+Regression: v2 Worker n_gpu must match EngineCore _compute_split_for_config exactly ... [yuzuri-1cat] allocated 2-tier KV (v2) on cpu: GPU=93 blocks (0.00 GiB, indexer_gpu=0.00 GiB) + CPU_overflow=977 blocks (0.00 GiB phys)
+ok
+test_a_part_switched_changes_the_factors (test_compile_cache_factors.TestCompileCacheFactors.test_a_part_switched_changes_the_factors) ... ok
+test_digest_follows_the_sources (test_compile_cache_factors.TestCompileCacheFactors.test_digest_follows_the_sources) ... <repo>/tests/test_compile_cache_factors.py:21: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp93flexyf/a.py' mode='w' encoding='UTF-8'>
+  open(os.path.join(d, "a.py"), "w").write("x = 1\n")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+<repo>/tests/test_compile_cache_factors.py:24: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp93flexyf/a.py' mode='w' encoding='UTF-8'>
+  open(os.path.join(d, "a.py"), "w").write("x = 2\n")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+<repo>/tests/test_compile_cache_factors.py:26: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp93flexyf/note.txt' mode='w' encoding='UTF-8'>
+  open(os.path.join(d, "note.txt"), "w").write("not code\n")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+<repo>/tests/test_compile_cache_factors.py:28: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp93flexyf/note.txt' mode='w' encoding='UTF-8'>
+  open(os.path.join(d, "note.txt"), "w").write("still not code\n")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+ok
+test_parts_are_in_and_paths_are_out (test_compile_cache_factors.TestCompileCacheFactors.test_parts_are_in_and_paths_are_out) ... ok
+test_compute_split_basic (test_cpu_overflow_kv.TestCpuOverflowKV.test_compute_split_basic) ... ok
+test_compute_split_clamps_to_keep_gpu_blocks (test_cpu_overflow_kv.TestCpuOverflowKV.test_compute_split_clamps_to_keep_gpu_blocks) ... ok
+test_compute_split_zero_or_tiny (test_cpu_overflow_kv.TestCpuOverflowKV.test_compute_split_zero_or_tiny) ... ok
+test_two_tier_queue_never_spills_under_prefix_caching (test_cpu_overflow_kv.TestCpuOverflowKV.test_two_tier_queue_never_spills_under_prefix_caching) ... ok
+test_upstream_vllm_main_kv_cache_planning_hook (test_cpu_overflow_kv.TestCpuOverflowKV.test_upstream_vllm_main_kv_cache_planning_hook)
+Verify cpu_overflow_kv hooks upstream vLLM main kv_cache_planning.get_kv_cache_configs. ... [yuzuri-1cat] cpu_overflow_kv (upstream): total=1000 blocks (GPU=800, CPU_overflow=200, +2.00 GiB/GPU pinned RAM)
+ok
+test_bit_exact_four_distributions (test_p12_format_ref.TestP12FormatReference.test_bit_exact_four_distributions) ... ok
+test_fp8_e5m2_to_fp16_shift8_bit_identity (test_p12_format_ref.TestP12FormatReference.test_fp8_e5m2_to_fp16_shift8_bit_identity) ... ok
+test_p12_kv_sizes_invariant_across_block_sizes (test_p12_format_ref.TestP12FormatReference.test_p12_kv_sizes_invariant_across_block_sizes) ... ok
+test_sm70_fp16_exact_window_110_to_142 (test_p12_format_ref.TestP12FormatReference.test_sm70_fp16_exact_window_110_to_142) ... ok
+test_nll_compare_paired_se_and_z (test_p12_format_ref.TestReproAndMetrics.test_nll_compare_paired_se_and_z) ... ok
+test_ruler_prompt_builders_embed_all_targets (test_p12_format_ref.TestReproAndMetrics.test_ruler_prompt_builders_embed_all_targets) ... ok
+test_cpu_reference_p12_kv_pack_unpack_and_reclamation_bit_exact (test_p12_kv.TestP12KvLayoutCPU.test_cpu_reference_p12_kv_pack_unpack_and_reclamation_bit_exact)
+Pure-CPU reference verification of p12-KV bit layout, magic guard, and per-block reclamation (CI-verified). ... ok
+test_escape_ring_overflow_warns_and_strict_raises (test_p12_kv.TestP12KvLayoutCPU.test_escape_ring_overflow_warns_and_strict_raises) ... ok
+test_kv_shared_layer_reuses_donor_escape_pool (test_p12_kv.TestP12KvLayoutCPU.test_kv_shared_layer_reuses_donor_escape_pool)
+Two distinct TritonAttentionImpl instances sharing one kv_cache tensor must share the exact same escape pool. ... ok
+test_kv_spec_skips_non_triton_backend (test_p12_kv.TestP12KvLayoutCPU.test_kv_spec_skips_non_triton_backend) ... ok
+test_p12_kv_disabled_when_cpu_overflow_active (test_p12_kv.TestP12KvLayoutCPU.test_p12_kv_disabled_when_cpu_overflow_active) ... ok
+test_packed_bytes_and_elems_alignment (test_p12_kv.TestP12KvLayoutCPU.test_packed_bytes_and_elems_alignment) ... ok
+test_swiglu_hook_falls_back_when_bias_present (test_p12_kv.TestP12KvLayoutCPU.test_swiglu_hook_falls_back_when_bias_present) ... ok
+test_upstream_vllm_main_4d_split_and_hybrid_planning (test_p12_kv.TestP12KvLayoutCPU.test_upstream_vllm_main_4d_split_and_hybrid_planning)
+Verify upstream vLLM main 4D KV split helper and kv_cache_planning unify hook. ... ok
+test_bf16_decode_preserves_out_of_fp16_range_and_mq_magic_guard (test_p12_kv.TestP12KvProductionCUDA.test_bf16_decode_preserves_out_of_fp16_range_and_mq_magic_guard)
+IO_BF16=1 decode stages BF16 in smem without FP16 clamping (1e5 / 1e-12 survive), and q_len=4 guards 0xFF slots. ... ok
+test_check_cuda_raises_on_nonzero_error (test_p12_kv.TestP12KvProductionCUDA.test_check_cuda_raises_on_nonzero_error) ... ok
+test_inline_pack_unpack_bit_exact_and_multi_query_decode (test_p12_kv.TestP12KvProductionCUDA.test_inline_pack_unpack_bit_exact_and_multi_query_decode) ... ok
+test_per_block_escape_overflow_clamps_to_window_boundary (test_p12_kv.TestP12KvProductionCUDA.test_per_block_escape_overflow_clamps_to_window_boundary)
+When a per-block escape slice overflows, large outliers clamp to the window boundary (preserving sign) instead of zeroing. ... ok
+test_per_block_escape_reclamation_on_reuse (test_p12_kv.TestP12KvProductionCUDA.test_per_block_escape_reclamation_on_reuse)
+Reusing a KV block 50 times with outliers must reclaim its per-block escape slice with 0 drops and 0 bit errors. ... ok
+test_shared_kv_multi_query_shapes (test_p12_kv.TestP12KvProductionCUDA.test_shared_kv_multi_query_shapes)
+Verify Shared-KV Multi-Query FlashDecoding across q_len=1/4/8, D=128/256/512, SWA, softcap. ... ok
+test_uninitialized_garbage_slots_safe (test_p12_kv.TestP12KvProductionCUDA.test_uninitialized_garbage_slots_safe)
+Unwritten KV slots filled with 0xFF garbage must unpack to 0.0 without out-of-bounds ring reads. ... ok
+test_upstream_vllm_main_4d_packed_kv_pack_unpack_and_decode (test_p12_kv.TestP12KvProductionCUDA.test_upstream_vllm_main_4d_packed_kv_pack_unpack_and_decode)
+Verify p12-KV CUDA pack, unpack (0 bit mismatches), and q_len=4 decode on upstream vLLM main 4D KV layout. ... ok
+test_dispatch_shared_experts_across_vllm_generations (test_p12_moe_roundtrip.TestP12MoeFormatSpecCPU.test_dispatch_shared_experts_across_vllm_generations)
+_dispatch_shared_experts handles vLLM 0.34+ nn.Module, 1Cat 1.5.x .apply, and plain callables. ... ok
+test_per_expert_bimodal_and_outlier_roundtrip_bit_exact (test_p12_moe_roundtrip.TestP12MoeFormatSpecCPU.test_per_expert_bimodal_and_outlier_roundtrip_bit_exact) ... ok
+test_activation_and_dtype_guards (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_activation_and_dtype_guards)
+Strict activation guard rejects erf gelu and None; pack_moe_gpu rejects non-BF16. ... ok
+test_gpu_moe_bf16_decode_and_range_unpack (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_gpu_moe_bf16_decode_and_range_unpack)
+Native BF16 MoE decode kernel (p12_moe_fwd_bf16) and range unpack (p12_moe_unpack_range_bf16). ... ok
+test_gpu_moe_decode_and_prefill_match_bf16_fp32_ref (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_gpu_moe_decode_and_prefill_match_bf16_fp32_ref) ... ok
+test_gpu_moe_grouped_bit_exact_and_cuda_graph (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_gpu_moe_grouped_bit_exact_and_cuda_graph)
+Zero-sync GPU expert grouping matches ungrouped bit-for-bit across M=2..16, E>256, invalid IDs, and CUDA graphs. ... ok
+test_gpu_moe_prefill_wmma_escapes_and_multitile (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_gpu_moe_prefill_wmma_escapes_and_multitile)
+Fused SMEM-PRMT + FP16 WMMA prefill matches BF16->FP32 reference with CSR escapes, ... ok
+test_gpu_pack_moe_and_cuda_decode_bit_exact (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_gpu_pack_moe_and_cuda_decode_bit_exact) ... ok
+test_wmma_prefill_bitexact_subnorm_neg_shift_and_bimodal (test_p12_moe_roundtrip.TestP12MoeProductionCUDA.test_wmma_prefill_bitexact_subnorm_neg_shift_and_bimodal)
+WMMA FP16 prefill preserves subnormal, negative-shift, bimodal multi-window, and OOB escape BF16 weights. ... ok
+test_bit_exact_roundtrip_normal_and_edge_cases (test_p12_ple_roundtrip.TestP12PleRoundtrip.test_bit_exact_roundtrip_normal_and_edge_cases) ... ok
+test_compression_ratio (test_p12_ple_roundtrip.TestP12PleRoundtrip.test_compression_ratio) ... ok
+test_multishard_streaming_and_unaligned_tp_boundaries (test_p12_ple_roundtrip.TestP12PleRoundtrip.test_multishard_streaming_and_unaligned_tp_boundaries) ... ok
+test_output_dtypes_fp16_and_fp32 (test_p12_ple_roundtrip.TestP12PleRoundtrip.test_output_dtypes_fp16_and_fp32) ... ok
+test_qwen4_ngram_hook_end_to_end (test_p12_ple_roundtrip.TestP12PleRoundtrip.test_qwen4_ngram_hook_end_to_end) ... [yuzuri-1cat:p12_ple] packed 4/4 shards (256 rows): 0.00 GiB -> 0.00 GiB (-24.8%, esc=5)
+ok
+test_bit_exact_roundtrip_with_outliers_and_zeros (test_p12_roundtrip.TestP12FormatSpecCPU.test_bit_exact_roundtrip_with_outliers_and_zeros) ... ok
+test_bimodal_exp3_top15_lut_bit_exact (test_p12_roundtrip.TestP12ProductionCUDA.test_bimodal_exp3_top15_lut_bit_exact)
+Bimodal weights (50% dead rows at BF16 exp=3 + 50% normal) stay low-escape and bit-exact. ... ok
+test_gpu_bf16_zero_escape_null_rowptr (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_bf16_zero_escape_null_rowptr)
+Zero-escape BF16 tensors pass NULL rowptr to BF16 GEMV / act / unpack without illegal memory access. ... ok
+test_gpu_gemv_f16_vec8_m_lm_head (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_gemv_f16_vec8_m_lm_head)
+FP16 lm_head GEMV fast path (gemv_f16_vec8_m) matches exact FP32 reference. ... ok
+test_gpu_gemv_p12_bf16_and_act_match_bf16_fp32_ref (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_gemv_p12_bf16_and_act_match_bf16_fp32_ref)
+Native BF16 I/O kernels (gemv_p12_bf16 & gemv_p12_bf16_act_m) match BF16->FP32 reference. ... ok
+test_gpu_gemv_p12_h16_act_matches_bf16_fp32_ref (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_gemv_p12_h16_act_matches_bf16_fp32_ref)
+Fused gate_up + GeGLU/SwiGLU (M=1 and M=4) matches exact BF16->FP32 reference. ... ok
+test_gpu_gemv_p12_h16_matches_bf16_fp32_ref (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_gemv_p12_h16_matches_bf16_fp32_ref)
+Decode GEMV (M=1 and M=4) matches exact BF16->FP32 matmul within FP16 output precision. ... ok
+test_gpu_pack_and_cuda_decode_bit_exact (test_p12_roundtrip.TestP12ProductionCUDA.test_gpu_pack_and_cuda_decode_bit_exact)
+Production pack_gpu() -> CUDA decode_p12 (unpack_bf16_u16) matches original BF16 bits. ... ok
+test_l2_persistence_api_safe_across_arches (test_p12_roundtrip.TestP12ProductionCUDA.test_l2_persistence_api_safe_across_arches)
+p12_l2_persist_* API and pin_hot_state_l2 work cleanly on sm_80+ and no-op safely on sm_70/75. ... ok
+test_lm_head_p12_pack_apply_and_mtp_head_compat (test_p12_roundtrip.TestP12ProductionCUDA.test_lm_head_p12_pack_apply_and_mtp_head_compat)
+Untied ParallelLMHead p12 packing saves VRAM, keeps _SCRATCH clean, matches ref for M<=12 & M>12, ... [yuzuri-1cat:p12_linear] packed lm_head [512, 256]: 0.2 MiB -> 0.2 MiB (-0.1 MiB/GPU, esc=20)
+ok
+test_p12_cache_parallel_preadv_and_async_h2d_bit_exact (test_p12_roundtrip.TestP12ProductionCUDA.test_p12_cache_parallel_preadv_and_async_h2d_bit_exact)
+Parallel preadv load_tensors and double-buffered async H2D load_tensors_to_device ... ok
+test_pack_gpu_chunked_bit_identical_to_unchunked (test_p12_roundtrip.TestP12ProductionCUDA.test_pack_gpu_chunked_bit_identical_to_unchunked)
+Chunked pack_gpu (used for large lm_head) matches single-shot pack_gpu bit-for-bit. ... ok
+test_pack_gpu_rejects_non_bf16 (test_p12_roundtrip.TestP12ProductionCUDA.test_pack_gpu_rejects_non_bf16)
+pack_gpu rejects non-BF16 weights instead of silently truncating FP16. ... ok
+test_prefill_exp_shift_preserves_subnormals_without_overflow (test_p12_roundtrip.TestP12ProductionCUDA.test_prefill_exp_shift_preserves_subnormals_without_overflow)
+Prefill LUT exponent-shift unpack + cuBLAS FP32 alpha epilogue preserves 2e-8 weights. ... ok
+test_prefill_shift_no_splitk_inf_nan_and_m8_m12_fp32 (test_p12_roundtrip.TestP12ProductionCUDA.test_prefill_shift_no_splitk_inf_nan_and_m8_m12_fp32)
+Regression: prefill_shift>0 must not hit cuBLAS FP16 split-K inf/NaN, and M=8..12 must use FP32 FMA. ... ok
+test_sm70_m2_m4_fp32_subnormal_and_no_hfma2_overflow (test_p12_roundtrip.TestP12ProductionCUDA.test_sm70_m2_m4_fp32_subnormal_and_no_hfma2_overflow)
+M=2..4 GEMV and fused gate_up_act decode weights to FP32 and accumulate in FP32. ... ok
+test_small_linear_fp32_auto_promotion_heuristic (test_p12_roundtrip.TestP12ProductionCUDA.test_small_linear_fp32_auto_promotion_heuristic)
+High-subnormal small BF16 weights (>=1%) trigger FP32 promotion; clean weights stay FP16. ... ok
+test_v100_prefill_bitexact_wide_oob_neg_shift_and_bimodal (test_p12_roundtrip.TestP12ProductionCUDA.test_v100_prefill_bitexact_wide_oob_neg_shift_and_bimodal)
+V100 FP16 prefill stays bit-exact for OOB escapes, negative shifts, bimodal LUTs, and gate_up_act. ... ok
+test_fs_type_for_path_parses_proc_mounts (test_plan_launch.TestPlanLaunch.test_fs_type_for_path_parses_proc_mounts) ... ok
+test_large_dense_high_dim_lowers_util_bt_and_kb_automatically (test_plan_launch.TestPlanLaunch.test_large_dense_high_dim_lowers_util_bt_and_kb_automatically) ... ok
+test_qsa_1m_plans_full_overflow_on_78g_host (test_plan_launch.TestPlanLaunch.test_qsa_1m_plans_full_overflow_on_78g_host) ... ok
+test_qsa_auto_switches_to_overflow_at_512k_and_keeps_32k_on_gpu (test_plan_launch.TestPlanLaunch.test_qsa_auto_switches_to_overflow_at_512k_and_keeps_32k_on_gpu) ... ok
+test_util_never_exceeds_live_free_vram_when_gpu_partially_occupied (test_plan_launch.TestPlanLaunch.test_util_never_exceeds_live_free_vram_when_gpu_partially_occupied) ... ok
+test_vllm_cache_root_never_redirects_to_ntfs (test_plan_launch.TestPlanLaunch.test_vllm_cache_root_never_redirects_to_ntfs) ... ok
+test_find_lib_prefers_env_var_override (test_plugin.TestVllmPlugin.test_find_lib_prefers_env_var_override) ... ok
+test_pyproject_declares_vllm_general_plugin_entry_point (test_plugin.TestVllmPlugin.test_pyproject_declares_vllm_general_plugin_entry_point) ... ok
+test_register_installs_finder_idempotently (test_plugin.TestVllmPlugin.test_register_installs_finder_idempotently) ... ok
+test_register_respects_explicit_opt_out (test_plugin.TestVllmPlugin.test_register_respects_explicit_opt_out) ... ok
+test_bit_exact_hit_miss_evict_invalidate_fallback (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_bit_exact_hit_miss_evict_invalidate_fallback) ... ok
+test_p12_cpu_overflow_pack_unpack_and_bridge_exact (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_p12_cpu_overflow_pack_unpack_and_bridge_exact)
+p12 CPU overflow (-21.9% RAM/PCIe) round-trips through bridge & fallback bit-exact for BF16 range. ... ok
+test_p12_gpu_prefill_pack_and_double_buffered_unpack_exact (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_p12_gpu_prefill_pack_and_double_buffered_unpack_exact)
+GPU prefill pack -> scatter -> double-buffered gather/H2D/GPU unpack across >2 ring chunks. ... ok
+test_page_size_32_does_not_clamp_slots_below_target (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_page_size_32_does_not_clamp_slots_below_target) ... ok
+test_qsa_span_bridge_cuda_bit_exact (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_qsa_span_bridge_cuda_bit_exact)
+Verify single-call C++ p12_qsa_bridge_cuda matches reference KV gather bit-for-bit. ... ok
+test_qsa_span_unified_gpu_kv_zero_gmiss_bit_exact (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_qsa_span_unified_gpu_kv_zero_gmiss_bit_exact)
+Unified [n_gpu + hot_blocks] layout skips GPU->hot copies (gmiss==0) and stays bit-exact. ... ok
+test_shm_2rank_leader_follower_sync_and_p12_roundtrip (test_qsa_span_hot_cache.TestQsaSpanHotCache.test_shm_2rank_leader_follower_sync_and_p12_roundtrip)
+Concurrent leader/follower over unlinked /dev/shm mmap with atomic seq sync + p12 overflow. ... ok
+test_qsa_span_decode_step_fused_bit_exact (test_qsa_span_hot_cache.TestQsaSpanHotCacheFused.test_qsa_span_decode_step_fused_bit_exact) ... ok
+test_shm_mmap_2m_aligned_leader_follower (test_qsa_span_hot_cache.TestQsaSpanHotCacheFused.test_shm_mmap_2m_aligned_leader_follower) ... ok
+test_config_registry_aliases_when_absent (test_qwen4_config_compat.TestQwen4ConfigCompat.test_config_registry_aliases_when_absent) ... ok
+test_config_registry_respects_upstream_when_present (test_qwen4_config_compat.TestQwen4ConfigCompat.test_config_registry_respects_upstream_when_present) ... ok
+test_model_registry_aliases_when_absent (test_qwen4_config_compat.TestQwen4ConfigCompat.test_model_registry_aliases_when_absent) ... ok
+test_model_registry_respects_upstream_when_present (test_qwen4_config_compat.TestQwen4ConfigCompat.test_model_registry_respects_upstream_when_present) ... ok
+test_choose_splits_global (test_sm70_fp8_decode.TestSm70Fp8Decode.test_choose_splits_global) ... ok
+test_choose_splits_swa (test_sm70_fp8_decode.TestSm70Fp8Decode.test_choose_splits_swa) ... ok
+test_eager_backend (test_sm70_moe_inplace_compile.TestSm70MoeInplaceCompile.test_eager_backend) ... ok
+test_enforce_eager (test_sm70_moe_inplace_compile.TestSm70MoeInplaceCompile.test_enforce_eager) ... ok
+test_inductor_with_a_compile_mode (test_sm70_moe_inplace_compile.TestSm70MoeInplaceCompile.test_inductor_with_a_compile_mode) ... ok
+test_unknown_counts_as_inductor (test_sm70_moe_inplace_compile.TestSm70MoeInplaceCompile.test_unknown_counts_as_inductor) ... ok
+test_auto_scales_low_kv_heads (test_triton_decode_segments.TestTritonDecodeSegments.test_auto_scales_low_kv_heads) ... ok
+test_override_values (test_triton_decode_segments.TestTritonDecodeSegments.test_override_values) ... ok
+
+----------------------------------------------------------------------
+Ran 102 tests in 9.595s
+
+OK
+
+Tip: install as a vLLM plugin (no PYTHONPATH needed) with:
+  pip install --no-build-isolation --no-deps -e <repo>

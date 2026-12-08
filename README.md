@@ -4,10 +4,10 @@
 
 Point `MODEL=` at a supported unmodified Hugging Face BF16 `safetensors` checkpoint (see [Supported Engines & Architectures](#supported-engines--architectures)) to cut weight VRAM by ~25% with zero offline conversion. Weight storage and reconstruction are **lossless and bit-exact (`0` BF16 weight bit mismatches)** across all supported GPUs (SM70–SM120), including SM70/SM75 FP16 Tensor Core prefill via exact `[110, 142]` exponent shifting, multi-window FP32 accumulation, and FP32 out-of-range escape residuals (see [Precision Scope & Verification](#precision-scope--verification) for activation dtype, accumulation order, and SM70 `p12-KV` rounding details). Beyond basic 12-bit BF16 weight packing (cf. vLLM RFC #63626), LLM-Fold12 adds four production paths: (1) lossless BF16 weight prefill on SM70/SM75 FP16 Tensor Cores, (2) inline `p12-KV` paged cache compression, (3) zero-copy `p12-PLE` host embedding compression, and (4) 2-tier `p12` `memfd` CPU overflow KV.
 
-- **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM) `main` (`f3a1e1f5`, `96/96` CPU+CUDA unit tests PASS), and **RTX 5070 Ti 16GB (`sm_120` Blackwell, CUDA 13.1)** on **upstream `vllm 0.34.0`** via `vllm.general_plugins` auto-load (`51/51 PASS`).
+- **End-to-end serving verified**: **4× Tesla V100-SXM2-16GB (`sm_70`)** on [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM) `main` (`f3a1e1f5`, `102/102` CPU+CUDA unit tests PASS), and **RTX 5070 Ti 16GB (`sm_120` Blackwell, CUDA 13.1)** on **upstream `vllm 0.34.0`** via `vllm.general_plugins` auto-load (`51/51 PASS`).
 - **Multi-arch CI**: `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120` compile-verified in GitHub Actions alongside CPU format & seam unit tests.
 
-> **Naming, Plugin & Spec**: Repository / distribution: **LLM-Fold12** (`llm-fold12`) · Python package: `yuzuri_1cat` · vLLM plugin entry point: `vllm.general_plugins` (`llm_fold12 = yuzuri_1cat.plugin:register`) · Env prefix: `YUZURI_1CAT_*` (legacy `P12_*` aliases kept for compatibility). See [FORMAT.md](FORMAT.md) for the exact bit-level specification.
+> **Naming, Plugin & Spec**: Repository / distribution: **LLM-Fold12** (`llm-fold12`) · Python packages: `yuzuri_1cat` (and top-level `llm_fold12` alias) · vLLM plugin entry point: `vllm.general_plugins` (`llm_fold12 = yuzuri_1cat.plugin:register`, active once installed; set `YUZURI_1CAT=0` to disable, whereas `PYTHONPATH` / `_boot.py` requires opt-in `YUZURI_1CAT=1`) · Env prefix: `YUZURI_1CAT_*` (legacy `P12_*` aliases kept). See [FORMAT.md](FORMAT.md) for the bit-level spec and [tools/repro/setup_v100_sm70.log](tools/repro/setup_v100_sm70.log) for a dated 4× V100 `102/102 PASS` build/test log.
 
 ---
 
@@ -38,7 +38,9 @@ MODEL=/path/to/Qwen3.8-27B CTX=131072 MTP=3 ./serve.sh
 # 3. Verify cold prefill (cached_tokens == 0), post-TTFT decode speed, and needle recall (supports any lengths, e.g. 12K,40K,85K or 18.2K,89.0K,176.6K)
 python3 tools/bench.py --url http://127.0.0.1:8000 --chat --runs 2 --lengths 12K,40K,85K
 
-# 4. Reproduce Quality Check PPL and standalone CUDA kernel benchmarks
+# 4. Reproduce 24-piece NLL, RULER (MK-NIAH + 5-hop VT), Quality Check PPL, and CUDA kernel benchmarks
+python3 tools/repro/nll_eval.py score --url http://127.0.0.1:8000 --out nll.json
+python3 tools/repro/ruler_eval.py --url http://127.0.0.1:8000 --lengths 16K,64K
 python3 tools/repro/ppl_check.py --url http://127.0.0.1:8000 --model <served-name>
 python3 tools/repro/bench_kernels.py --ctx 98304 --iters 30
 ```
@@ -99,6 +101,19 @@ Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|
 - **LLM-Fold12 default `serve.sh` config (`P12_KV=1`, `torch.compile` ON, `131K` ctx, bit-exact prefill — same config as the `165.7 tok/s` / `493.6K` KV table row)**: **`PPL = 15.06`** (`nll = 2.7119`, delta `-0.0038` nats vs HF BF16 CPU reference).
 - *Note on raw non-templated prompts on `-it` models*: feeding raw text without `<|turn>user` pushes token logprobs into the `-20..-31` OOD tail where the 128-expert MoE router is chaotically bimodal (`~60` vs `~100`, reproducible even by 1-line `key.bfloat16().half(), value.bfloat16().half()` with `P12_KV=0`). Set `P12_KV=0` on V100 if you require strict 10-bit FP16 KV parity instead of 7-bit BF16 KV.
 
+### 24-Piece Paired NLL & RULER Long-Context Eval (`Gemma 4 31B-it` & `Qwen4-35B-A3B`, 4× V100)
+
+Reproducible via `tools/repro/nll_eval.py` (24 public-domain English + Japanese passages, `16,336` tokens on Gemma 4) and `tools/repro/ruler_eval.py` (cold `cached_tokens == 0` 4-key multi-needle `MK-NIAH` + 5-hop variable tracking `VT-5hop`):
+
+- **Gemma 4 31B-it SM70 `p12-KV` paired 24-piece NLL (`P12_KV=0` raw FP16 KV vs `P12_KV=1` + `MTP=3`)**:
+  `raw FP16 KV = 7.5389` vs `SM70 p12-KV + MTP3 = 7.5455` (**`ΔNLL = +0.0066 nats`, `SE = 0.0250`, `z = +0.35`** — statistically indistinguishable from zero across 24 pieces / 16,336 tokens; note bare non-templated passages on `-it` models compare `on` vs `off` only).
+- **Gemma 4 31B-it (`p12-KV=1, MTP=3`) RULER**:
+  - `16K` (`16,255 / 16,216` tok, cold): `MK-NIAH 4/4 PASS` (14.4s) · `VT-5hop PASS` (16.4s)
+  - `64K` (`65,392 / 65,353` tok, cold): `MK-NIAH 4/4 PASS` (79.0s) · `VT-5hop PASS` (82.5s) -> **`4/4 ALL PASS`**
+- **Qwen4-35B-A3B (`512K` 2-tier `memfd` `p12` overflow, `MTP=3`) RULER**:
+  - `32K` (`32,654 / 32,606` tok, cold, GPU tier): `MK-NIAH 4/4 PASS` (8.0s) · `VT-5hop PASS` (6.0s)
+  - `128K` (`130,935 / 130,887` tok, cold, CPU `memfd` `p12` overflow tier): `MK-NIAH 4/4 PASS` (52.7s) · `VT-5hop PASS` (49.4s) -> **`4/4 ALL PASS`**
+
 ### Quality Check (`Qwen4-35B-A3B`, 4× V100)
 
 All runs below launched via `serve.sh` with `MEM_GUARD=1` (systemd `MemoryMax`, `MemorySwapMax=0`, `choom -n 1000`, and a `MemAvailable` watchdog).
@@ -134,8 +149,8 @@ Warm load with `P12_CACHE=1` dropped from 59–66 s to **47.3 s** via 4-thread z
   - **Backend & mutual exclusion**: Hooks `TRITON_ATTN` only and is mutually exclusive with `cpu_overflow_kv` (`OVERFLOW_KV_GB > 0`). On SM80+, `serve.sh` uses FlashAttention-2/3 by default; pass `P12_KV=1 ./serve.sh` to select `TRITON_ATTN` + `p12-KV`.
   - **SM80+ (`--dtype bfloat16`)**: Bit-exact for BF16 K/V, staging `uint16_t` BF16 in shared memory during decode without FP16 clamping.
   - **SM70 / SM75 (`--dtype half`)**: Rounds FP16 K/V (10-bit mantissa) to BF16 (7-bit mantissa via `f32_to_bf16_rn`) — **not** bit-exact against FP16 KV.
-  - **Per-block escape pool, KV sharing, overflow clamping, CUDAGraph & MTP**: Each `(physical_block, kv_head)` owns `YUZURI_1CAT_P12_KV_ESC_PER_BLOCK` entries (default `max(32, block_size * 2)` = `8 B/token` (`128 B` per 16-token block / `512 B` per 64-token block) = `2.0%` of packed `D=256` KV, allocated outside vLLM's KV budget on first forward; net VRAM savings including the pool are **15.6%** at `D=128`, **20.3%** at `D=256`, **22.7%** at `D=512`). Pools are keyed by physical `kv_cache` backing storage so KV-sharing layers (e.g. Gemma 4 `is_kv_shared_layer`) read the donor layer's pool. Cursors reset automatically on block reuse (`slot % block_size == 0`); if a single block overflows, high outliers (`e > base + 14`) clamp to the 15-exponent window boundary (preserving sign) while incrementing `esc_drop[0]` and warning to `stderr` (or raising under `YUZURI_1CAT_P12_KV_STRICT=1`). Under full CUDAGraph replay, `_choose_splits` is fixed at capture time and `_check_ring_overflow` runs on eager/prefill steps; rejected MTP draft slots on non-zero offsets hold their escape entries until block reuse.
-- **Verification scope**: CPU + CUDA GPU unit tests pass on both **SM70 (4× V100, `96/96 PASS`)** and **SM120 (RTX 5070 Ti, `51/51 PASS`)**. GitHub Actions CI runs the CPU/format-reference, upstream-seam & compile-hook tests and compiles all 5 CUDA kernels across `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`. End-to-end serving is verified on both **`1Cat-vLLM main` (`f3a1e1f5`, 4× V100 `sm_70`)** and **upstream `vllm 0.34.0` (single RTX 5070 Ti `sm_120`, plugin auto-load)**.
+  - **Per-block escape pool, KV sharing, overflow clamping, CUDAGraph & MTP**: Each `(physical_block, kv_head)` owns `YUZURI_1CAT_P12_KV_ESC_PER_BLOCK` entries (default `max(32, block_size * 2)` = `8 B/token` (`128 B` per 16-token block / `512 B` per 64-token block) = `2.0%` of packed `D=256` KV, allocated outside vLLM's KV budget on first forward; net VRAM savings including the pool are **15.6%** at `D=128`, **20.3%** at `D=256`, **22.7%** at `D=512`). Pools are keyed by physical `kv_cache` backing storage so KV-sharing layers (e.g. Gemma 4 `is_kv_shared_layer`) read the donor layer's pool. Cursors reset automatically on block reuse (`slot % block_size == 0`); if a single block overflows, high outliers (`e > base + 14`) clamp to the 15-exponent window boundary (preserving sign) while incrementing `esc_drop[0]` and warning to `stderr`, incrementing the Prometheus counter `llm_fold12_p12_kv_escape_drops_total{kind="k"|"v"}` (when `prometheus_client` is installed), or raising under `YUZURI_1CAT_P12_KV_STRICT=1`. Under full CUDAGraph replay, `_choose_splits` is fixed at capture time and `_check_ring_overflow` runs on eager/prefill steps; rejected MTP draft slots on non-zero offsets hold their escape entries until block reuse.
+- **Verification scope**: CPU + CUDA GPU unit tests pass on both **SM70 (4× V100, `102/102 PASS`)** and **SM120 (RTX 5070 Ti, `51/51 PASS`)**. GitHub Actions CI runs the CPU/format-reference, upstream-seam & compile-hook tests and compiles all 5 CUDA kernels across `sm_70`, `sm_75`, `sm_80`, `sm_89`, `sm_90`, and `sm_120`. End-to-end serving is verified on both **`1Cat-vLLM main` (`f3a1e1f5`, 4× V100 `sm_70`)** and **upstream `vllm 0.34.0` (single RTX 5070 Ti `sm_120`, plugin auto-load)**.
 
 ---
 
@@ -147,7 +162,7 @@ Core `p12` linear, MoE, and KV hooks attach via seam-checked runtime hooks (`pyt
 2. **`p12_moe` + `csrc/p12_moe.cu` + `_p12_cache.py`** — Hooks `UnquantizedFusedMoEMethod` (both `unquantized_fused_moe_method` and legacy `layer`) for gated MoE (`silu` / `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`) with zero-sync GPU expert grouping on decode, fused SMEM-PRMT + FP16 WMMA (`MT=128, BK=64`) on SM70 prefill, and 4-thread `os.preadv` + double-buffered pinned async H2D disk cache loading.
 3. **`p12_kv` + `csrc/p12_kv.cu`** — 12-bit BF16-precision KV cache inside `TRITON_ATTN` (5D `1Cat-vLLM` layout + 4D upstream `vllm` `main` `55298a8` `customize_spec` layout) + Shared-KV Multi-Query cooperative FlashDecoding.
 4. **`sm70_fp8_decode` + `csrc/sm70_fp8_decode.cu`**, **`triton_gemm_prefill`**, **`triton_decode_segments`** — SM70/SM75 `TRITON_ATTN` decode & prefill kernels (disabled automatically on SM80+).
-5. **`cpu_overflow_kv` & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier KV overflow with inline `p12` compression (`-21.9%` RAM & PCIe, GPU pack + double-buffered GPU unpack), 2-rank `memfd_create` + `SCM_RIGHTS` sharing with 2 MiB VA-aligned PMD hugepage `mmap` (`p12_shm_mmap_aligned`), and power-of-2 hybrid KV block scaling (`kv_cache_utils` + upstream `kv_cache_planning`).
+5. **`cpu_overflow_kv` (`cpu_overflow/{_shm_p12,_core_seams,_qsa_hot_cache,_qsa_seam,_v2_graphs}.py`) & `hybrid_kv_page_scale`** — O(1) GPU-first 2-tier KV overflow with inline `p12` compression (`-21.9%` RAM & PCIe, GPU pack + double-buffered GPU unpack), 2-rank `memfd_create` + `SCM_RIGHTS` sharing with 2 MiB VA-aligned PMD hugepage `mmap` (`p12_shm_mmap_aligned`), and power-of-2 hybrid KV block scaling (`kv_cache_utils` + upstream `kv_cache_planning`).
 6. **`sm70_moe_inplace_compile` & `compile_cache_factors`** — Under Inductor the stock SM70 MoE's in-place output stays off ([1Cat-vLLM#1664](https://github.com/1CatAI/1Cat-vLLM/issues/1664)); `--enforce-eager` and the eager backend keep 1Cat's choice. vLLM's `torch.compile` cache key gains the `YUZURI_1CAT_*` variables that choose the hooks and a digest of the package's Python sources, so artifacts compiled without the package, or with other hooks on, are not loaded.
 
 ## Related Work & Inspiration
