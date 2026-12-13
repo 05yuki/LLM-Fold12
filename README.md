@@ -99,6 +99,29 @@ Evaluated on the same 214-token assistant turn (`<|turn>user ... <|turn>model <|
 
 ---
 
+## Cross-Vendor Vulkan / Metal Backend (`vulkan/p12_vulkan.py`)
+
+For non-CUDA GPUs and GPU-less CI verification, `vulkan/p12_vulkan.py` implements the exact `FORMAT.md` Section 2 `p12` weight layout in pure 32-bit WGSL compute shaders via `wgpu` (compiling to Vulkan SPIR-V on Linux/Windows and Metal on macOS, with zero CUDA or `glslc` dependency):
+
+- **Operations**: bit-exact `p12_unpack`, fused `p12_gemv` (128-bit `vec4<u32>` `sm` + `vec2<u32>` `ex` coalesced loads, branchless register LUT, `subgroupAdd` warp reduction, 32-lane parallel CSR escapes, plus portable workgroup-reduction fallback for CPU/non-subgroup devices), and `TM=4` register-tiled `p12_gemm` for prefill/batch inference.
+- **CPU emulation without a GPU**: runs bit-exact unpack, GEMV, and GEMM (`M=1, 3, 7, 16`) tests on Mesa Lavapipe (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`).
+
+| Device / Backend | Shape (BF16 -> P12) | Unpack Mismatches | BF16 GEMV | P12 GEMV (eff / raw BW) | Speedup | P12 GEMM (`M=16`) |
+|---|---|---:|---|---|---:|---|
+| **Mesa Lavapipe (CPU Vulkan)** | `256×512` (24.5% saved) | **0** | ref (`2.38e-7`) | exact (`2.38e-7`) | — | `M=1,3,7,16` PASS |
+| **Apple M6 (Metal)** | `4096×4096` (`34 MB -> 25 MB`) | **0** | `0.289 ms` (`116 GB/s`) | **`0.160 ms`** (`210.4 / 158.0 GB/s`) | **1.81×** | — |
+| **Apple M6 (Metal)** | `8192×4096` (`67 MB -> 50 MB`) | **0** | `0.578 ms` (`116 GB/s`) | **`0.380 ms`** (`176.4 / 132.5 GB/s`) | **1.52×** | `1.352 ms` (`0.79 TFLOP/s`) |
+| **Apple M6 (Metal, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `2.059 ms` (`130 GB/s`) | **`1.573 ms`** (`170.7 / 128.2 GB/s`) | **1.31×** | — |
+| **RTX 5070 Ti (Vulkan)** | `8192×4096` (`67 MB -> 50 MB`) | **0** | `0.088 ms` (`763 GB/s`) | **`0.042 ms`** (`1,601 / 1,202 GB/s`) | **2.10×** | `0.436 ms` (`2.47 TFLOP/s`) |
+| **RTX 5070 Ti (Vulkan, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `0.674 ms` (`398 GB/s`) | **`0.246 ms`** (`1,093 / 821 GB/s`) | **2.75×** | — |
+
+```bash
+pip install wgpu numpy
+python -m unittest -v tests/test_p12_vulkan.py
+```
+
+---
+
 ## Precision Scope (What Is and Isn't Bit-Exact)
 
 - **Packed linear & MoE expert weights (all GPUs)**: Stored bit-for-bit in 12-bit `p12` Top-15 Exponent LUT planes + CSR escape tables (`-0.0` normalized to `+0.0`). Non-BF16 checkpoints and unsupported MoE activations (only `silu` and `gelu_pytorch_tanh` are fused) automatically step aside. Directly verified on GPU (`tests/test_p12_roundtrip.py`, `tests/test_p12_moe_roundtrip.py`: **0 bit mismatches**, including `1e-20` and `1e8` outliers).
