@@ -1,12 +1,13 @@
 # LLM-Fold12 (`p12` / `p12-KV`) Bit-Level Format Specification
 
-This document specifies the exact bit layouts implemented by `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_kv.cu`, and `csrc/sm70_fp8_decode.cu`.
+This specification covers linear and MoE weights, GPU KV blocks, FP8 decode and per-layer embeddings.
+See [precision and test coverage](docs/precision.md) for runtime behavior and [the CUDA sources](csrc/) for the implementations.
 
 ---
 
 ## 1. BF16 Bit Layout Recap
 
-Every IEEE-754 `bfloat16` value occupies 16 bits (`uint16_t b`):
+Each `bfloat16` value occupies 16 bits (`uint16_t b`).
 
 ```text
 Bit:    15   14 13 12 11 10  9  8    7  6  5  4  3  2  1  0
@@ -15,7 +16,9 @@ Bit:    15   14 13 12 11 10  9  8    7  6  5  4  3  2  1  0
       +----+-----------------------+------------------------+
 ```
 
-In trained LLM BF16 weights and KV activations, the 8-bit exponent `E` has ~2.6 bits of entropy: 99.97–99.985% of all elements fall within just **15 distinct non-zero exponent values**, while `S` and `M` are nearly uniform and incompressible.
+The format preserves the sign and seven fraction bits. It represents the exponent using a four-bit code.
+Weights use a lookup table. KV vectors use a contiguous exponent window with a bounded escape pool.
+Actual storage depends on the number of exceptions and the metadata described below.
 
 ---
 
@@ -50,7 +53,7 @@ Used by `p12_linear` (`csrc/p12_v2.cu`) and `p12_moe` (`csrc/p12_moe.cu`).
    - Stores the exact BF16 value widened losslessly to `float32` (`ebits.view(torch.bfloat16).float()`, read as `const float* eval` in CUDA) for any non-zero element whose exponent is not in `exp_lut[0..14]` (typically 0.01–0.03% of elements).
    - `-0.0` (`0x8000`) is normalized to `+0.0` (`0x0000`) during packing.
 
-### 3-Instruction Register Decode (per element)
+### Register decode for one element
 
 ```c
 uint32_t e = (code < 8) ? ((lut_lo >> (code * 8)) & 0xFFu)
@@ -60,13 +63,19 @@ uint32_t f32_bits = (code == 15u) ? 0u
 float val = __uint_as_float(f32_bits);
 ```
 
-After the dense main loop accumulates `sm` + `ex`, any CSR escapes for row `r` (`rowptr[r] .. rowptr[r+1]`) add `ev[k] * x[ecol[k]]` in FP32. Total storage is **12 bits/weight + ~0.02% CSR overhead** (~24.9% VRAM reduction vs BF16, 0 bit mismatches).
+After the dense loop, each escape in `rowptr[r] .. rowptr[r+1]` contributes `ev[k] * x[ecol[k]]` in FP32.
+
+For one matrix with the layout above, the two planes occupy `1.5 * rows * cols` bytes.
+Add 16 bytes for the lookup table, `4 * (rows + 1)` bytes for row pointers and `8 * nnz` bytes for escape columns and values.
+The 25% reduction applies to the planes alone. Metadata and alignment reduce the net savings.
 
 ---
 
 ## 3. `p12-KV` Inline Paged KV Format
 
-Used by `p12_kv` (`csrc/p12_kv.cu`) inside vLLM's paged `kv_cache[num_blocks, 2, block_size, num_kv_heads, packed_elems]`.
+The `p12_kv` hook uses [`csrc/p12_kv.cu`](csrc/p12_kv.cu).
+The five-dimensional layout below uses `kv_cache[num_blocks, 2, block_size, num_kv_heads, packed_elems]`.
+The hook also accepts a four-dimensional upstream layout. Both use the same per-vector record.
 
 Each `(block, slot, kv_head)` vector of dimension `D` (`D in {128, 256, 512}`) is packed inline into a **16-byte-aligned** record of `packed_bytes(D) = align16(D + D/2 + 16)` bytes:
 
@@ -82,17 +91,30 @@ D + D/2          16          meta (uint4, 16-byte aligned):
                                meta.w = 0x5031324B ("P12K" magic guard)
 ```
 
-- **Storage per vector** (packed inline bytes; net savings below include the 8 B/token per-block escape pool allocated outside vLLM's KV budget on first forward):
+- **Storage per K or V vector.** The examples include the default escape pool for 16- or 64-token blocks.
+  They exclude the separate block cursors, drop counters and allocator overhead.
   - `D = 128`: `208 B` inline (`+8 B` pool = `216 B`) vs `256 B` (**15.6% net saved**)
   - `D = 256`: `400 B` inline (`+8 B` pool = `408 B`) vs `512 B` (**20.3% net saved**)
   - `D = 512`: `784 B` inline (`+8 B` pool = `792 B`) vs `1024 B` (**22.7% net saved**)
 - **Per-Block Self-Reclaiming Escape Pool (`esc_pool[num_blocks * num_kv_heads * esc_per_block]`, `uint32_t`)**:
-  - Each `(physical_block, kv_head)` owns a fixed slice of `esc_per_block` entries (`YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`, default `max(32, block_size * 2)` = `32` entries / `128 B` per 16-token block on 1Cat-vLLM, or `128` entries / `512 B` per 64-token block on upstream `vllm 0.34.0` — an invariant `8 B/token` = `2.0%` of packed `D=256` KV, `>20×` headroom over the ~0.015% real escape rate). Pools are keyed by physical `kv_cache` backing storage so KV-sharing layers (e.g. Gemma 4 `is_kv_shared_layer`) read the donor layer's escape pool.
+  - K and V use separate pools. Each physical block and KV head gets `max(32, block_size * 2)` entries per pool by default.
+    Override this with `YUZURI_1CAT_P12_KV_ESC_PER_BLOCK`.
+    A 16-token block gets 32 entries (128 bytes). A 64-token block gets 128 entries (512 bytes).
+    Layers sharing the same KV backing storage also share escape pools.
   - Each entry packs `(dim << 16) | raw_bf16_u16`, and `meta.y` stores the absolute offset `bh_idx * esc_per_block + local_cur` inside `esc_pool`.
-  - **Automatic reclamation on block reuse**: Before packing, `p12_kv_reset_reused_blocks_kernel` resets `esc_blk_cur[pblk * num_kv_heads + h] = 0` for any token landing on slot 0 of a physical block (`flat_slot % block_size == 0`) on the same CUDA stream, so reused KV blocks reclaim their escape slice automatically with zero race during prefill and no monotonic saturation over long-running servers.
+  - Writing slot zero resets the block cursor on the packing stream. Rejected MTP draft slots can retain entries until the block is reused.
   - Unwritten slots (e.g., `0xFF` garbage in freshly allocated blocks) fail `meta.w == P12_KV_MAGIC` and decode cleanly to `0.0` without touching `esc_pool` (enforced in unpack, single-query decode, and multi-query decode).
-  - If a single `(block, kv_head)` slice ever exceeds `esc_per_block`, overflowed high-magnitude outliers (`e > base + 14`) are clamped to the 15-exponent window boundary (`code = 14`, `mantissa = 0x7F`, preserving sign) rather than zeroed to `0.0`, while incrementing `esc_drop[0]`; Python monitors `esc_drop[0]` periodically on eager/prefill steps (not during CUDAGraph replay), logging a warning to `stderr` (or raising `RuntimeError` under `YUZURI_1CAT_P12_KV_STRICT=1`).
-- **Precision note**: Bit-exact for BF16 KV (`--dtype bfloat16` on SM80+, staging `uint16_t` BF16 in shared memory during decode without FP16 clamping); on SM70/SM75 (`--dtype half`), upstream FP16 K/V (10-bit mantissa) is rounded to BF16 (7-bit mantissa via `f32_to_bf16_rn`). Mutually exclusive with `cpu_overflow_kv` (`OVERFLOW_KV_GB > 0`).
+  - If a vector's escapes exceed the remaining capacity, the kernel records zero escapes for that vector and increments `esc_drop[0]` by the number dropped.
+    Values above the exponent window clamp to code 14 with fraction `0x7F` and the original sign.
+    Values below the window retain code 15 and decode to zero.
+
+### Precision and monitoring
+
+With no dropped escapes, finite BF16 inputs round-trip except for `-0.0`, which becomes `+0.0`.
+FP16 inputs round to BF16 before packing. Unpacking cannot restore the discarded fraction bits.
+The Python hook checks for dropped escapes during eager execution and prefill.
+It warns by default and raises on detection with `YUZURI_1CAT_P12_KV_STRICT=1`.
+Detection can be delayed during CUDA graph replay. See [monitoring](docs/precision.md#escape-overflow).
 
 ---
 
@@ -120,4 +142,5 @@ Each shard `[rows, D]` (`D % 4 == 0`, Qwen4 `D = 128`) is packed on-the-fly duri
 4. **`esc_bitmap` (`uint8_t[(rows + 7) / 8]`)**: 1 bit per row; `0` skips escape lookup for >97% of rows (`0.125 B/row`, replacing a `4 B/row` CSR `rowptr`).
 5. **Sorted Escape Triples (`esc_row` `int32[nnz]`, `esc_col` `uint16[nnz]`, `esc_val` `uint16[nnz]` raw BF16 bits)**: binary-searched only when `esc_bitmap` is set.
 
-Total storage is **~1.5005 bytes/elem (~24.9% saved vs BF16, `38.15 GiB -> ~28.65 GiB`, 0 bit mismatches)**, supporting both CPU multi-shard gather (`p12_ple_gather_cpu`) and CUDA/UVA single-table gather (`p12_ple_gather_cuda`) to BF16, FP16, or FP32.
+The Qwen4 example used about 28.65 GiB of packed PLE storage for 38.15 GiB of BF16 data.
+The CPU multi-shard gather (`p12_ple_gather_cpu`) and CUDA/UVA single-table gather (`p12_ple_gather_cuda`) support BF16, FP16 and FP32 output.
