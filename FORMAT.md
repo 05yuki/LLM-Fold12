@@ -153,3 +153,14 @@ Each shard `[rows, D]` (`D % 4 == 0`, Qwen4 `D = 128`) is packed on-the-fly duri
 
 The Qwen4 example used about 28.65 GiB of packed PLE storage for 38.15 GiB of BF16 data.
 The CPU multi-shard gather (`p12_ple_gather_cpu`) and CUDA/UVA single-table gather (`p12_ple_gather_cuda`) support BF16, FP16 and FP32 output.
+
+## Vulkan and Metal weight buffers
+
+The [WGSL backend](vulkan/p12_vulkan.py) implements the weight layout in section 2.
+Decode codes with the LUT stored alongside the matrix. The NumPy and PyTorch packers
+can assign different code numbers to the same exponents.
+The WGSL packer accepts positive widths divisible by eight. For GEMV and GEMM only,
+the runtime pads an incomplete 16-column vector with eight zeros and code 15.
+CSR indices and the original packed buffers stay unchanged.
+The subgroup kernels require a fixed width of 32. Other widths and unknown limits
+use workgroup reductions.

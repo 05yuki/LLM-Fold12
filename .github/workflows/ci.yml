@@ -17,7 +17,7 @@ jobs:
       - name: Check undefined Python names
         run: |
           python -m pip install ruff
-          ruff check --select F821 python
+          ruff check --select F821 python vulkan tests/test_p12_vulkan.py
       - name: Install CPU PyTorch & plugin (editable)
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -56,3 +56,23 @@ jobs:
             done
             nvcc -O3 -arch="${arch}" --shared -Xcompiler "-fPIC -fopenmp" csrc/p12_ple.cu -o "/tmp/p12_ple_${arch}.so"
           done
+
+  test-vulkan-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run WGSL kernels on Mesa Lavapipe
+        env:
+          FOLD12_REQUIRE_LAVAPIPE: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+          python -m pip install numpy wgpu==0.33.0
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          export VK_ICD_FILENAMES="${icds[0]}"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          python -m unittest discover -s tests -p test_p12_vulkan.py -v

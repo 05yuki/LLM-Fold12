@@ -48,9 +48,27 @@ The configured limit was 1,048,576 tokens. The longest reported prompt in that c
 
 See [long prompts, baselines and kernel timings](docs/benchmarks.md) for the individual measurements.
 
+## Vulkan and Metal
+
+[Standalone WGSL kernels](vulkan/p12_vulkan.py) run through wgpu on Vulkan and Metal.
+They unpack BF16 weights and compute GEMV and batched GEMM directly from p12.
+The vLLM serving plugin and KV cache still require CUDA.
+
+See [kernel measurements](docs/benchmarks.md#vulkan-and-metal) for Apple M6 and RTX 5070 Ti results.
+To test from a source checkout, install the optional dependencies and run the suite.
+
+```bash
+python -m pip install numpy wgpu==0.33.0
+python -m unittest discover -s tests -p test_p12_vulkan.py -v
+```
+
+The CPU test uses Mesa Lavapipe. Set `FOLD12_REQUIRE_LAVAPIPE=1` to require a Vulkan CPU adapter.
+Set `FOLD12_GPU_BENCH=1` to include the correctness checks and benchmark on a Vulkan or Metal GPU.
+Check the test log for skipped adapters.
+
 ## Quick start
 
-Start in a Python 3.10+ environment with CUDA-enabled PyTorch and a [compatible serving engine](docs/runtime.md).
+For CUDA serving, start in a Python 3.10+ environment with CUDA-enabled PyTorch and a [compatible serving engine](docs/runtime.md).
 You also need an NVIDIA GPU, `nvidia-smi`, a CUDA toolkit with `nvcc` and a host compiler with OpenMP support.
 
 ### Build

@@ -130,3 +130,20 @@ For a 14,336 × 5,120 matrix, `gemv_p12_bf16` produced the following timings on 
 |---:|---:|---:|---:|---:|
 | 1 | 0.136 ms | 0.175 ms | 809.6 GB/s | 1.28× |
 | 4 | 0.136 ms | 0.182 ms | 812.5 GB/s | 1.34× |
+
+## Vulkan and Metal
+
+These standalone kernel measurements were recorded at `19f3cae` before the alignment and subgroup checks changed.
+GEMV speedup compares the BF16 and p12 kernels on the same device.
+Effective bandwidth counts the original BF16 bytes. Raw bandwidth counts the packed bytes.
+Unpack comparisons normalize signed zero. GEMV and GEMM use FP32 accumulation.
+The CPU row reports absolute error against an FP32 reference.
+
+| Device / Backend | Shape (BF16 -> P12) | Unpack Mismatches | BF16 GEMV | P12 GEMV (eff / raw BW) | Speedup | P12 GEMM (`M=16`) |
+|---|---|---:|---|---|---:|---|
+| **Mesa Lavapipe (CPU Vulkan)** | `256×512` (24.5% saved) | **0** | ref (`2.38e-7`) | max error `2.38e-7` | — | `M=1,3,7,16` PASS |
+| **Apple M6 (Metal)** | `4096×4096` (`34 MB -> 25 MB`) | **0** | `0.289 ms` (`116 GB/s`) | **`0.160 ms`** (`210.4 / 158.0 GB/s`) | **1.81×** | — |
+| **Apple M6 (Metal)** | `8192×4096` (`67 MB -> 50 MB`) | **0** | `0.578 ms` (`116 GB/s`) | **`0.380 ms`** (`176.4 / 132.5 GB/s`) | **1.52×** | `1.352 ms` (`0.79 TFLOP/s`) |
+| **Apple M6 (Metal, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `2.059 ms` (`130 GB/s`) | **`1.573 ms`** (`170.7 / 128.2 GB/s`) | **1.31×** | — |
+| **RTX 5070 Ti (Vulkan)** | `8192×4096` (`67 MB -> 50 MB`) | **0** | `0.088 ms` (`763 GB/s`) | **`0.042 ms`** (`1,601 / 1,202 GB/s`) | **2.10×** | `0.436 ms` (`2.47 TFLOP/s`) |
+| **RTX 5070 Ti (Vulkan, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `0.674 ms` (`398 GB/s`) | **`0.246 ms`** (`1,093 / 821 GB/s`) | **2.75×** | — |
