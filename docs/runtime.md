@@ -14,13 +14,16 @@ python3 -m pip install --no-build-isolation --no-deps -e .
 
 Alternatively, `INSTALL_PLUGIN=1 ./setup.sh` builds and installs in one step.
 The `llm-fold12` distribution exposes `yuzuri_1cat` and the `llm_fold12` alias.
-vLLM discovers `llm_fold12 = yuzuri_1cat.plugin:register` through `vllm.general_plugins`.
-Set `YUZURI_1CAT=0` to disable automatic activation. The separate `PYTHONPATH` bootstrap needs `YUZURI_1CAT=1`.
+vLLM discovers `llm_fold12 = llm_fold12:register` through `vllm.general_plugins`.
+**Upgrade note.** Installation alone leaves hooks disabled. Set `LLM_FOLD12=1` for direct launches.
+The plugin and PYTHONPATH bootstrap still accept `YUZURI_1CAT=1`. The launcher enables hooks itself.
+For runtime settings, `LLM_FOLD12_*` overrides the corresponding `YUZURI_1CAT_*` at startup.
+For nonstandard Python headers, set `CPATH` explicitly before launching.
 
 Direct plugin example for four V100 GPUs with 1Cat-vLLM:
 
 ```bash
-YUZURI_1CAT_P12_LINEAR=1 YUZURI_1CAT_P12_MOE=1 YUZURI_1CAT_P12_KV=1 \
+LLM_FOLD12=1 LLM_FOLD12_P12_LINEAR=1 LLM_FOLD12_P12_MOE=1 LLM_FOLD12_P12_KV=1 \
   vllm serve /path/to/gemma-4-26B-A4B-it --dtype half --kv-cache-dtype float16 --attention-backend TRITON_ATTN --tensor-parallel-size 4
 ```
 

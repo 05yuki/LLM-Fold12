@@ -110,7 +110,7 @@ def save_tensors(
         free_bytes = 0
     if free_bytes < total_bytes + _MIN_FREE_MARGIN_BYTES:
         print(
-            f"[yuzuri-1cat:p12_cache] skip saving {name} "
+            f"[LLM-Fold12:p12_cache] skip saving {name} "
             f"(need {total_bytes / (1 << 30):.2f} GiB + 4 GiB margin, "
             f"free {free_bytes / (1 << 30):.2f} GiB)",
             flush=True,
@@ -159,7 +159,7 @@ def save_tensors(
                 tp.unlink(missing_ok=True)
             except OSError:
                 pass
-        print(f"[yuzuri-1cat:p12_cache] save {name} failed: {e}", flush=True)
+        print(f"[LLM-Fold12:p12_cache] save {name} failed: {e}", flush=True)
         return False
 
 
@@ -362,7 +362,7 @@ def load_tensors(
                     out[k] = t.pin_memory()
         return out, dict(manifest.get("meta") or {})
     except Exception as e:
-        print(f"[yuzuri-1cat:p12_cache] load {name} failed ({e}); falling back to on-the-fly", flush=True)
+        print(f"[LLM-Fold12:p12_cache] load {name} failed ({e}); falling back to on-the-fly", flush=True)
         return None
 
 
@@ -435,5 +435,5 @@ def load_tensors_to_device(
         torch.cuda.current_stream(device).wait_stream(copy_stream)
         return out, dict(manifest.get("meta") or {})
     except Exception as e:
-        print(f"[yuzuri-1cat:p12_cache] load_to_device {name} failed ({e}); falling back to on-the-fly", flush=True)
+        print(f"[LLM-Fold12:p12_cache] load_to_device {name} failed ({e}); falling back to on-the-fly", flush=True)
         return None

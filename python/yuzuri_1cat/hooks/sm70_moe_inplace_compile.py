@@ -68,7 +68,7 @@ def _hook(m) -> None:
             if not _TOLD[0]:
                 _TOLD[0] = True
                 why = "Inductor compiles the model" if _SEEN[0] else "the compile setting could not be read"
-                print(f"[yuzuri-1cat] {HOOK}: the SM70 in-place MoE output is off ({why})", flush=True)
+                print(f"[LLM-Fold12] {HOOK}: the SM70 in-place MoE output is off ({why})", flush=True)
             return False
 
         return _can_use_sm70_0dot3_inplace_output

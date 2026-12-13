@@ -113,7 +113,7 @@ def _hook_triton_attn(m) -> None:
                     self.softmax_segm_output.numel() * self.softmax_segm_output.element_size()
                 ) / (1 << 20)
                 print(
-                    f"[yuzuri-1cat] triton_decode_segments: num_heads_kv={n_kv} -> "
+                    f"[LLM-Fold12] triton_decode_segments: num_heads_kv={n_kv} -> "
                     f"num_par_softmax_segments {base_segs} -> {new_segs} "
                     f"(headdim={headdim_padded}, scratch={mib:.2f} MiB)",
                     flush=True,

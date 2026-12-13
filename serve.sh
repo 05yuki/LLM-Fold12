@@ -67,7 +67,11 @@ PY
 )
 
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
-export YUZURI_1CAT=1
+export LLM_FOLD12=1 YUZURI_1CAT=1
+for key in "${!LLM_FOLD12_@}"; do
+  export "YUZURI_1CAT_${key#LLM_FOLD12_}=${!key}"
+  unset "$key"  # keep model-specific overrides in downstream workers
+done
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 MTP="${MTP:-0}"
 if [[ "$MTP" -gt 0 && -z "${MTP_MODEL:-}" && -f "${MODEL%/}-assistant/config.json" ]]; then
@@ -101,7 +105,7 @@ if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
       mkdir -p "$_P_CACHE"
       export VLLM_CACHE_ROOT="$_P_CACHE"
     fi
-    echo "[yuzuri-1cat:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION vmm_lend_mtp=$YUZURI_1CAT_VMM_LEND_MTP overflow_gib=$OVERFLOW_KV_GB cg=${_P_CGMODE}$_P_CGSIZES mem_guard=${_P_MEM_MAX}G/${_P_MEM_MIN}G"
+    echo "[LLM-Fold12:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION vmm_lend_mtp=$YUZURI_1CAT_VMM_LEND_MTP overflow_gib=$OVERFLOW_KV_GB cg=${_P_CGMODE}$_P_CGSIZES mem_guard=${_P_MEM_MAX}G/${_P_MEM_MIN}G"
   fi
 fi
 
@@ -157,14 +161,6 @@ if [[ -z "${CUDA_HOME:-}" ]]; then
     export CUDA_HOME="$_CUDA_DIR"
     export CUDA_PATH="$_CUDA_DIR"
     export PATH="$_CUDA_DIR/bin:$PATH"
-  fi
-fi
-if [[ ! -f /usr/include/python3.12/Python.h && -z "${CPATH:-}" ]]; then
-  _SYSROOT_INC="$(ls -d /home/*/sysroot-*/usr/include/python3.12 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$_SYSROOT_INC" ]]; then
-    _SYSROOT_BASE="$(dirname "$_SYSROOT_INC")"
-    export CPATH="${_SYSROOT_INC}:${_SYSROOT_BASE}"
-    export C_INCLUDE_PATH="${_SYSROOT_INC}:${_SYSROOT_BASE}"
   fi
 fi
 export YUZURI_1CAT_P12_LINEAR="${YUZURI_1CAT_P12_LINEAR:-1}"

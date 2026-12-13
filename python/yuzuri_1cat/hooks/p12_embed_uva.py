@@ -121,7 +121,7 @@ def _hook_vocab_embedding(m) -> None:
             torch.cuda.empty_cache()
         st = table.stats()
         print(
-            f"[yuzuri-1cat:p12_embed_uva] offloaded embed_tokens ({part_rows}x{dim}): "
+            f"[LLM-Fold12:p12_embed_uva] offloaded embed_tokens ({part_rows}x{dim}): "
             f"freed {freed_mb:.1f} MiB VRAM -> {st['packed_bytes']/(1<<20):.1f} MiB pinned host UVA",
             flush=True,
         )

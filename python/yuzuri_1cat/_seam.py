@@ -83,7 +83,7 @@ def _carried(where: str, have: list) -> None:
     if where not in _CARRIED:
         _CARRIED.add(where)
         print(
-            f"[yuzuri-1cat] {where} already has {have}: this 1Cat-vLLM carries the same mechanism, "
+            f"[LLM-Fold12] {where} already has {have}: this 1Cat-vLLM carries the same mechanism, "
             f"its own runs and the hook stays off",
             flush=True,
         )
@@ -163,7 +163,7 @@ def _verify_callable(owner, attr: str, params: list, adds: tuple = (), needs: tu
             )
         adapt = sig
         print(
-            f"[yuzuri-1cat] {where}.{attr} takes {list(sig.parameters)} where the hook was written for {want}: "
+            f"[LLM-Fold12] {where}.{attr} takes {list(sig.parameters)} where the hook was written for {want}: "
             f"the hook works with its own names, the others pass through",
             flush=True,
         )

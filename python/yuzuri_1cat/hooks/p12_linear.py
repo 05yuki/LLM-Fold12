@@ -1017,7 +1017,7 @@ def _pack(layer) -> None:
         if dev.index in (None, 0):
             _pfx = str(getattr(layer, "prefix", "") or "linear")
             print(
-                f"[yuzuri-1cat:p12_linear] skipping p12 for {_pfx} {tuple(w.shape)}: "
+                f"[LLM-Fold12:p12_linear] skipping p12 for {_pfx} {tuple(w.shape)}: "
                 f"esc_rate={100.0 * esc_rate:.2f}% (packed={nbytes}B >= raw={raw_bytes}B or >{100.0 * max_esc_rate:.1f}%)",
                 flush=True,
             )
@@ -1241,7 +1241,7 @@ def _hook(m) -> None:
                         if dev_s.index in (None, 0):
                             _pfx = str(getattr(layer, "prefix", "") or "small_linear")
                             print(
-                                f"[yuzuri-1cat:p12_linear] promoted {_pfx} {tuple(sh.shape)} to FP32 "
+                                f"[LLM-Fold12:p12_linear] promoted {_pfx} {tuple(sh.shape)} to FP32 "
                                 f"(fp16_oob={100.0 * frac:.2f}%, total={_SMALL_FP32_STATS['n']} / "
                                 f"{_SMALL_FP32_STATS['bytes'] / (1 << 20):.2f} MiB)",
                                 flush=True,
@@ -1472,7 +1472,7 @@ def _pack_lm_head(layer) -> bool:
     torch.cuda.empty_cache()
     st["done"] = True
     print(
-        f"[yuzuri-1cat:p12_linear] packed lm_head [{layer._p12_rows}, {layer._p12_cols}]: "
+        f"[LLM-Fold12:p12_linear] packed lm_head [{layer._p12_rows}, {layer._p12_cols}]: "
         f"{fp16_bytes / (1 << 20):.1f} MiB -> {nbytes / (1 << 20):.1f} MiB "
         f"(-{(fp16_bytes - nbytes) / (1 << 20):.1f} MiB/GPU, esc={p['n_esc']})",
         flush=True,
@@ -1759,7 +1759,7 @@ def _hook_sm70_uva_embedding(m) -> None:
                         m._is_tied_word_embeddings = orig_tied
                     if ok and wb > 0:
                         print(
-                            f"[yuzuri-1cat:p12_linear] offloaded {getattr(layer, 'prefix', 'embed_tokens')} "
+                            f"[LLM-Fold12:p12_linear] offloaded {getattr(layer, 'prefix', 'embed_tokens')} "
                             f"to SM70 UVA pinned host memory (-{wb / (1 << 20):.1f} MiB/GPU)",
                             flush=True,
                         )
@@ -1911,7 +1911,7 @@ def pin_hot_state_l2(tensor, hit_ratio: float = 1.0) -> bool:
     if ok and dev_idx not in _L2_PINNED_DEVS:
         _L2_PINNED_DEVS.add(dev_idx)
         print(
-            f"[yuzuri-1cat:p12_linear] pinned recurrent state in L2 on {dev}: "
+            f"[LLM-Fold12:p12_linear] pinned recurrent state in L2 on {dev}: "
             f"buf={nbytes / (1 << 20):.1f} MiB, l2_persist_max={max_l2 / (1 << 20):.1f} MiB",
             flush=True,
         )

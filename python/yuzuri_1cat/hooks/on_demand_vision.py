@@ -134,7 +134,7 @@ def _hook_qwen4_model(m) -> None:
             freed_mb = _evict_visual_to_pinned_cpu(vis)
             _wrap_visual_module(vis)
             print(
-                f"[yuzuri-1cat:on_demand_vision] evicted visual encoder to pinned CPU: "
+                f"[LLM-Fold12:on_demand_vision] evicted visual encoder to pinned CPU: "
                 f"freed {freed_mb:.1f} MiB VRAM (staged on-demand per image)",
                 flush=True,
             )

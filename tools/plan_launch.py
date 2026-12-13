@@ -459,7 +459,7 @@ def main() -> None:
         print(json.dumps(res))
     else:
         print(
-            "[yuzuri-1cat:plan] GPU {free_gib}/{tot_gib} GiB x TP{tp} | "
+            "[LLM-Fold12:plan] GPU {free_gib}/{tot_gib} GiB x TP{tp} | "
             "host {host_avail_gib}/{host_tot_gib} GiB (guard {mem_max_gib}G / min_free {mem_min_free_gib}G) | "
             "weights~{weights_gpu_gib} GiB, kv_need~{kv_need_gib} GiB (pinned~{kv_pinned_gib} GiB) -> "
             "util={gpu_memory_utilization}, bt={max_num_batched_tokens}, kb={gemm_attn_kb}, "

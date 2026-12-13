@@ -76,7 +76,7 @@ MODEL=/path/to/Qwen3.5-9B TP=1 CTX=16384 EXTRA=--enforce-eager ./serve.sh
 ```
 
 The launcher works directly from the checkout.
-For direct `vllm serve` use, see [plugin installation and model examples](docs/runtime.md#install-the-plugin).
+Direct `vllm serve` launches now require `LLM_FOLD12=1` or `YUZURI_1CAT=1` to enable hooks. See [plugin installation and model examples](docs/runtime.md#install-the-plugin).
 
 ### Verify in another terminal
 

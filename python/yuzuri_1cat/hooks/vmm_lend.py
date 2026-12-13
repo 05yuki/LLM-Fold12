@@ -107,7 +107,7 @@ def _cu():
 
 def _chk(rc: int, op: str) -> None:
     if rc != 0:
-        raise RuntimeError(f"[yuzuri-1cat:vmm_lend] {op} failed with CUresult={rc}")
+        raise RuntimeError(f"[LLM-Fold12:vmm_lend] {op} failed with CUresult={rc}")
 
 
 class _CudaArrayView:
@@ -281,7 +281,7 @@ def _hook_proposer(m) -> None:
             if mb > 0:
                 _MTP_SPANS.append(span)
                 print(
-                    f"[yuzuri-1cat:vmm_lend] bound MTP model ({mb:.1f} MiB) to fixed CUDA VMM span",
+                    f"[LLM-Fold12:vmm_lend] bound MTP model ({mb:.1f} MiB) to fixed CUDA VMM span",
                     flush=True,
                 )
         return res

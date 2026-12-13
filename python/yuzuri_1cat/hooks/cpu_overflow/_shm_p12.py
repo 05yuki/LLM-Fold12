@@ -224,6 +224,12 @@ def _recv_shm_fds(sock, count: int) -> list:
     return out
 
 
+def _load_qsa_span_lib():
+    # The cache module imports shared state from this module.
+    from ._qsa_hot_cache import _load_qsa_span_lib as load
+    return load()
+
+
 def _sync_shm_write_py(kv_cache, lib=None) -> None:
     role = int(getattr(kv_cache, "_yuzuri_shm_role", 0))
     if role == 0:

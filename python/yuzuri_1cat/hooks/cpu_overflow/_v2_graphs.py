@@ -2,7 +2,7 @@
 import os
 
 from yuzuri_1cat import _seam
-from yuzuri_1cat.hooks.cpu_overflow._qsa_hot_cache import _QSA_PROF, _QSA_SPAN_CACHE, _load_qsa_span_lib
+from yuzuri_1cat.hooks.cpu_overflow._qsa_hot_cache import _QsaSpanHotCache, _QSA_STAGE_CACHE, _QSA_PROF, _QSA_SPAN_CACHE, _load_qsa_span_lib
 from yuzuri_1cat.hooks.cpu_overflow._shm_p12 import (
     _STATE,
     _is_cuda_capturing,
@@ -83,7 +83,7 @@ def _hook_v2_model_runner(m) -> None:
         _STATE["step_has_overflow"] = has_ovf
         _STATE["mr_ovf_checked"] = mr_checked
         if has_ovf and not _STATE["logged_overflow"]:
-            print("[yuzuri-1cat] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
+            print("[LLM-Fold12] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
             _STATE["logged_overflow"] = True
         return orig(self, scheduler_output, dummy_run)
 
@@ -136,7 +136,7 @@ def _hook_v2_model_runner(m) -> None:
                     if _st["n"] % 20 == 0:
                         k = _st["n"]
                         print(
-                            f"[yuzuri-1cat:step-prof] steps={k} exec={_st['exec']/k:.2f}ms "
+                            f"[LLM-Fold12:step-prof] steps={k} exec={_st['exec']/k:.2f}ms "
                             f"samp_total={_st['samp']/k:.2f}ms (eagle={_st['eagle']/k:.2f}ms) "
                             f"gap={_st['gap']/k:.2f}ms total={(_st['exec']+_st['samp']+_st['gap'])/k:.2f}ms",
                             flush=True,
@@ -147,6 +147,65 @@ def _hook_v2_model_runner(m) -> None:
             cls.execute_model = _exec_prof
             cls.sample_tokens = _samp_prof
     cls._yuzuri_ovf_v2_mr_wrapped = True
+
+
+def _prepare_qsa_stages(device, _hot_spans_target, torch):
+    for _layer in list(_STATE.get("qsa_layers") or ()):
+        _kv = getattr(_layer, "kv_cache", None)
+        _ckv = getattr(_kv, "_yuzuri_cpu_overflow", None) if _kv is not None else None
+        if _ckv is None or _kv.device != device:
+            continue
+        _ps = int(_kv.shape[2])
+        if (
+            _ps < 16
+            or (_ps % 4) != 0
+            or ((4 * int(_kv.shape[3]) * int(_kv.shape[4]) * _kv.element_size()) % 16) != 0
+            or not _kv.is_contiguous()
+            or not _ckv.is_contiguous()
+        ):
+            continue
+        _didx = device.index or 0
+        _skey = (_didx, _layer.layer_name)
+        _hc = _QSA_SPAN_CACHE.get(_skey)
+        _ng = _kv._yuzuri_n_gpu
+        if _hc is None or _hc.page_size != _ps or _hc.n_gpu != _ng or _hc.n_cpu != int(_ckv.shape[0]):
+            _hc = _QsaSpanHotCache(
+                dev=device,
+                dtype=_kv.dtype,
+                page_size=_ps,
+                num_kv_heads=int(_kv.shape[3]),
+                head_dim=int(_kv.shape[4]),
+                n_gpu=_ng,
+                n_cpu=int(_ckv.shape[0]),
+                hot_spans_target=_hot_spans_target,
+                unified_kv=getattr(_kv, '_yuzuri_unified_kv', None),
+            )
+            _QSA_SPAN_CACHE[_skey] = _hc
+            if not _STATE.get("logged_span_cache"):
+                _STATE["logged_span_cache"] = True
+                print(
+                    "[LLM-Fold12] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1, unified=%d)"
+                    % (
+                        device,
+                        _ps,
+                        _hc.hot_blocks,
+                        _hc.n_slots,
+                        _hc.hot_blocks * _hc.blk_bytes / (1 << 20),
+                        int(_hc.unified),
+                    ),
+                    flush=True,
+                )
+        _kw_cap = int(getattr(getattr(_layer, "topk_indices_buffer", None), "shape", (1, 2048))[1])
+        _hc._get_device_stage(16 * _kw_cap)
+        _hc.get_hot_bt(1)
+        _hc.get_eagle_compact_idx(_kw_cap)
+        _wkey = (_didx, _kv.dtype, int(_kv.shape[3]), int(_kv.shape[4]))
+        if ("dec_wr", _wkey) not in _QSA_STAGE_CACHE:
+            _QSA_STAGE_CACHE[("dec_wr", _wkey)] = (
+                torch.empty((1, 2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, device=device),
+                torch.arange(8, dtype=torch.int64, device=device),
+                torch.empty((2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, pin_memory=True),
+            )
 
 
 def _hook_v2_cudagraph(m) -> None:
@@ -178,7 +237,7 @@ def _hook_v2_cudagraph(m) -> None:
                     if _dk not in _seen:
                         _seen.add(_dk)
                         print(
-                            f"[yuzuri-1cat:cg] {type(self).__name__} nt={num_tokens} -> SPLIT_FULL ({len(split_map[desc][0])} graphs)",
+                            f"[LLM-Fold12:cg] {type(self).__name__} nt={num_tokens} -> SPLIT_FULL ({len(split_map[desc][0])} graphs)",
                             flush=True,
                         )
                 return desc
@@ -200,7 +259,7 @@ def _hook_v2_cudagraph(m) -> None:
                 if _dk not in _seen:
                     _seen.add(_dk)
                     print(
-                        f"[yuzuri-1cat:cg] {type(self).__name__} nt={num_tokens} -> {res.cg_mode.name} "
+                        f"[LLM-Fold12:cg] {type(self).__name__} nt={num_tokens} -> {res.cg_mode.name} "
                         f"(orig={desc.cg_mode.name})",
                         flush=True,
                     )
@@ -268,62 +327,7 @@ def _hook_v2_cudagraph(m) -> None:
                 else:
                     _auto_hs = 4096
                 _hot_spans_target = _auto_hs
-            for _layer in list(_STATE.get("qsa_layers") or ()):
-                _kv = getattr(_layer, "kv_cache", None)
-                _ckv = getattr(_kv, "_yuzuri_cpu_overflow", None) if _kv is not None else None
-                if _ckv is None or _kv.device != self.device:
-                    continue
-                _ps = int(_kv.shape[2])
-                if (
-                    _ps < 16
-                    or (_ps % 4) != 0
-                    or ((4 * int(_kv.shape[3]) * int(_kv.shape[4]) * _kv.element_size()) % 16) != 0
-                    or not _kv.is_contiguous()
-                    or not _ckv.is_contiguous()
-                ):
-                    continue
-                _didx = self.device.index or 0
-                _skey = (_didx, _layer.layer_name)
-                _hc = _QSA_SPAN_CACHE.get(_skey)
-                _ng = _kv._yuzuri_n_gpu
-                if _hc is None or _hc.page_size != _ps or _hc.n_gpu != _ng or _hc.n_cpu != int(_ckv.shape[0]):
-                    _hc = _QsaSpanHotCache(
-                        dev=self.device,
-                        dtype=_kv.dtype,
-                        page_size=_ps,
-                        num_kv_heads=int(_kv.shape[3]),
-                        head_dim=int(_kv.shape[4]),
-                        n_gpu=_ng,
-                        n_cpu=int(_ckv.shape[0]),
-                        hot_spans_target=_hot_spans_target,
-                        unified_kv=getattr(_kv, '_yuzuri_unified_kv', None),
-                    )
-                    _QSA_SPAN_CACHE[_skey] = _hc
-                    if not _STATE.get("logged_span_cache"):
-                        _STATE["logged_span_cache"] = True
-                        print(
-                            "[yuzuri-1cat] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1, unified=%d)"
-                            % (
-                                self.device,
-                                _ps,
-                                _hc.hot_blocks,
-                                _hc.n_slots,
-                                _hc.hot_blocks * _hc.blk_bytes / (1 << 20),
-                                int(_hc.unified),
-                            ),
-                            flush=True,
-                        )
-                _kw_cap = int(getattr(getattr(_layer, "topk_indices_buffer", None), "shape", (1, 2048))[1])
-                _hc._get_device_stage(16 * _kw_cap)
-                _hc.get_hot_bt(1)
-                _hc.get_eagle_compact_idx(_kw_cap)
-                _wkey = (_didx, _kv.dtype, int(_kv.shape[3]), int(_kv.shape[4]))
-                if ("dec_wr", _wkey) not in _QSA_STAGE_CACHE:
-                    _QSA_STAGE_CACHE[("dec_wr", _wkey)] = (
-                        torch.empty((1, 2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, device=self.device),
-                        torch.arange(8, dtype=torch.int64, device=self.device),
-                        torch.empty((2, 8, int(_kv.shape[3]), int(_kv.shape[4])), dtype=_kv.dtype, pin_memory=True),
-                    )
+            _prepare_qsa_stages(self.device, _hot_spans_target, torch)
 
         split_map = getattr(self, "_yuzuri_split_graphs", None)
         if split_map is None:
@@ -373,14 +377,14 @@ def _hook_v2_cudagraph(m) -> None:
                         n_deep = sum(1 for c in sc["qsa_calls"] if c[0] == "deep")
                         kind = "deep" if n_deep == len(sc["qsa_calls"]) else ("mixed" if n_deep else "outer")
                         print(
-                            "[yuzuri-1cat] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits (%s)"
+                            "[LLM-Fold12] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits (%s)"
                             % (self.device, desc.num_tokens, len(sc["graphs"]), len(sc["qsa_calls"]), kind),
                             flush=True,
                         )
                     elif len(sc["graphs"]) == 1 and not sc["qsa_calls"] and sc.get("reuse_hits", 0) > 0:
                         split_map[desc] = (sc["graphs"], [])
                         print(
-                            "[yuzuri-1cat] captured zero-bridge FULL CUDA graph on %s: nt=%d, %d QSA reuse hits (%s)"
+                            "[LLM-Fold12] captured zero-bridge FULL CUDA graph on %s: nt=%d, %d QSA reuse hits (%s)"
                             % (self.device, desc.num_tokens, sc["reuse_hits"], "multistep" if is_multistep else "decode"),
                             flush=True,
                         )
@@ -461,7 +465,7 @@ def _hook_v2_cudagraph(m) -> None:
                             if _deep_prof_st["n"] % 130 == 0:
                                 k = _deep_prof_st["n"]
                                 print(
-                                    "[yuzuri-1cat:deep-prof] calls=%d graph_seg=%.3fms bridge=%.3fms cmiss=%.1f gmiss=%.1f"
+                                    "[LLM-Fold12:deep-prof] calls=%d graph_seg=%.3fms bridge=%.3fms cmiss=%.1f gmiss=%.1f"
                                     % (
                                         k,
                                         _deep_prof_st["graph_ms"] / k,

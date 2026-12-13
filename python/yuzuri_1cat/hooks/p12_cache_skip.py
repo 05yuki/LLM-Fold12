@@ -54,7 +54,7 @@ def _hook_weight_utils(m) -> None:
 
         kwargs["skip_weight"] = _skip
         print(
-            f"[yuzuri-1cat:p12_cache_skip] fast-path active (ple={has_ple}, moe={has_moe}): "
+            f"[LLM-Fold12:p12_cache_skip] fast-path active (ple={has_ple}, moe={has_moe}): "
             "skipping cached safetensors reads",
             flush=True,
         )

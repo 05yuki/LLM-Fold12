@@ -3,6 +3,15 @@
 This specification covers linear and MoE weights, GPU KV blocks, FP8 decode and per-layer embeddings.
 See [precision and test coverage](docs/precision.md) for runtime behavior and [the CUDA sources](csrc/) for the implementations.
 
+### Compatibility with Yuzuri
+
+This repository defines the **Fold12 static LUT** layout. The packer selects up to 15
+frequent exponents per matrix and keeps sparse exceptions in CSR. Codes depend on the matrix LUT.
+[Yuzuri](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#format)
+maintains its own kernels. Its static weights use a contiguous exponent window.
+Its hot slots use a LUT with an escape ring. The kt-kernel P12B arena has its own header.
+Exchange BF16 checkpoints and repack on load. Packed buffers are runtime-specific.
+
 ---
 
 ## 1. BF16 Bit Layout Recap

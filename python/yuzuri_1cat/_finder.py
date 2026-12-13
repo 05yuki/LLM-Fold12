@@ -35,7 +35,7 @@ def _run(fn, module, hook_name: str = "") -> None:
             raise
         _seam.undo(mark)
         _features.note(name, "off", str(e).removeprefix("yuzuri-1cat: "))
-        print(f"[yuzuri-1cat] {name} stays off (optional): {e}", flush=True)
+        print(f"[LLM-Fold12] {name} stays off (optional): {e}", flush=True)
     else:
         _features.note(name, "tree" if _seam.carried_since(mark) == "all" else "on")
     finally:
@@ -119,7 +119,7 @@ def _load_extra_hooks() -> None:
         try:
             importlib.import_module(mod_name)
         except Exception as e:  # noqa: BLE001
-            print(f"[yuzuri-1cat] extra hook module {mod_name!r} failed to load: {type(e).__name__}: {e}", flush=True)
+            print(f"[LLM-Fold12] extra hook module {mod_name!r} failed to load: {type(e).__name__}: {e}", flush=True)
             raise
 
 

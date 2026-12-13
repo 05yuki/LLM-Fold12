@@ -911,7 +911,7 @@ class _QsaSpanHotCache:
             if _bp["n"] % 130 == 0:
                 _k = _bp["n"]
                 print(
-                    "[yuzuri-1cat:bridge-sub] calls=%d d2h=%.3fms cpp=%.3fms h2d_gpu=%.3fms sum=%.3fms"
+                    "[LLM-Fold12:bridge-sub] calls=%d d2h=%.3fms cpp=%.3fms h2d_gpu=%.3fms sum=%.3fms"
                     % (_k, _bp["d2h"] / _k, _bp["cpp"] / _k, _bp["h2d"] / _k, (_bp["d2h"] + _bp["cpp"] + _bp["h2d"]) / _k),
                     flush=True,
                 )

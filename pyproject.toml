@@ -20,7 +20,7 @@ Homepage = "https://github.com/05yuki/LLM-Fold12"
 Repository = "https://github.com/05yuki/LLM-Fold12"
 
 [project.entry-points."vllm.general_plugins"]
-llm_fold12 = "yuzuri_1cat.plugin:register"
+llm_fold12 = "llm_fold12:register"
 
 [tool.setuptools.packages.find]
 where = ["python"]
