@@ -125,7 +125,7 @@ The sign and fraction stay intact. The [format specification](FORMAT.md) describ
 - **GPU KV.** Optional `p12-KV` uses `TRITON_ATTN`. BF16 values round-trip within the escape budget, subject to zero normalization. FP16 inputs round to BF16 first. Overflow can change values.
 - **Host KV.** CPU overflow uses a separate packing path. The launcher disables GPU `p12-KV` when `OVERFLOW_KV_GB` is positive.
 
-See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md).
+See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md). For the separate contiguous-window / `P12B` layout fork used inside SGLang + KTransformers, see [Yuzuri `docs/details.md`](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#lossless-12-bit-bf16-p12) (not byte-interchangeable with `LLM-Fold12`'s Top-15 LUT format).
 
 ## Related work
 
