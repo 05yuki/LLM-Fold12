@@ -13,7 +13,7 @@ import wgpu
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "vulkan"))
 from p12_vulkan import (
-    P12VulkanRuntime, _fixed_32,
+    P12VulkanRuntime, _unpack_grid,
     bf16_u16_to_f32,
     f32_to_bf16_u16,
     pack_bf16_p12,
@@ -78,12 +78,17 @@ class TestP12Vulkan(unittest.TestCase):
             err = float(np.max(np.abs(Y_p12 - Y_ref)))
             self.assertLess(err, 1e-4, f"[{label}] GEMM M={m_dim} err={err}")
 
-    def test_subgroup_width(self):
-        self.assertFalse(_fixed_32({}))
-        self.assertFalse(_fixed_32(dict(subgroup_min_size=16, subgroup_max_size=32)))
-        self.assertFalse(_fixed_32(dict(subgroup_min_size=32, subgroup_max_size=64)))
-        self.assertTrue(_fixed_32(dict(stackgroup_min_size=32, stackgroup_max_size=32)))
-        self.assertTrue(_fixed_32(dict(subgroup_min_size=32, subgroup_max_size=32)))
+    def test_dispatch_boundary(self):
+        self.assertEqual(_unpack_grid(65535 * 64, 65535), (65535, 1, 1))
+        self.assertEqual(_unpack_grid(8192 * 4096 // 8, 65535), (32768, 2, 1))
+        with self.assertRaises(ValueError):
+            _unpack_grid(65, 1)
+
+    def test_reject_partial_reduction(self):
+        from unittest.mock import Mock
+        rt = Mock()
+        rt.gemv_p12.return_value = (np.arange(1, 6) * 256, 0)
+        self.assertFalse(P12VulkanRuntime._check_subgroup_math(rt))
 
     def _check_widths(self, rt):
         for cols in (8, 16, 24, 40):
@@ -106,6 +111,12 @@ class TestP12Vulkan(unittest.TestCase):
         ):
             self.skipTest("No Vulkan CPU adapter")
         rt = P12VulkanRuntime("cpu")
+        # Force both dense and CSR passes across Y, with a final-row escape.
+        rt._unpack_limit = 3
+        words = np.full((257, 8), 0x3f80, dtype=np.uint16)
+        words[-1, -1] = 1
+        np.testing.assert_array_equal(rt.unpack(pack_bf16_p12(words)), words)
+        rt._unpack_limit = 17
         self._run_suite(rt, "LAVAPIPE-CPU")
         self._check_widths(rt)
 
@@ -126,6 +137,7 @@ class TestP12Vulkan(unittest.TestCase):
         p = pack_bf16_p12(w)
         x = np.random.default_rng(7).normal(0.0, 1.0, size=(cols,)).astype(np.float32)
 
+        np.testing.assert_array_equal(rt.unpack(p), w)
         y_bf16, ms_bf16 = rt.gemv_bf16(w, x, iters=100, warmup=20)
         y_p12, ms_p12 = rt.gemv_p12(p, x, iters=100, warmup=20)
         diff = float(np.max(np.abs(y_p12 - y_bf16)))

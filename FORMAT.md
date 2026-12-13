@@ -162,5 +162,9 @@ can assign different code numbers to the same exponents.
 The WGSL packer accepts positive widths divisible by eight. For GEMV and GEMM only,
 the runtime pads an incomplete 16-column vector with eight zeros and code 15.
 CSR indices and the original packed buffers stay unchanged.
-The subgroup kernels require a fixed width of 32. Other widths and unknown limits
-use workgroup reductions.
+The subgroup kernels assume a 32-lane reduction per row. On GPUs advertising
+subgroups, startup checks both GEMV kernels and the tiled GEMM against exact
+integer sums with distinct rows and partial workgroups. A failed comparison or
+pipeline validation error selects the portable workgroup reductions.
+Both unpack passes spread large dispatches over two dimensions to respect
+the device limit per axis.

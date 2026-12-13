@@ -147,3 +147,22 @@ The CPU row reports absolute error against an FP32 reference.
 | **Apple M6 (Metal, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `2.059 ms` (`130 GB/s`) | **`1.573 ms`** (`170.7 / 128.2 GB/s`) | **1.31×** | — |
 | **RTX 5070 Ti (Vulkan)** | `8192×4096` (`67 MB -> 50 MB`) | **0** | `0.088 ms` (`763 GB/s`) | **`0.042 ms`** (`1,601 / 1,202 GB/s`) | **2.10×** | `0.436 ms` (`2.47 TFLOP/s`) |
 | **RTX 5070 Ti (Vulkan, DRAM-bound)** | `16384×8192` (`268 MB -> 202 MB`) | **0** | `0.674 ms` (`398 GB/s`) | **`0.246 ms`** (`1,093 / 821 GB/s`) | **2.75×** | — |
+
+### Subgroup and unpack checks on December 13, 2026
+
+With wgpu 0.33.0, both adapters reported a width range of 4–128. The runtime
+checks passed on both. The table shows medians of four alternating runs per
+version on the same 8,192 × 4,096 matrix (seed 7). Each run timed 100 GEMVs
+after 20 warmups and 50 GEMMs after 10 warmups. GEMM used 16 input rows.
+
+| Device | Version | p12 GEMV (ms) | p12 GEMM (ms) |
+| --- | --- | ---: | ---: |
+| Apple M6, Metal | `19f3cae` | 0.347 | 1.287 |
+| Apple M6, Metal | Runtime check | 0.341 | 1.278 |
+| RTX 5070 Ti, Vulkan | `19f3cae` | 0.055 | 0.426 |
+| RTX 5070 Ti, Vulkan | Runtime check | 0.042 | 0.424 |
+
+Both versions used the same subgroup math. RTX BF16 GEMV ranged from 0.087 to
+0.168 ms in the runtime-check runs, so the speedup ratio is unstable.
+The updated unpack matched all normalized BF16 words in one call. The older
+version required two half-matrices to stay below the dispatch limit.

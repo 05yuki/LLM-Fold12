@@ -160,10 +160,10 @@ fn decode_bf16_u16(sm: u32, code: u32) -> u32 {
 
 // Each thread unpacks 8 elements (2 sm_u32, 1 ex_u32 -> 4 out_u32 of packed bf16 pairs)
 @compute @workgroup_size(64, 1, 1)
-fn main_dense(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main_dense(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
     let grp_per_row = params.cols >> 3u;
     let total_grps = params.rows * grp_per_row;
-    let idx = gid.x;
+    let idx = gid.x + gid.y * grid.x * 64u;
     if (idx >= total_grps) { return; }
 
     let ex_word = ex_u32[idx];
@@ -188,8 +188,8 @@ fn main_dense(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Patch CSR escapes row-by-row (one thread per row; zero write-write races)
 @compute @workgroup_size(64, 1, 1)
-fn main_escapes(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let r = gid.x;
+fn main_escapes(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let r = gid.x + gid.y * grid.x * 64u;
     if (r >= params.rows) { return; }
     let start = rowptr[r];
     let end = rowptr[r + 1u];
@@ -673,10 +673,12 @@ def _compute_inputs(p, x, ndim):
     return padded, np.pad(x, [(0, 0)] * (ndim - 1) + [(0, 8)])
 
 
-def _fixed_32(info):
-    # wgpu-py 0.33 exposes these fields with the "stackgroup" spelling.
-    return all(info.get("subgroup_" + k, info.get("stackgroup_" + k)) == 32
-               for k in ("min_size", "max_size"))
+def _unpack_grid(items, limit):
+    groups = (items + 63) // 64
+    height = (groups + limit - 1) // limit
+    if height > limit:
+        raise ValueError("Unpack exceeds the two-dimensional dispatch limit")
+    return (groups + height - 1) // height, height, 1
 
 
 class P12VulkanRuntime:
@@ -695,7 +697,6 @@ class P12VulkanRuntime:
         self.use_subgroup = (
             "subgroup" in self.adapter.features
             and self.info["adapter_type"] != "CPU"
-            and _fixed_32(self.info)
         )
         req_feat = ["subgroup"] if self.use_subgroup else []
         lim = self.adapter.limits
@@ -712,6 +713,32 @@ class P12VulkanRuntime:
         self.pipe_unpack_esc = self.device.create_compute_pipeline(
             layout="auto", compute={"module": mod_unpack, "entry_point": "main_escapes"}
         )
+        self._unpack_limit = self.device.limits["max-compute-workgroups-per-dimension"]
+        if self.use_subgroup:
+            try:
+                self._build_math_pipelines()
+                if self._check_subgroup_math():
+                    return
+            except wgpu.GPUValidationError:
+                # An advertised feature may fail to compile on this driver.
+                pass
+            self.use_subgroup = False
+        self._build_math_pipelines()
+
+    def _check_subgroup_math(self):
+        # Width ranges do not identify the active lanes. Exercise the actual
+        # pipelines with four distinct rows plus a partial workgroup.
+        w = np.broadcast_to(np.arange(1, 6, dtype=np.float32)[:, None], (5, 512)).copy()
+        words = f32_to_bf16_u16(w)
+        packed = pack_bf16_p12(words)
+        x = np.ones(512, dtype=np.float32)
+        expected = w[:, 0] * x.size
+        batch = np.arange(1, 6, dtype=np.float32)[:, None]
+        return (np.array_equal(self.gemv_p12(packed, x)[0], expected)
+                and np.array_equal(self.gemv_bf16(words, x)[0], expected)
+                and np.array_equal(self.gemm_p12(packed, batch * x)[0], batch * expected))
+
+    def _build_math_pipelines(self):
         mod_gemv = self.device.create_shader_module(
             code=WGSL_P12_GEMV_SUBGROUP if self.use_subgroup else WGSL_P12_GEMV_PORTABLE
         )
@@ -782,11 +809,11 @@ class P12VulkanRuntime:
         cp.set_pipeline(self.pipe_unpack_dense)
         cp.set_bind_group(0, bg_dense)
         total_grps = p.rows * (p.cols >> 3)
-        cp.dispatch_workgroups((total_grps + 63) // 64, 1, 1)
+        cp.dispatch_workgroups(*_unpack_grid(total_grps, self._unpack_limit))
         if p.nnz > 0:
             cp.set_pipeline(self.pipe_unpack_esc)
             cp.set_bind_group(0, bg_esc)
-            cp.dispatch_workgroups((p.rows + 63) // 64, 1, 1)
+            cp.dispatch_workgroups(*_unpack_grid(p.rows, self._unpack_limit))
         cp.end()
         self.device.queue.submit([enc.finish()])
         out_bytes = self.device.queue.read_buffer(b_out)
