@@ -168,3 +168,27 @@ integer sums with distinct rows and partial workgroups. A failed comparison or
 pipeline validation error selects the portable workgroup reductions.
 Both unpack passes spread large dispatches over two dimensions to respect
 the device limit per axis.
+
+---
+
+## 6. Format Variants Across LLM-Fold12 and Yuzuri
+
+All four binary variants share the same 12-bit BF16 decomposition (`sm` sign+mantissa byte, 4-bit exponent code `0..14` via a 16-byte LUT with `15` for `+0.0`/escape, and zero-normalized `-0.0 -> +0.0`), but differ in LUT selection and escape container:
+
+| Variant | LUT | Escape Container | Primary Consumer |
+| --- | --- | --- | --- |
+| `p12-lut` (Section 2) | Arbitrary Top-15 `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `LLM-Fold12` (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `vulkan/p12_vulkan.py`) |
+| `p12-window` | Contiguous 15-exponent window `[base..base+14, 0]` passed as `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `yuzuri` static linear/MoE (`p12_runtime.py`) sharing `LLM-Fold12` core kernels |
+| `p12-hot-slot` | Per-matrix Top-15 `exp_lut[16]` | Per-slot `rowspan[rows]` (`uint32 off, len`) + shared `esc_ring` (`uint32` packed col+bf16) | `yuzuri` VMM hot-lend slots (`p12_hot_arena.cu`) |
+| `P12B-arena` | Per-expert Top-15 `lut[16]` at header offset `+48` | Flat `esc_idx[esc_count]` (`uint32`) + `esc_val[esc_count]` (`uint16`) inside each expert blob | `kt-kernel` CPU AVX2 arena (`kt-kernel-bf16-p12-arena.patch`) & `yuzuri` GPU arena unpack (`p12_hot_arena.cu`) |
+
+### `P12B-arena` 64-byte Expert Header (`csrc/p12_common.cuh`: `P12BArenaHeader`)
+
+Each expert matrix in a `P12B` CPU/GPU arena begins with a 64-byte little-endian header:
+
+- `+0` (`uint32`): `magic` (`0x42323150`, ASCII `"P12B"`), `+4`: `version`, `+8`: `rows`, `+12`: `cols`, `+16`: `flags`
+- `+20` (`uint32`): `esc_count`, `+24`: `esc_cap`
+- `+28` (`uint32`): `off_sm`, `+32`: `off_ex`, `+36`: `reserved`, `+40`: `off_esc_idx`, `+44`: `off_esc_val`
+- `+48` (`uint8[16]`): `lut[16]` (Top-15 exponents, `lut[15] = 0`)
+- Within each row of `ex`, 32-column chunks pack columns `0..15` in low nibbles and `16..31` in high nibbles for AVX2 `vpshufb` decode; tail columns `< 32` pack adjacent pairs.
+

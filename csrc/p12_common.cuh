@@ -360,3 +360,24 @@ inline void p12_launch_pdl(
   }
   kern<<<grid, block, smem, st>>>(args...);
 }
+
+// Canonical 64-byte P12B expert arena header shared by kt-kernel CPU AVX2 arenas
+// and yuzuri GPU arena unpack kernels (FORMAT.md Section 6).
+static constexpr uint32_t P12B_MAGIC = 0x42323150u;  // "P12B" little-endian
+
+struct P12BArenaHeader {
+  uint32_t magic;        // +0  P12B_MAGIC
+  uint32_t version;      // +4
+  uint32_t rows;         // +8
+  uint32_t cols;         // +12
+  uint32_t flags;        // +16
+  uint32_t esc_count;    // +20
+  uint32_t esc_cap;      // +24
+  uint32_t off_sm;       // +28
+  uint32_t off_ex;       // +32
+  uint32_t reserved;     // +36
+  uint32_t off_esc_idx;  // +40
+  uint32_t off_esc_val;  // +44
+  uint8_t  lut[16];      // +48..63
+};
+static_assert(sizeof(P12BArenaHeader) == 64, "P12BArenaHeader must be 64 bytes");
