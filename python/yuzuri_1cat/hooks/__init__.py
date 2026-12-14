@@ -19,3 +19,6 @@ from yuzuri_1cat.hooks import (  # noqa: F401
     triton_decode_segments,
     triton_gemm_prefill,
 )
+from yuzuri_1cat import _features as _features_mod
+
+_features_mod.arm()

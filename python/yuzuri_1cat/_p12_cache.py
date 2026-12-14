@@ -25,7 +25,7 @@ try:
 except ImportError:
     torch = None  # type: ignore[assignment]
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 _MIN_FREE_MARGIN_BYTES = 4 << 30  # Keep at least 4 GiB free after writing.
 
 _DTYPE_NAME = (
@@ -60,12 +60,47 @@ def _paths(name: str) -> tuple[Path, Path] | None:
     return d / f"{name}.json", d / f"{name}.bin"
 
 
+def _model_id() -> str:
+    """Optional model identity recorded in manifests to prevent cross-model cache reuse."""
+    for key in ("YUZURI_1CAT_MODEL_ID", "LLM_FOLD12_MODEL_ID", "MODEL"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def validate_cache_file(bin_p: Path, *, expected_model_id: str | None = None) -> bool:
+    """Verify a <name>.bin + <name>.json cache pair is non-empty, version-matched, and intact."""
+    meta_p = bin_p.with_suffix(".json")
+    if not (meta_p.is_file() and bin_p.is_file()):
+        return False
+    try:
+        manifest = json.loads(meta_p.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
+        if int(manifest.get("version", -1)) != FORMAT_VERSION:
+            return False
+        total_bytes = int(manifest.get("total_bytes", -1))
+        if total_bytes <= 0 or bin_p.stat().st_size != total_bytes:
+            return False
+        tensors = manifest.get("tensors")
+        if not isinstance(tensors, list) or not tensors:
+            return False
+        want_mid = _model_id() if expected_model_id is None else expected_model_id
+        got_mid = str(manifest.get("model_id") or "")
+        if want_mid and got_mid and got_mid != want_mid:
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def has_cache(name: str) -> bool:
     p = _paths(name)
     if p is None:
         return False
-    meta_p, bin_p = p
-    return meta_p.is_file() and bin_p.is_file()
+    _, bin_p = p
+    return validate_cache_file(bin_p)
 
 
 def save_tensors(
@@ -145,6 +180,7 @@ def save_tensors(
                 pass
         manifest = {
             "version": FORMAT_VERSION,
+            "model_id": _model_id(),
             "total_bytes": total_bytes,
             "meta": meta or {},
             "tensors": entries,
@@ -296,6 +332,10 @@ def load_tensors(
         manifest = json.loads(meta_p.read_text(encoding="utf-8"))
         if int(manifest.get("version", -1)) != FORMAT_VERSION:
             return None
+        want_mid = _model_id()
+        got_mid = str(manifest.get("model_id") or "")
+        if want_mid and got_mid and got_mid != want_mid:
+            return None
         total_bytes = int(manifest["total_bytes"])
         if bin_p.stat().st_size != total_bytes:
             return None
@@ -389,6 +429,10 @@ def load_tensors_to_device(
     try:
         manifest = json.loads(meta_p.read_text(encoding="utf-8"))
         if int(manifest.get("version", -1)) != FORMAT_VERSION:
+            return None
+        want_mid = _model_id()
+        got_mid = str(manifest.get("model_id") or "")
+        if want_mid and got_mid and got_mid != want_mid:
             return None
         total_bytes = int(manifest["total_bytes"])
         if bin_p.stat().st_size != total_bytes:

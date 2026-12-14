@@ -48,13 +48,14 @@ def note(name: str, status: str, text: str = "") -> None:
     if have and have[0] == "off":
         return
     if have and have[0] != status and status != "off":
+        prev_status = status
         status = "on"
         text = "; ".join(
             t
             for t in (
                 have[1],
                 text,
-                "part of it is the tree's own" if "tree" in (have[0], status) else "",
+                "part of it is the tree's own" if "tree" in (have[0], prev_status) else "",
             )
             if t
         )

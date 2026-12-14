@@ -19,11 +19,11 @@ def _rank_has_full_cache() -> tuple[bool, bool]:
     d = _p12_cache.cache_dir()
     if d is None or not d.is_dir():
         return False, False
-    rank = torch.cuda.current_device() if torch.cuda.is_available() else 0
-    # PLE cache: any ple_*.json present (exact rank match checked by p12_ple.load_weights)
-    has_ple = len(list(d.glob("ple_*.bin"))) >= 4
-    # MoE cache: at least 80 w13+w2 files for this rank (40 layers * 2)
-    has_moe = len(list(d.glob(f"moe_r{rank}_L*_w*.bin"))) >= 80
+    rank = torch.cuda.current_device() if (torch is not None and torch.cuda.is_available()) else 0
+    # PLE cache: at least 4 valid ple_*.bin+json pairs present (exact rank match checked by p12_ple.load_weights)
+    has_ple = sum(1 for p in d.glob("ple_*.bin") if _p12_cache.validate_cache_file(p)) >= 4
+    # MoE cache: at least 80 valid w13+w2 pairs for this rank (40 layers * 2)
+    has_moe = sum(1 for p in d.glob(f"moe_r{rank}_L*_w*.bin") if _p12_cache.validate_cache_file(p)) >= 80
     return has_ple, has_moe
 
 

@@ -58,6 +58,18 @@ class P12Packed:
         return int(self.rows * self.cols * 2)
 
 
+_MAX_WG_DIM = 65535
+
+
+def _dispatch_2d(n_wg: int, max_x: int = _MAX_WG_DIM) -> tuple[int, int]:
+    """Split a 1D workgroup count into (wg_x, wg_y) within WebGPU's 65535 per-axis limit."""
+    if n_wg <= max_x:
+        return max(1, int(n_wg)), 1
+    wg_y = (int(n_wg) + max_x - 1) // max_x
+    wg_x = (int(n_wg) + wg_y - 1) // wg_y
+    return wg_x, wg_y
+
+
 def pack_bf16_p12(bf16_u16: np.ndarray) -> P12Packed:
     """Pack a 2D BF16 uint16 weight matrix [rows, cols] (cols % 8 == 0) into FORMAT.md p12."""
     assert bf16_u16.ndim == 2 and bf16_u16.dtype == np.uint16
@@ -237,8 +249,9 @@ fn decode4(smw: u32, ex16: u32, l0: u32, l1: u32, l2: u32, l3: u32) -> vec4<f32>
 }
 
 @compute @workgroup_size(32, 4, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let r = wid.x * 4u + lid.y;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let wg = wid.y * grid.x + wid.x;
+    let r = wg * 4u + lid.y;
     if (r >= params.rows) { return; }
     let lane = lid.x;
     let l0 = params.lut0; let l1 = params.lut1; let l2 = params.lut2; let l3 = params.lut3;
@@ -297,8 +310,8 @@ fn decode4(smw: u32, ex16: u32, l0: u32, l1: u32, l2: u32, l3: u32) -> vec4<f32>
 }
 
 @compute @workgroup_size(64, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let r = wid.x;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let r = wid.y * grid.x + wid.x;
     if (r >= params.rows) { return; }
     let tid = lid.x;
     let l0 = params.lut0; let l1 = params.lut1; let l2 = params.lut2; let l3 = params.lut3;
@@ -344,8 +357,9 @@ struct Params { rows: u32, cols: u32, _p0: u32, _p1: u32 };
 @group(0) @binding(3) var<storage, read_write> y_vec: array<f32>;
 
 @compute @workgroup_size(32, 4, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let r = wid.x * 4u + lid.y;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let wg = wid.y * grid.x + wid.x;
+    let r = wg * 4u + lid.y;
     if (r >= params.rows) { return; }
     let lane = lid.x;
     let v8_per_row = params.cols >> 3u;
@@ -382,8 +396,8 @@ const WG: u32 = 64u;
 var<workgroup> sh_sum: array<f32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let r = wid.x;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let r = wid.y * grid.x + wid.x;
     if (r >= params.rows) { return; }
     let tid = lid.x;
     let v8_per_row = params.cols >> 3u;
@@ -445,8 +459,9 @@ fn decode4(smw: u32, ex16: u32, l0: u32, l1: u32, l2: u32, l3: u32) -> vec4<f32>
 
 // Each warp computes 1 output row n across TM=4 batch tokens (m0..m0+3), reusing decoded weights 4x
 @compute @workgroup_size(32, 4, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let n = wid.x * 4u + lid.y;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let wg = wid.z * grid.x + wid.x;
+    let n = wg * 4u + lid.y;
     let m0 = wid.y * 4u;
     if (n >= params.rows || m0 >= params.m_dim) { return; }
     let lane = lid.x;
@@ -564,8 +579,8 @@ fn decode4(smw: u32, ex16: u32, l0: u32, l1: u32, l2: u32, l3: u32) -> vec4<f32>
 }
 
 @compute @workgroup_size(64, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let n = wid.x;
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let n = wid.z * grid.x + wid.x;
     let m0 = wid.y * 4u;
     if (n >= params.rows || m0 >= params.m_dim) { return; }
     let tid = lid.x;
@@ -847,6 +862,7 @@ class P12VulkanRuntime:
             ],
         )
         n_wg = (p.rows + 3) // 4 if self.use_subgroup else p.rows
+        wg_x, wg_y = _dispatch_2d(n_wg)
 
         def run_n(n):
             enc = self.device.create_command_encoder()
@@ -854,7 +870,7 @@ class P12VulkanRuntime:
             cp.set_pipeline(self.pipe_p12_gemv)
             cp.set_bind_group(0, bg)
             for _ in range(n):
-                cp.dispatch_workgroups(n_wg, 1, 1)
+                cp.dispatch_workgroups(wg_x, wg_y, 1)
             cp.end()
             self.device.queue.submit([enc.finish()])
             return self.device.queue.read_buffer(b_y)
@@ -891,6 +907,7 @@ class P12VulkanRuntime:
             ],
         )
         n_wg = (rows + 3) // 4 if self.use_subgroup else rows
+        wg_x, wg_y = _dispatch_2d(n_wg)
 
         def run_n(n):
             enc = self.device.create_command_encoder()
@@ -898,7 +915,7 @@ class P12VulkanRuntime:
             cp.set_pipeline(self.pipe_bf16_gemv)
             cp.set_bind_group(0, bg)
             for _ in range(n):
-                cp.dispatch_workgroups(n_wg, 1, 1)
+                cp.dispatch_workgroups(wg_x, wg_y, 1)
             cp.end()
             self.device.queue.submit([enc.finish()])
             return self.device.queue.read_buffer(b_y)
@@ -944,7 +961,8 @@ class P12VulkanRuntime:
                 {"binding": 7, "resource": {"buffer": b_y}},
             ],
         )
-        wg_x = (p.rows + 3) // 4 if self.use_subgroup else p.rows
+        n_wg_rows = (p.rows + 3) // 4 if self.use_subgroup else p.rows
+        wg_x, wg_z = _dispatch_2d(n_wg_rows)
         wg_y = (m_dim + 3) // 4
 
         def run_n(n):
@@ -953,7 +971,7 @@ class P12VulkanRuntime:
             cp.set_pipeline(self.pipe_p12_gemm)
             cp.set_bind_group(0, bg)
             for _ in range(n):
-                cp.dispatch_workgroups(wg_x, wg_y, 1)
+                cp.dispatch_workgroups(wg_x, wg_y, wg_z)
             cp.end()
             self.device.queue.submit([enc.finish()])
             return self.device.queue.read_buffer(b_y)

@@ -139,7 +139,7 @@ if [[ "$MEM_GUARD" == "1" && "${_LLM_FOLD12_GUARDED:-0}" != "1" ]]; then
         fi
         sleep 0.2
       done
-    ) >/dev/null 2>&1 &
+    ) >/dev/null &
     exec env _LLM_FOLD12_GUARDED=1 \
       systemd-run --user --scope --quiet --unit="$_G_UNIT" \
       -p "MemoryMax=${_G_MAX}G" -p MemorySwapMax=0 \
