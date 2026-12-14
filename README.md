@@ -1,3 +1,5 @@
+![LLM-Fold12 — Lossless 12-Bit BF16 Packing for CUDA, Vulkan & Metal](docs/llm-fold12-cover.jpg)
+
 # LLM-Fold12
 
 LLM-Fold12 packs BF16 weights as vLLM or 1Cat-vLLM loads a Hugging Face `safetensors` checkpoint.
