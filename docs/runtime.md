@@ -58,6 +58,7 @@ Hooks inspect engine classes and signatures at startup. Check the `on`, `tree`, 
 | **`p12_linear`** | Unquantized BF16 `Linear` layers; fused gate+up activations on `LlamaMLP`, `Qwen2MLP`, `Qwen3MLP`, `Qwen2MoeMLP`, `Gemma4MLP` (`bias=None`). | Non-BF16 or unmatched MLP runs native `UnquantizedLinearMethod`. |
 | **`p12_moe`** | Unquantized BF16 `FusedMoE` (`silu` or `gelu_pytorch_tanh`, `has_bias=False`, `H, N % 16 == 0`). | Unsupported activation/bias runs native `UnquantizedFusedMoEMethod`. |
 | **`p12_kv`** | `TRITON_ATTN` with `head_dim ∈ {128, 256, 512}`, FP16/BF16 KV (mutually exclusive with `OVERFLOW_KV_GB > 0`). | Other backends / head dims run native attention & KV cache. |
+| **`p12_lora`** (`csrc/p12_lora.cu`) | Standalone bit-exact BF16 LoRA shrink & expand-add CUDA kernels (`p12-lut`, `B^T` layout, static CSR escapes, `n_slices=1/2`, per-token `weight_indices`). | Consumed by downstream runtimes (e.g., Yuzuri `KT_P12_LORA=1`); not loaded by the vLLM plugin directly. |
 | `cpu_overflow_kv` (QSA) | Qwen4 `Qwen4ExpQSAAttention` with a GPU indexer and two KV tiers | The QSA hook stays inactive on unrelated layers. |
 
 The Qwen4 path keeps a per-layer GPU cache of four-token spans.

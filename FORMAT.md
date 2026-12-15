@@ -177,10 +177,17 @@ All four binary variants share the same 12-bit BF16 decomposition (`sm` sign+man
 
 | Variant | LUT | Escape Container | Primary Consumer |
 | --- | --- | --- | --- |
-| `p12-lut` (Section 2) | Arbitrary Top-15 `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `LLM-Fold12` (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `vulkan/p12_vulkan.py`) |
+| `p12-lut` (Section 2) | Arbitrary Top-15 `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `LLM-Fold12` (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu`, `vulkan/p12_vulkan.py`) |
 | `p12-window` | Contiguous 15-exponent window `[base..base+14, 0]` passed as `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `yuzuri` static linear/MoE (`p12_runtime.py`) sharing `LLM-Fold12` core kernels |
 | `p12-hot-slot` | Per-matrix Top-15 `exp_lut[16]` | Per-slot `rowspan[rows]` (`uint32 off, len`) + shared `esc_ring` (`uint32` packed col+bf16) | `yuzuri` VMM hot-lend slots (`p12_hot_arena.cu`) |
 | `P12B-arena` | Per-expert Top-15 `lut[16]` at header offset `+48` | Flat `esc_idx[esc_count]` (`uint32`) + `esc_val[esc_count]` (`uint16`) inside each expert blob | `kt-kernel` CPU AVX2 arena (`kt-kernel-bf16-p12-arena.patch`) & `yuzuri` GPU arena unpack (`p12_hot_arena.cu`) |
+
+### `p12-lora` (`csrc/p12_lora.cu`)
+
+Bit-exact BF16 LoRA decode kernels (`p12_lora_shrink_bf16`, `p12_lora_expand_add_bf16`) reuse `p12-lut` encoding with two runtime conventions:
+
+- **`B^T` coalesced layout:** `lora_B` is packed transposed as `[in_dim, out_dim]` so warp lanes read contiguous elements along the rank-`r` reduction.
+- **Static CUDA-graph-safe escape buffers:** Each adapter slot pre-allocates a fixed escape capacity `max_esc = max(256, R * C // 64)` (over 10× typical real-adapter escape rates of ~0.015%), allowing in-place repacking on adapter load without changing device pointers. Supports `n_slices ∈ {1, 2}`, per-token `weight_indices`, and SM120 Programmatic Dependent Launch (PDL).
 
 ### `P12B-arena` 64-byte Expert Header (`csrc/p12_common.cuh`: `P12BArenaHeader`)
 

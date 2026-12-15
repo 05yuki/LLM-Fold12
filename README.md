@@ -81,9 +81,10 @@ cd LLM-Fold12
 ./setup.sh
 ```
 
-Setup builds five CUDA libraries and runs the test suite.
+Setup builds the CUDA libraries (`p12_v2`, `p12_moe`, `p12_kv`, `p12_lora`, and QSA/overflow helpers) and runs the test suite.
 It skips GPU tests if PyTorch cannot access CUDA.
 Set `CUDA_HOME` to select a toolkit or `CUDA_ARCH` to override detection of the first GPU.
+`csrc/p12_lora.cu` also provides standalone bit-exact BF16 LoRA shrink and expand-add CUDA kernels (`p12_lora_shrink_bf16`, `p12_lora_expand_add_bf16` with coalesced `B^T` layout, per-token `weight_indices`, static CUDA-graph-safe CSR escapes, and SM120 PDL), used by downstream engines such as Yuzuri (`KT_P12_LORA=1`).
 
 ### Serve one model
 
@@ -127,7 +128,7 @@ The sign and fraction stay intact. The [format specification](FORMAT.md) describ
 - **GPU KV.** Optional `p12-KV` uses `TRITON_ATTN`. BF16 values round-trip within the escape budget, subject to zero normalization. FP16 inputs round to BF16 first. Overflow can change values.
 - **Host KV.** CPU overflow uses a separate packing path. The launcher disables GPU `p12-KV` when `OVERFLOW_KV_GB` is positive.
 
-See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md). For the separate contiguous-window / `P12B` layout fork used inside SGLang + KTransformers, see [Yuzuri `docs/details.md`](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#lossless-12-bit-bf16-p12) (not byte-interchangeable with `LLM-Fold12`'s Top-15 LUT format).
+See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md). [Yuzuri](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#lossless-12-bit-bf16-p12) links `LLM-Fold12`'s `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, and `csrc/p12_lora.cu` alongside its own KT hot-lend and `P12B` CPU arena kernels (`p12_hot_arena.cu`); note that the contiguous-window and `P12B` layouts are distinct from `LLM-Fold12`'s Top-15 LUT format.
 
 ## Related work
 
