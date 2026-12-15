@@ -77,14 +77,22 @@ class FeaturesNoteTests(unittest.TestCase):
 class VulkanDispatch2DTests(unittest.TestCase):
     def test_dispatch_2d_splits_over_65535(self):
         import importlib.util
+        import types
 
         if importlib.util.find_spec("numpy") is None:
             self.skipTest("numpy not installed")
-        p = Path(__file__).resolve().parents[1] / "vulkan" / "p12_vulkan.py"
-        spec = importlib.util.spec_from_file_location("p12_vulkan_dispatch_test", p)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        stubbed_wgpu = "wgpu" not in sys.modules and importlib.util.find_spec("wgpu") is None
+        if stubbed_wgpu:
+            sys.modules["wgpu"] = types.ModuleType("wgpu")
+        try:
+            p = Path(__file__).resolve().parents[1] / "vulkan" / "p12_vulkan.py"
+            spec = importlib.util.spec_from_file_location("p12_vulkan_dispatch_test", p)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            if stubbed_wgpu:
+                sys.modules.pop("wgpu", None)
 
         self.assertEqual(mod._dispatch_2d(1024), (1024, 1))
         self.assertEqual(mod._dispatch_2d(65535), (65535, 1))
