@@ -42,11 +42,14 @@ MTP is the number of speculative tokens requested per step.
 | Gemma 4 31B-it | 11.32 | 95.2K | Off | 50.5 |
 | Gemma 4 31B-it (MTP3) | 11.54 | 86.6K | 3 | 109.0 |
 | Qwen3.8-27B | 9.77 | 271.5K | 3 | 131.6 |
+| Muse-Glimmer-1.5-30B (1CatRT, DFlash2-7) | 10.88 | 156.0K | DFlash2-7 | 101.5 |
 
 Qwen4 stores 28.7 GiB of per-layer embeddings (PLE) in host RAM.
 The 512K and 1M configurations use another 8.5 and 18.2 GiB of host RAM for KV overflow, respectively.
 At 1M, these two allocations total 46.9 GiB before other runtime costs.
 The configured limit was 1,048,576 tokens. The longest reported prompt in that configuration was 211.2K tokens.
+
+Muse-Glimmer-1.5-30B ran on [1CatRT](https://github.com/1CatAI/1CatRT) with native SM70 HMMA884 p12 (fused NVLink DirectPush and QKVG 4-way split), 2.51 GiB zero-copy host-mapped embeddings shared across all 4 GPUs, int8 KV (, 40 MiB free/GPU after CUDA graph capture), and passed the 4-way batch 96-token exact determinism check.
 
 See [long prompts, baselines and kernel timings](docs/benchmarks.md) for the individual measurements.
 

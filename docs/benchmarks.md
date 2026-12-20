@@ -68,6 +68,9 @@ On the RTX 5070 Ti, both models ran out of memory with `YUZURI_1CAT=0`. Gemma 4 
 | Gemma 4 31B-it | Dense (SWA `D=256` + Global `D=512`) | 62.1 |
 | Gemma 4 31B-it (MTP3) | Dense + 4-layer KV-shared `gemma-4-31B-it-assistant` | 63.0 |
 | Qwen3.8-27B | Dense Hybrid (GDN + Full) | 52.0 |
+| Muse-Glimmer-1.5-30B (1CatRT, DFlash2-7) | 4.0K | 3,741 | 101.5 | 3,749 | 96.5 |
+| Muse-Glimmer-1.5-30B (1CatRT, DFlash2-7) | 15.6K | 3,569 | 98.2 | 3,569 | 100.3 |
+| Muse-Glimmer-1.5-30B (1CatRT, DFlash2-7) | 62.5K | 2,921 | 97.1 | 2,899 | 98.0 |
 
 The Gemma 4 31B assistant run averaged 2.84 accepted tokens and recorded zero KV escape drops.
 Its 109.0 tokens/s is 2.16 times the 50.5 tokens/s measured with MTP off.
