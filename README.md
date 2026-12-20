@@ -51,16 +51,21 @@ The configured limit was 1,048,576 tokens. The longest reported prompt in that c
 
 Muse-Glimmer-1.5-30B ran on [1CatRT](https://github.com/1CatAI/1CatRT) with native SM70 HMMA884 p12 (fused NVLink DirectPush and QKVG 4-way split), 2.51 GiB zero-copy host-mapped embeddings shared across all 4 GPUs, int8 KV (, 40 MiB free/GPU after CUDA graph capture), and passed the 4-way batch 96-token exact determinism check.
 
-#### 1CatRT MOD (`1catrt_mod/`, native SM70 p12 dense + MoE + PLE)
+#### 1CatRT MOD (`1catrt_mod/`, native SM70 p12 dense + MoE + PLE + SWA Ring KV + Q-only MTP4 + 1M CPU KV)
 
-Apply [`1catrt_mod/apply.sh`](1catrt_mod/apply.sh) to [1CatRT](https://github.com/1CatAI/1CatRT) and launch with `BACKEND=1catrt MODEL=/path/to/model ./serve.sh` (auto-planned via [`tools/plan_1catrt.py`](tools/plan_1catrt.py), zero manual overrides).
-All three models below run 100% lossless BF16 -> p12 (dense, routed MoE via zero-sync SM70 WMMA prefill, and RAM-mapped PLE with zero lossy FP8 conversion; 14/14 long-context needle checks PASS):
+Apply [`1catrt_mod/apply.sh`](1catrt_mod/apply.sh) to [1CatRT](https://github.com/1CatAI/1CatRT) and launch with `BACKEND=1catrt MODEL=/path/to/model ./serve.sh` (auto-planned via [`tools/plan_1catrt.py`](tools/plan_1catrt.py), zero manual overrides; set `CPU_KV_TOKENS=524288` or `1048576` for host-mapped CPU KV overflow on Qwen4 and Muse-Glimmer (1-layer GPU staging on prefill)).
+All six models below run 100% lossless BF16 -> p12 (dense, routed MoE via zero-sync SM70 WMMA prefill, RAM-mapped PLE with zero lossy FP8 conversion, SWA Ring KV + sibling `-assistant` Q-only MTP4 on Gemma 4, and text-only vision skip):
 
-| Model | Packed (GiB/GPU) | KV pool | Prefill (4K / 16K) | Decode (4K / 16K) |
-|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B (MTP4) | 13.44 | 40.8K | 8,623 / 9,040 | 223.3 (peak 235.0) / 222.0 |
-| Qwen3.5-35B-A3B (MTP) | 12.93 | 286.9K | 8,479 / 7,689 | 432.8 / 428.8 (peak 435.6) |
-| Muse-Glimmer-1.5-30B (DFlash2-7) | 10.88 | 143.6K | 3,729 / 3,600 (64K: 2,966) | 107.8 / 86.2 (64K: 113.1, peak 117.1) |
+| Model | Packed (GiB/GPU) | KV pool | Speculative | Decode (tok/s) |
+|---|---:|---:|---|---:|
+| Qwen4-35B-A3B | 13.44 | 40.8K | MTP4 | 219.6–245.7 (`10.23 ms/rnd`) |
+| Qwen4-35B-A3B (`CPU_KV_TOKENS=1048576`) | 13.44 | 1,048.6K (VMM GPU+host) | MTP4 | 224.0–263.3 (`10.12 ms/rnd`) / 81.4 (64K) / 61.7 (128K) |
+| Qwen3.5-35B-A3B | 12.93 | 286.9K | MTP | 432.8 (peak 435.6) |
+| Qwen3.8-27B | 10.67 | 312.6K | MTP4 | 150.0 |
+| Muse-Glimmer-1.5-30B | 10.88 | 143.6K | DFlash2-7 | 107.8 (64K: 113.1, peak 117.1) |
+| Muse-Glimmer-1.5-30B (`CPU_KV_TOKENS=1048576`) | 10.88 | 1,048.6K (host+GPU stage) | DFlash2-7 | 79.2 (16K) / 66.6 (64K) / 75.8 (128K, prefill 2.5K/s) |
+| Gemma 4 31B-it (SWA Ring KV) | 11.00 | 214.2K | Q-only MTP4 | 110.7–114.5 (code) / 136.6 (repeat) |
+| Gemma 4 26B-A4B-it (SWA Ring KV) | 9.68 | 873.9K | Q-only MTP4 | 231.6 (`avg_accept=3.19`) |
 
 See [long prompts, baselines and kernel timings](docs/benchmarks.md) for the individual measurements.
 

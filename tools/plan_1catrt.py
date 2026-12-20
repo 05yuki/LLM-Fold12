@@ -118,6 +118,8 @@ def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max
             chunk = 2048
         else:
             chunk = 1024
+        if has_swa and chunk > 2048:
+            chunk = 2048
 
     pack_parent = model_dir.parent / ".1cat-packs"
     suffix = "p12-mod" if (has_bf16_dense or has_bf16_moe or has_bf16_ple) else "std"

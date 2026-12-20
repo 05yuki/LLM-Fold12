@@ -30,7 +30,12 @@ if [[ "$BACKEND" == "1catrt" ]]; then
   TP="${TP:-4}"
   PORT="${PORT:-8000}"
   KVD="${KVD:-int8}"
-  SEQS="${SEQS:-4}"
+  if [[ -n "${CPU_KV_TOKENS:-}" ]]; then
+    export LLM_FOLD12_CPU_KV_TOKENS="$CPU_KV_TOKENS"
+    SEQS="${SEQS:-1}"
+  else
+    SEQS="${SEQS:-4}"
+  fi
   export LLM_FOLD12_LIB_DIR="${LLM_FOLD12_LIB_DIR:-$ROOT/csrc}"
 if [ -d "$HOME/1CatRT/build/cpp" ]; then export LD_LIBRARY_PATH="$HOME/1CatRT/build/cpp:${LD_LIBRARY_PATH:-}"; fi
   export LLM_FOLD12_TEXT_ONLY="${TEXT_ONLY:-1}"
