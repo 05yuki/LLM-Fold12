@@ -24,15 +24,15 @@ if [[ -z "${CUDA_ARCH:-}" ]]; then
 fi
 
 echo "Building CUDA kernels for ${CUDA_ARCH} with ${NVCC}..."
-"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler -fPIC \
   "$ROOT/csrc/p12_v2.cu" -o "$ROOT/csrc/libp12_v2.so"
-"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler -fPIC \
   "$ROOT/csrc/p12_moe.cu" -o "$ROOT/csrc/libp12_moe.so"
-"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler -fPIC \
   "$ROOT/csrc/p12_kv.cu" -o "$ROOT/csrc/libp12_kv.so"
-"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler "-fPIC -fopenmp" \
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler "-fPIC -fopenmp" \
   "$ROOT/csrc/p12_ple.cu" -o "$ROOT/csrc/libp12_ple.so"
-"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared -Xcompiler -fPIC \
+"$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler -fPIC \
   "$ROOT/csrc/sm70_fp8_decode.cu" -o "$ROOT/csrc/libsm70_fp8_decode.so"
 
 echo "Built:"

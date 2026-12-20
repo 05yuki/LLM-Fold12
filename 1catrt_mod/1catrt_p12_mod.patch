@@ -1,0 +1,3562 @@
+diff --git a/crates/onecat-cli/src/cache_cmd.rs b/crates/onecat-cli/src/cache_cmd.rs
+index 24084bc..be66016 100644
+--- a/crates/onecat-cli/src/cache_cmd.rs
++++ b/crates/onecat-cli/src/cache_cmd.rs
+@@ -108,6 +108,7 @@ pub(crate) fn resolve_model_and_pack(
+         dspark_dir: overlays.dspark_dir,
+         embed_from: overlays.embed_from,
+         prepack_qpn2: overlays.prepack_qpn2,
++        p12: false,
+         dedup_replicated: true,
+     };
+     let resolved_pack =
+@@ -140,6 +141,7 @@ pub(crate) struct PackCliArgs {
+     pub(crate) dspark_dir: Option<PathBuf>,
+     pub(crate) embed_from: Option<PathBuf>,
+     pub(crate) qpn2: bool,
++    pub(crate) p12: bool,
+     pub(crate) dedup_replicated: bool,
+     pub(crate) refresh_tokenizer: bool,
+ }
+@@ -185,6 +187,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
+                 dspark_dir: args.dspark_dir,
+                 embed_from: args.embed_from,
+                 prepack_qpn2: args.qpn2,
++                p12: args.p12,
+                 dedup_replicated: args.dedup_replicated,
+             },
+         )?,
+@@ -465,6 +468,7 @@ mod tests {
+             dspark_dir: None,
+             embed_from: None,
+             qpn2: false,
++            p12: false,
+             dedup_replicated: true,
+             refresh_tokenizer: true,
+         }
+diff --git a/crates/onecat-cli/src/cli_args.rs b/crates/onecat-cli/src/cli_args.rs
+index 42d3421..d004849 100644
+--- a/crates/onecat-cli/src/cli_args.rs
++++ b/crates/onecat-cli/src/cli_args.rs
+@@ -200,6 +200,8 @@ pub(crate) enum Commands {
+         embed_from: Option<PathBuf>,
+         #[arg(long)]
+         qpn2: bool,
++        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
++        p12: bool,
+         #[arg(long)]
+         no_dedup_replicated: bool,
+         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
+diff --git a/crates/onecat-cli/src/main.rs b/crates/onecat-cli/src/main.rs
+index b5d6d0a..be69701 100644
+--- a/crates/onecat-cli/src/main.rs
++++ b/crates/onecat-cli/src/main.rs
+@@ -76,6 +76,7 @@ async fn main() -> Result<()> {
+             dspark_dir,
+             embed_from,
+             qpn2,
++            p12,
+             no_dedup_replicated,
+             refresh_tokenizer,
+         } => run_pack(PackCliArgs {
+@@ -89,6 +90,7 @@ async fn main() -> Result<()> {
+             dspark_dir,
+             embed_from,
+             qpn2,
++            p12,
+             dedup_replicated: !no_dedup_replicated,
+             refresh_tokenizer,
+         }),
+diff --git a/crates/onecat-models/src/blocks/dense_ops.rs b/crates/onecat-models/src/blocks/dense_ops.rs
+index 0d6dae2..6db01a1 100644
+--- a/crates/onecat-models/src/blocks/dense_ops.rs
++++ b/crates/onecat-models/src/blocks/dense_ops.rs
+@@ -654,6 +654,10 @@ fn extract_weight_slot(
+                 k,
+             );
+             (m, weight, null, null, 1.0, n)
++        },
++        LinearWeight::P12 { n, k, .. } => {
++            m.k = k;
++            (m, null, null, null, 1.0, n)
+         }
+     }
+ }
+@@ -666,7 +670,7 @@ pub fn try_forward_dense_linear_ex(
+     stream: OnecatStream,
+ ) -> Result<(bool, bool)> {
+     let (nw, no) = (call.weights.len(), call.outputs.len());
+-    if nw == 0 || nw > 4 || no == 0 || no > 4 || call.num_tokens <= 0 {
++    if nw == 0 || nw > 4 || no == 0 || no > 4 || call.num_tokens <= 0 || call.weights.iter().any(|w| matches!(w, LinearWeight::P12 { .. })) {
+         return Ok((false, false));
+     }
+     let [mut w_codes, mut w_scales, mut w_zeros] = [[std::ptr::null(); 4]; 3];
+diff --git a/crates/onecat-models/src/blocks/dflash2/mod.rs b/crates/onecat-models/src/blocks/dflash2/mod.rs
+index dc1efe1..244bb44 100644
+--- a/crates/onecat-models/src/blocks/dflash2/mod.rs
++++ b/crates/onecat-models/src/blocks/dflash2/mod.rs
+@@ -172,6 +172,30 @@ impl DFlash2Meta {
+         // Add 64 MiB alignment / metadata / graph pool safety margin.
+         tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 64 * 1024 * 1024
+     }
++
++    pub fn estimate_p12_scratch_vram_bytes(
++        &self,
++        tp_size: usize,
++        df_max_batch: usize,
++        max_step_tokens: usize,
++    ) -> usize {
++        let tp = tp_size.max(1);
++        let h = self.hidden_size as usize;
++        let k1 = self.max_steps() + 1;
++        let max_df_toks = df_max_batch.max(1) * k1;
++        let n_taps = self.target_layer_ids.len().max(1);
++        let inter_local = (self.intermediate_size / tp).max(1);
++        let q_dim_local = (self.num_attention_heads / tp).max(1) * (self.head_dim as usize);
++        let kv_dim_local = (self.num_key_value_heads / tp).max(1) * (self.head_dim as usize);
++        let chunk_cap = max_step_tokens.min(256);
++        // SharedDFlash2Engine::init allocates d_aux_taps at full max_step_tokens,
++        // while d_aux_cat, d_ctx_hidden, and d_draft_{k,v} are chunked at chunk_cap.
++        let tap_bytes = (n_taps * max_step_tokens + (n_taps + 1) * chunk_cap) * h * 2;
++        let kv_tmp_bytes = chunk_cap * kv_dim_local * 4
++            + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
++        let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
++        tap_bytes + kv_tmp_bytes + draft_act_bytes + 32 * 1024 * 1024
++    }
+ }
+ 
+ /// Strategy used by `SharedDFlash2Engine::forward_draft` to compute draft greedy tokens via `UnifiedLmHead`.
+@@ -448,7 +472,7 @@ impl SharedDFlash2Engine {
+             d_draft_k: &self.d_draft_k,
+             d_draft_v: &self.d_draft_v,
+             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
+-            ctx_chunk_cap: self.shared.host.max_step_tokens.max(1),
++            ctx_chunk_cap: self.shared.host.max_step_tokens.clamp(1, 256),
+             allow_global_bss: true,
+         }
+     }
+diff --git a/crates/onecat-models/src/blocks/dflash2/weights.rs b/crates/onecat-models/src/blocks/dflash2/weights.rs
+index 67c8900..56ef9ef 100644
+--- a/crates/onecat-models/src/blocks/dflash2/weights.rs
++++ b/crates/onecat-models/src/blocks/dflash2/weights.rs
+@@ -30,7 +30,8 @@ pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
+     (arena.has("dflash2.meta") || arena.has("dflash2.config_meta"))
+         && (arena.has("dflash2.fc.weight")
+             || arena.has("dflash2.fc.weight_packed")
+-            || arena.has("dflash2.fc.qweight"))
++            || arena.has("dflash2.fc.qweight")
++            || arena.has("dflash2.fc.p12_sm"))
+ }
+ 
+ /// Reads and parses `dflash2.meta` (or legacy `dflash2.config_meta`) from `WeightArena`.
+@@ -309,10 +310,11 @@ impl SharedDFlash2Engine {
+         for _ in 0..target_layer_ids.len() {
+             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
+         }
++        let ctx_chunk_cap = host.max_step_tokens.clamp(1, 256);
+         let d_aux_cat = sess.alloc_buffer(
+-            host.max_step_tokens * target_layer_ids.len() * (df_hidden as usize) * 2,
++            ctx_chunk_cap * target_layer_ids.len() * (df_hidden as usize) * 2,
+         )?;
+-        let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
++        let d_ctx_hidden = sess.alloc_buffer(ctx_chunk_cap * (df_hidden as usize) * 2)?;
+ 
+         let k1 = df_steps + 1;
+         let max_df_toks = df_max_batch * k1;
+diff --git a/crates/onecat-models/src/deepseek_v41/mla_proj.rs b/crates/onecat-models/src/deepseek_v41/mla_proj.rs
+index 951fa7b..c80d03e 100644
+--- a/crates/onecat-models/src/deepseek_v41/mla_proj.rs
++++ b/crates/onecat-models/src/deepseek_v41/mla_proj.rs
+@@ -309,7 +309,7 @@ impl DeepseekV41Rank {
+                 }
+                 LinearWeight::Nvfp4 { .. }
+                 | LinearWeight::Wna16 { .. }
+-                | LinearWeight::GgufNative { .. } => *wo_a,
++                | LinearWeight::GgufNative { .. } | LinearWeight::P12 { .. } => *wo_a,
+             }
+         };
+ 
+diff --git a/crates/onecat-models/src/gemma4/mod.rs b/crates/onecat-models/src/gemma4/mod.rs
+index 379ff7d..ea9bfd4 100644
+--- a/crates/onecat-models/src/gemma4/mod.rs
++++ b/crates/onecat-models/src/gemma4/mod.rs
+@@ -42,6 +42,7 @@ use self::weights::resolve_gemma4_weights;
+ pub struct Gemma4Rank {
+     // Keep WeightArena alive for the full lifetime of bound DevicePtr handles.
+     _arena: WeightArena,
++    _host_embed: Option<std::sync::Arc<onecat_ops::mem::MappedHostBuffer>>,
+     pub(super) rank: usize,
+     pub(super) tp_size: usize,
+     pub(super) accel: AccelerationProfile,
+@@ -244,6 +245,7 @@ impl Gemma4Rank {
+ 
+         Ok(Self {
+             _arena: arena,
++            _host_embed: resolved._host_embed,
+             rank,
+             tp_size,
+             accel: plan.accel.clone(),
+diff --git a/crates/onecat-models/src/gemma4/moe.rs b/crates/onecat-models/src/gemma4/moe.rs
+index c27973f..96650e3 100644
+--- a/crates/onecat-models/src/gemma4/moe.rs
++++ b/crates/onecat-models/src/gemma4/moe.rs
+@@ -16,7 +16,7 @@ use onecat_ops::tensor as ops_tensor;
+ use onecat_ops::vision as ops_vision;
+ use onecat_ops::{
+     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeActivation,
+-    OnecatMoeDenseDesc, OnecatMoeFusedDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeRouterDesc,
++    OnecatMoeDenseDesc, OnecatMoeFusedDesc, OnecatMoeP12Desc, OnecatMoeNvfp4GroupedDesc, OnecatMoeRouterDesc,
+     OnecatMoeWna16Desc, OnecatSliceCopyDesc, OnecatStream, Session,
+ };
+ 
+@@ -120,6 +120,52 @@ impl Gemma4Rank {
+         let exp_w = DevicePtr::from_buf(&self.bufs.d_expert_weights).as_typed_ptr::<f32>();
+         let per_expert_scale = moe.per_expert_scale.as_typed_ptr::<f32>();
+         match &moe.experts {
++            Gemma4MoeExperts::P12 {
++                w13_sm,
++                w13_ex,
++                w13_luts,
++                w13_rowptr,
++                w13_ecol,
++                w13_eval,
++                w2_sm,
++                w2_ex,
++                w2_luts,
++                w2_rowptr,
++                w2_ecol,
++                w2_eval,
++            } => {
++                ops_moe::moe_p12_forward(
++                    sess,
++                    &OnecatMoeP12Desc {
++                        hidden_states: self.bufs.d_moe_in.as_ptr(),
++                        w13_sm: w13_sm.as_ptr(),
++                        w13_ex: w13_ex.as_ptr(),
++                        w13_luts: w13_luts.as_ptr(),
++                        w13_rowptr: w13_rowptr.as_ptr(),
++                        w13_ecol: w13_ecol.as_ptr(),
++                        w13_eval: w13_eval.as_ptr(),
++                        w2_sm: w2_sm.as_ptr(),
++                        w2_ex: w2_ex.as_ptr(),
++                        w2_luts: w2_luts.as_ptr(),
++                        w2_rowptr: w2_rowptr.as_ptr(),
++                        w2_ecol: w2_ecol.as_ptr(),
++                        w2_eval: w2_eval.as_ptr(),
++                        expert_ids: exp_ids,
++                        expert_weights: exp_w,
++                        per_expert_scale,
++                        output: self.bufs.d_moe_out.as_mut_ptr(),
++                        workspace: ws_ptr.as_mut_ptr(),
++                        workspace_bytes: ws_bytes,
++                        num_tokens,
++                        num_experts,
++                        top_k,
++                        hidden_size: self.hidden_size,
++                        intermediate_size: moe.inter_local,
++                        activation: OnecatMoeActivation::ONECAT_MOE_ACT_GEGLU,
++                    },
++                    stream,
++                )?;
++            }
+             Gemma4MoeExperts::Fp16 { w13, w2 } => {
+                 ops_moe::moe_fp16_geglu_forward(
+                     sess,
+@@ -413,6 +459,12 @@ impl Gemma4MoeExperts {
+         _has_unfolded_per_expert_scale: bool,
+     ) -> Result<()> {
+         match *self {
++            Self::P12 { w13_sm, w2_sm, .. } => {
++                if w13_sm.is_null() || w2_sm.is_null() {
++                    bail!("Gemma 4 layer {layer_idx} P12 MoE has null expert weight pointer");
++                }
++                Ok(())
++            }
+             Self::Fp16 { w13, w2 } => {
+                 if w13.is_null() || w2.is_null() {
+                     bail!("Gemma 4 layer {layer_idx} FP16 MoE has null expert weight pointer");
+diff --git a/crates/onecat-models/src/gemma4/types.rs b/crates/onecat-models/src/gemma4/types.rs
+index 61818e4..cecd6a7 100644
+--- a/crates/onecat-models/src/gemma4/types.rs
++++ b/crates/onecat-models/src/gemma4/types.rs
+@@ -192,6 +192,11 @@ impl Gemma4Meta {
+             .or_else(|| arena.get_opt("layers.0.moe.experts.w2.qweight"))
+             .or_else(|| arena.get_opt("layers.0.moe.experts.w2.weight_packed"))
+             .and_then(|(m, _)| m.shape.get(2).copied())
++            .or_else(|| {
++                arena
++                    .get_opt("layers.0.moe.experts.w2.p12_sm")
++                    .and_then(|(m, _)| m.shape.get(1).copied())
++            })
+             .map(|d| (d as usize) * tp_size)
+             .unwrap_or(0);
+         let ple_dim = arena
+@@ -422,6 +427,20 @@ pub(super) enum Gemma4AttnProj {
+ 
+ /// Polymorphic MoE expert storage bound into `WeightArena` for `26B-A4B`.
+ pub(super) enum Gemma4MoeExperts {
++    P12 {
++        w13_sm: DevicePtr,
++        w13_ex: DevicePtr,
++        w13_luts: DevicePtr,
++        w13_rowptr: DevicePtr,
++        w13_ecol: DevicePtr,
++        w13_eval: DevicePtr,
++        w2_sm: DevicePtr,
++        w2_ex: DevicePtr,
++        w2_luts: DevicePtr,
++        w2_rowptr: DevicePtr,
++        w2_ecol: DevicePtr,
++        w2_eval: DevicePtr,
++    },
+     Fp16 {
+         w13: DevicePtr,
+         w2: DevicePtr,
+diff --git a/crates/onecat-models/src/gemma4/weights.rs b/crates/onecat-models/src/gemma4/weights.rs
+index 76ccfdb..1e0643c 100644
+--- a/crates/onecat-models/src/gemma4/weights.rs
++++ b/crates/onecat-models/src/gemma4/weights.rs
+@@ -25,6 +25,7 @@ use super::types::{
+ pub(super) struct ResolvedGemma4Weights {
+     pub(super) meta: Gemma4Meta,
+     pub(super) schedule: Gemma4Schedule,
++    pub(super) _host_embed: Option<std::sync::Arc<onecat_ops::mem::MappedHostBuffer>>,
+     pub(super) embed_tokens: DevicePtr,
+     pub(super) lm_head: LinearWeight,
+     pub(super) lm_head_vocab_local: i32,
+@@ -38,6 +39,23 @@ pub(super) struct ResolvedGemma4Weights {
+     pub(super) mtp: Option<Gemma4MtpWeights>,
+ }
+ 
++static GEMMA4_SHARED_HOST_EMBED: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Arc<onecat_ops::mem::MappedHostBuffer>)>> =
++    std::sync::Mutex::new(None);
++
++fn load_gemma4_host_embed(path: &std::path::Path) -> Result<std::sync::Arc<onecat_ops::mem::MappedHostBuffer>> {
++    let mut guard = GEMMA4_SHARED_HOST_EMBED.lock().unwrap();
++    if let Some((ref p, ref buf)) = *guard && p == path {
++        return Ok(buf.clone());
++    }
++    let bytes = std::fs::read(path)?;
++    let mut mb = onecat_ops::mem::MappedHostBuffer::alloc(bytes.len())?;
++    mb.as_host_mut_slice().copy_from_slice(&bytes);
++    let buf = std::sync::Arc::new(mb);
++    tracing::info!(bytes = bytes.len(), gib = format!("{:.2}", bytes.len() as f64 / (1024.0 * 1024.0 * 1024.0)), "loaded host-mapped zero-copy Gemma4 embed_tokens.fp16.bin");
++    *guard = Some((path.to_path_buf(), buf.clone()));
++    Ok(buf)
++}
++
+ pub(super) fn resolve_gemma4_weights(
+     arena: &WeightArena,
+     model_cfg: &ModelConfig,
+@@ -52,14 +70,21 @@ pub(super) fn resolve_gemma4_weights(
+     let vocab_size = meta.vocab_size as i32;
+     let hidden_size = meta.hidden_size as i32;
+ 
+-    let embed_tokens = get_tensor_any(
++    let (_host_embed, embed_tokens) = if let Some(ptr) = opt_any(
+         arena,
+         &[
+             "embed_tokens.weight",
+             "model.embed_tokens.weight",
+             "model.language_model.embed_tokens.weight",
+         ],
+-    )?;
++    ) {
++        (None, ptr)
++    } else {
++        let p = arena.pack_dir().join("embed_tokens.fp16.bin");
++        let hb = load_gemma4_host_embed(&p)?;
++        let ptr = hb.device_ptr();
++        (Some(hb), ptr)
++    };
+     let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+         resolve_linear_lm_head(
+             arena,
+@@ -179,6 +204,7 @@ pub(super) fn resolve_gemma4_weights(
+     Ok(ResolvedGemma4Weights {
+         meta,
+         schedule,
++        _host_embed,
+         embed_tokens,
+         lm_head,
+         lm_head_vocab_local,
+@@ -296,6 +322,41 @@ fn resolve_moe_layer(arena: &WeightArena, i: usize, meta: &Gemma4Meta) -> Result
+ }
+ 
+ fn resolve_moe_experts(arena: &WeightArena, base: &str) -> Result<(Gemma4MoeExperts, i32)> {
++    // 0. LLM-Fold12 P12 lossless 12-bit BF16 MoE (`w13.p12_sm` + `w2.p12_sm`)
++    if let Some((_, w13_sm)) = arena.get_opt(&format!("{base}.w13.p12_sm")) {
++        let opt_ptr = |k: String| {
++            arena
++                .get_opt(&k)
++                .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p))
++        };
++        let (_, w13_ex) = arena.get(&format!("{base}.w13.p12_ex"))?;
++        let (_, w13_luts) = arena.get(&format!("{base}.w13.p12_lut"))?;
++        let (m2, w2_sm) = arena.get(&format!("{base}.w2.p12_sm"))?;
++        let (_, w2_ex) = arena.get(&format!("{base}.w2.p12_ex"))?;
++        let (_, w2_luts) = arena.get(&format!("{base}.w2.p12_lut"))?;
++        let inter_local = *m2
++            .shape
++            .get(1)
++            .ok_or_else(|| anyhow::anyhow!("expected 2D '{base}.w2.p12_sm', got {:?}", m2.shape))?
++            as i32;
++        return Ok((
++            Gemma4MoeExperts::P12 {
++                w13_sm: DevicePtr::from_raw(w13_sm),
++                w13_ex: DevicePtr::from_raw(w13_ex),
++                w13_luts: DevicePtr::from_raw(w13_luts),
++                w13_rowptr: opt_ptr(format!("{base}.w13.p12_rowptr")),
++                w13_ecol: opt_ptr(format!("{base}.w13.p12_ecol")),
++                w13_eval: opt_ptr(format!("{base}.w13.p12_eval")),
++                w2_sm: DevicePtr::from_raw(w2_sm),
++                w2_ex: DevicePtr::from_raw(w2_ex),
++                w2_luts: DevicePtr::from_raw(w2_luts),
++                w2_rowptr: opt_ptr(format!("{base}.w2.p12_rowptr")),
++                w2_ecol: opt_ptr(format!("{base}.w2.p12_ecol")),
++                w2_eval: opt_ptr(format!("{base}.w2.p12_eval")),
++            },
++            inter_local,
++        ));
++    }
+     // 1. WNA16 MoE (`w13.qweight` + `w13.scales`)
+     if let Some((m13, p13)) = arena.get_opt(&format!("{base}.w13.qweight")) {
+         if m13.shape.len() != 3 {
+diff --git a/crates/onecat-models/src/linear_weight.rs b/crates/onecat-models/src/linear_weight.rs
+index 2dcd691..c927cac 100644
+--- a/crates/onecat-models/src/linear_weight.rs
++++ b/crates/onecat-models/src/linear_weight.rs
+@@ -7,7 +7,7 @@ use std::ptr;
+ use anyhow::{Result, bail};
+ use onecat_ops::linear as ops_linear;
+ use onecat_ops::{
+-    DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
++    DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmP12Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
+     OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
+     OnecatQuantLayout, OnecatStream, Session,
+ };
+@@ -61,11 +61,23 @@ pub enum LinearWeight {
+         n: i32,
+         k: i32,
+     },
++    P12 {
++        sm: DevicePtr,
++        ex: DevicePtr,
++        exp_lut: DevicePtr,
++        rowptr: DevicePtr,
++        ecol: DevicePtr,
++        eval: DevicePtr,
++        num_escapes: i32,
++        n: i32,
++        k: i32,
++    },
+ }
+ 
+ impl LinearWeight {
+     pub fn resolve_opt(arena: &WeightArena, prefix: &str) -> Option<Self> {
+-        if arena.has(&format!("{prefix}.qweight"))
++        if arena.has(&format!("{prefix}.p12_sm"))
++            || arena.has(&format!("{prefix}.qweight"))
+             || arena.has(&format!("{prefix}.weight_packed"))
+             || arena.has(&format!("{prefix}.weight"))
+         {
+@@ -76,6 +88,37 @@ impl LinearWeight {
+     }
+ 
+     pub fn resolve(arena: &WeightArena, prefix: &str) -> Result<Self> {
++        let p12_sm_name = format!("{prefix}.p12_sm");
++        if let Some((sm_meta, sm_ptr)) = arena.get_opt(&p12_sm_name) {
++            if sm_meta.shape.len() != 2 {
++                bail!("P12 weight '{p12_sm_name}' expected 2D shape, got {:?}", sm_meta.shape);
++            }
++            let n = sm_meta.shape[0] as i32;
++            let k = sm_meta.shape[1] as i32;
++            let (_, ex_ptr) = arena.get(&format!("{prefix}.p12_ex"))?;
++            let (_, lut_ptr) = arena.get(&format!("{prefix}.p12_lut"))?;
++            let (rp_ptr, ec_ptr, ev_ptr, num_escapes) =
++                if let Some((_, rp)) = arena.get_opt(&format!("{prefix}.p12_rowptr")) {
++                    let (ec_meta, ec) = arena.get(&format!("{prefix}.p12_ecol"))?;
++                    let (_, ev) = arena.get(&format!("{prefix}.p12_eval"))?;
++                    let n_esc = ec_meta.shape.first().copied().unwrap_or(0) as i32;
++                    (DevicePtr::from_raw(rp), DevicePtr::from_raw(ec), DevicePtr::from_raw(ev), n_esc)
++                } else {
++                    (DevicePtr::null(), DevicePtr::null(), DevicePtr::null(), 0)
++                };
++            return Ok(Self::P12 {
++                sm: DevicePtr::from_raw(sm_ptr),
++                ex: DevicePtr::from_raw(ex_ptr),
++                exp_lut: DevicePtr::from_raw(lut_ptr),
++                rowptr: rp_ptr,
++                ecol: ec_ptr,
++                eval: ev_ptr,
++                num_escapes,
++                n,
++                k,
++            });
++        }
++
+         let qweight_name = format!("{prefix}.qweight");
+         if let Some((q_meta, q_ptr)) = arena.get_opt(&qweight_name) {
+             if q_meta.shape.len() != 2 {
+@@ -220,7 +263,8 @@ impl LinearWeight {
+             | Self::Nvfp4 { n, .. }
+             | Self::Fp8 { n, .. }
+             | Self::Wna16 { n, .. }
+-            | Self::GgufNative { n, .. } => n,
++            | Self::GgufNative { n, .. }
++            | Self::P12 { n, .. } => n,
+         }
+     }
+ 
+@@ -232,7 +276,8 @@ impl LinearWeight {
+             | Self::Nvfp4 { k, .. }
+             | Self::Fp8 { k, .. }
+             | Self::Wna16 { k, .. }
+-            | Self::GgufNative { k, .. } => k,
++            | Self::GgufNative { k, .. }
++            | Self::P12 { k, .. } => k,
+         }
+     }
+ 
+@@ -305,7 +350,7 @@ impl LinearWeight {
+         let can_fuse = match *self {
+             Self::Nvfp4 { n, .. } => n > 0 && n % 64 == 0,
+             Self::Wna16 { n, .. } | Self::GgufNative { n, .. } => n > 0 && n % 2 == 0,
+-            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } => false,
++            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } | Self::P12 { .. } => false,
+         };
+         if can_fuse {
+             self.forward_impl(
+@@ -324,6 +369,161 @@ impl LinearWeight {
+         Ok(false)
+     }
+ 
++
++    #[allow(clippy::too_many_arguments)]
++    #[allow(clippy::too_many_arguments)]
++    pub fn forward_p12_split4(
++        &self,
++        sess: &Session,
++        input: *const c_void,
++        out0: *mut c_void,
++        out1: *mut c_void,
++        out2: *mut c_void,
++        out3: *mut c_void,
++        d0: i32,
++        d1: i32,
++        d2: i32,
++        d3: i32,
++        m: i32,
++        stream: OnecatStream,
++    ) -> Result<bool> {
++        let Self::P12 {
++            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
++        } = *self else {
++            return Ok(false);
++        };
++        if !(2..=8).contains(&m)
++            || (k & 127) != 0
++            || (d0 & 7) != 0
++            || (d1 & 7) != 0
++            || (d2 & 7) != 0
++            || (d3 & 7) != 0
++            || (d0 + d1 + d2 + d3) != n
++        {
++            return Ok(false);
++        }
++        ops_linear::gemm_p12_split4(
++            sess,
++            &OnecatGemmP12Desc {
++                input,
++                sm: sm.as_ptr(),
++                ex: ex.as_ptr(),
++                exp_lut: exp_lut.as_ptr(),
++                rowptr: rowptr.as_ptr(),
++                ecol: ecol.as_ptr(),
++                eval: eval.as_ptr(),
++                bias: std::ptr::null(),
++                output: std::ptr::null_mut(),
++                workspace: std::ptr::null_mut(),
++                workspace_bytes: 0,
++                m,
++                n,
++                k,
++                num_escapes,
++                dp_slot0: [std::ptr::null_mut(); 3],
++                dp_slot1: [std::ptr::null_mut(); 3],
++                dp_push_gen: std::ptr::null(),
++                dp_world_size: 0,
++            },
++            out0, out1, out2, out3, d0, d1, d2, d3, stream,
++        )?;
++        Ok(true)
++    }
++
++    pub fn forward_p12_swiglu(
++        &self,
++        sess: &Session,
++        input: *const c_void,
++        out_mid: *mut c_void,
++        inter_local: i32,
++        m: i32,
++        stream: OnecatStream,
++    ) -> Result<bool> {
++        let Self::P12 {
++            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
++        } = *self else {
++            return Ok(false);
++        };
++        if !(2..=8).contains(&m) || (k & 127) != 0 || (inter_local & 7) != 0 || n != 2 * inter_local {
++            return Ok(false);
++        }
++        ops_linear::gemm_p12_swiglu(
++            sess,
++            &OnecatGemmP12Desc {
++                input,
++                sm: sm.as_ptr(),
++                ex: ex.as_ptr(),
++                exp_lut: exp_lut.as_ptr(),
++                rowptr: rowptr.as_ptr(),
++                ecol: ecol.as_ptr(),
++                eval: eval.as_ptr(),
++                bias: std::ptr::null(),
++                output: std::ptr::null_mut(),
++                workspace: std::ptr::null_mut(),
++                workspace_bytes: 0,
++                m,
++                n,
++                k,
++                num_escapes,
++                dp_slot0: [std::ptr::null_mut(); 3],
++                dp_slot1: [std::ptr::null_mut(); 3],
++                dp_push_gen: std::ptr::null(),
++                dp_world_size: 0,
++            },
++            out_mid,
++            inter_local,
++            stream,
++        )?;
++        Ok(true)
++    }
++
++    pub fn forward_p12_direct_push(
++        &self,
++        sess: &Session,
++        input: *const c_void,
++        output: *mut c_void,
++        m: i32,
++        workspace: *mut c_void,
++        workspace_bytes: usize,
++        mb: &onecat_ops::DirectPushMailbox,
++        stream: OnecatStream,
++    ) -> Result<bool> {
++        let Self::P12 {
++            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
++        } = *self else {
++            return Ok(false);
++        };
++        if (n & 7) != 0 || (mb.world_size != 2 && mb.world_size != 4) {
++            return Ok(false);
++        }
++        ops_linear::gemm_p12(
++            sess,
++            &OnecatGemmP12Desc {
++                input,
++                sm: sm.as_ptr(),
++                ex: ex.as_ptr(),
++                exp_lut: exp_lut.as_ptr(),
++                rowptr: rowptr.as_ptr(),
++                ecol: ecol.as_ptr(),
++                eval: eval.as_ptr(),
++                bias: std::ptr::null(),
++                output,
++                workspace,
++                workspace_bytes,
++                m,
++                n,
++                k,
++                num_escapes,
++                dp_slot0: [mb.slot0[0].as_mut_ptr(), mb.slot0[1].as_mut_ptr(), mb.slot0[2].as_mut_ptr()],
++                dp_slot1: [mb.slot1[0].as_mut_ptr(), mb.slot1[1].as_mut_ptr(), mb.slot1[2].as_mut_ptr()],
++                dp_push_gen: mb.push_gen.as_ptr(),
++                dp_world_size: mb.world_size,
++            },
++            stream,
++        )?;
++        Ok(true)
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     #[inline]
+     fn forward_impl(
+@@ -339,6 +539,41 @@ impl LinearWeight {
+         stream: OnecatStream,
+     ) -> Result<()> {
+         match *self {
++            Self::P12 {
++                sm,
++                ex,
++                exp_lut,
++                rowptr,
++                ecol,
++                eval,
++                num_escapes,
++                n,
++                k,
++            } => ops_linear::gemm_p12(
++                sess,
++                &OnecatGemmP12Desc {
++                    input,
++                    sm: sm.as_ptr(),
++                    ex: ex.as_ptr(),
++                    exp_lut: exp_lut.as_ptr(),
++                    rowptr: rowptr.as_ptr(),
++                    ecol: ecol.as_ptr(),
++                    eval: eval.as_ptr(),
++                    bias,
++                    output,
++                    workspace,
++                    workspace_bytes,
++                    m,
++                    n,
++                    k,
++                    num_escapes,
++                    dp_slot0: [std::ptr::null_mut(); 3],
++                    dp_slot1: [std::ptr::null_mut(); 3],
++                    dp_push_gen: std::ptr::null(),
++                    dp_world_size: 0,
++                },
++                stream,
++            )?,
+             Self::Fp16 { weight, n, k } => ops_linear::gemm_fp16(
+                 sess,
+                 &OnecatGemmFp16Desc {
+diff --git a/crates/onecat-models/src/muse_glimmer/dflash2.rs b/crates/onecat-models/src/muse_glimmer/dflash2.rs
+index a399dd1..07dcea7 100644
+--- a/crates/onecat-models/src/muse_glimmer/dflash2.rs
++++ b/crates/onecat-models/src/muse_glimmer/dflash2.rs
+@@ -70,6 +70,13 @@ impl MuseGlimmerRank {
+         let Some(ref df) = self.dflash2 else {
+             return Ok(());
+         };
++        // Skip DFlash-2 context KV projection on intermediate prefill chunks
++        // (only the final chunk before decode feeds immediate speculative context).
++        if !input.mtp_produces_output.is_empty()
++            && input.mtp_produces_output.iter().all(|&b| !b)
++        {
++            return Ok(());
++        }
+         df.prefill_sync(
+             sess,
+             input.num_tokens,
+diff --git a/crates/onecat-models/src/muse_glimmer/layers.rs b/crates/onecat-models/src/muse_glimmer/layers.rs
+index 58a8b20..448bb69 100644
+--- a/crates/onecat-models/src/muse_glimmer/layers.rs
++++ b/crates/onecat-models/src/muse_glimmer/layers.rs
+@@ -320,6 +320,22 @@ fn project_qkvg(
+     } else {
+         DevicePtr::null()
+     };
++    if l.qkvg_proj.forward_p12_split4(
++        sess,
++        a.as_ptr(),
++        sc.d_q.as_mut_ptr(),
++        sc.d_gate.as_mut_ptr(),
++        sc.d_k.as_mut_ptr(),
++        sc.d_v.as_mut_ptr(),
++        q_dim,
++        q_dim,
++        kv_dim,
++        kv_dim,
++        num_tokens,
++        stream,
++    )? {
++        return Ok(());
++    }
+     if num_tokens <= 512 {
+         let ws = [&l.qkvg_proj];
+         let outs = [
+@@ -458,6 +474,18 @@ fn forward_row_parallel_dp(
+         && num_tokens <= 256
+         && (num_tokens as i64) * (hidden_size as i64) <= mb.max_elems
+     {
++        if w.forward_p12_direct_push(
++            sess,
++            a_fp16.as_ptr(),
++            out_fp16.as_mut_ptr(),
++            num_tokens,
++            ws_ptr.as_mut_ptr(),
++            ws_bytes,
++            mb,
++            stream,
++        )? {
++            return Ok(true);
++        }
+         let ws = [w];
+         let outs = [(out_fp16, hidden_size)];
+         let (ran_dp, _) = try_forward_dense_linear_ex(
+diff --git a/crates/onecat-models/src/muse_glimmer/mod.rs b/crates/onecat-models/src/muse_glimmer/mod.rs
+index c79a594..49b212b 100644
+--- a/crates/onecat-models/src/muse_glimmer/mod.rs
++++ b/crates/onecat-models/src/muse_glimmer/mod.rs
+@@ -80,7 +80,36 @@ impl MuseGlimmerRank {
+         let head_dim = meta.head_dim as i32;
+         let block_size = plan.block_size.max(1);
+ 
+-        let (_, embed_raw) = arena.get("embed_tokens.weight")?;
++        let embed_raw = match arena.get("embed_tokens.weight") {
++            Ok((_, p)) => p,
++            Err(_) => {
++                use std::sync::{Mutex, OnceLock};
++                static HOST_EMBED_BUF: OnceLock<Mutex<Option<(std::path::PathBuf, Arc<onecat_ops::mem::MappedHostBuffer>)>>> = OnceLock::new();
++                let embed_path = arena.pack_dir().join("embed_tokens.fp16.bin");
++                let lock = HOST_EMBED_BUF.get_or_init(|| Mutex::new(None));
++                let mut guard = lock.lock().map_err(|_| anyhow::anyhow!("embed lock poisoned"))?;
++                let need_load = match guard.as_ref() {
++                    Some((p, _)) => p != &embed_path,
++                    None => true,
++                };
++                if need_load {
++                    let meta_fs = std::fs::metadata(&embed_path)?;
++                    let bytes = meta_fs.len() as usize;
++                    let mut buf = onecat_ops::mem::MappedHostBuffer::alloc(bytes)?;
++                    let mut f = std::fs::File::open(&embed_path)?;
++                    std::io::Read::read_exact(&mut f, buf.as_host_mut_slice())?;
++                    if rank == 0 {
++                        info!(
++                            bytes = bytes,
++                            gib = format!("{:.2}", bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
++                            "loaded host-mapped zero-copy embed_tokens.fp16.bin (shared across all TP ranks)"
++                        );
++                    }
++                    *guard = Some((embed_path.clone(), Arc::new(buf)));
++                }
++                guard.as_ref().unwrap().1.device_ptr().as_ptr()
++            }
++        };
+         let (_, norm_raw) = arena.get("norm.weight")?;
+         let mut layers = Vec::with_capacity(meta.num_hidden_layers);
+         for i in 0..meta.num_hidden_layers {
+@@ -173,7 +202,7 @@ impl MuseGlimmerRank {
+             .max(max_spec_toks)
+             .max(256);
+         let max_logit_rows = max_batch.max(max_spec_toks).max(64);
+-        let workspace_bytes = 256 * 1024 * 1024;
++        let workspace_bytes = 136 * 1024 * 1024;
+ 
+         let mut lm_head = UnifiedLmHead::new(
+             sess,
+@@ -279,7 +308,40 @@ impl MuseGlimmerRank {
+                 }
+             }
+         }
++        // Allocate SWA ring cache BEFORE KV budgeting so cudaMemGetInfo reflects exact
++        // post-SWA free VRAM (eliminating any drift between SWA estimate and actual allocs).
++        let usable_state_slots = if df_meta.is_some() {
++            max_batch + 2 + df_max_batch * (df_steps + 1)
++        } else {
++            max_batch
++        };
++        let pre_swa_blocks_cap = max_pos.div_ceil(block_size).max(1);
++        let swa_ring = match swa_layout {
++            Some(l) => Some(SwaRingManager::alloc(
++                sess,
++                num_swa_layers,
++                l.num_active_rings,
++                l.ring_blocks,
++                l.tail_blocks,
++                swa_window,
++                block_size,
++                local_kv_heads as usize,
++                head_dim as usize,
++                plan.kv_codec,
++                usable_state_slots + 1 + num_prefix_state_slots,
++                usable_state_slots as i32,
++                (usable_state_slots + 1) as i32,
++                num_prefix_state_slots,
++                max_batch.max(df_max_batch),
++                max_step_tokens,
++                pre_swa_blocks_cap,
++                stream,
++            )?),
++            None => None,
++        };
++
+         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
++        let df_rope_bytes = df_meta.as_ref().map_or(0, |dm| max_pos * (dm.head_dim as usize) * 4);
+         let total_kv_blocks = budget_shared_kv_blocks(
+             sess,
+             &arena,
+@@ -292,7 +354,7 @@ impl MuseGlimmerRank {
+             df_meta.as_ref(),
+             df_max_batch,
+             max_step_tokens,
+-            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes),
++            df_rope_bytes,
+         )?;
+         let kv_arena = PagedKvArena::alloc(
+             sess,
+@@ -361,34 +423,6 @@ impl MuseGlimmerRank {
+             None
+         };
+ 
+-        let usable_state_slots = match dflash2.as_ref() {
+-            Some(d) => max_batch + 2 + d.max_batch() * (d.max_steps() + 1),
+-            None => max_batch,
+-        };
+-        let swa_ring = match swa_layout {
+-            Some(l) => Some(SwaRingManager::alloc(
+-                sess,
+-                num_swa_layers,
+-                l.num_active_rings,
+-                l.ring_blocks,
+-                l.tail_blocks,
+-                swa_window,
+-                block_size,
+-                local_kv_heads as usize,
+-                head_dim as usize,
+-                plan.kv_codec,
+-                usable_state_slots + 1 + num_prefix_state_slots,
+-                usable_state_slots as i32,
+-                (usable_state_slots + 1) as i32,
+-                num_prefix_state_slots,
+-                max_batch.max(df_max_batch),
+-                max_step_tokens,
+-                max_blocks_per_seq_cap,
+-                stream,
+-            )?),
+-            None => None,
+-        };
+-
+         ops_mem::stream_sync(stream)?;
+         let use_direct_push =
+             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
+@@ -609,7 +643,7 @@ fn budget_shared_kv_blocks(
+     let (df_per_blk, df_scratch) = match df_meta {
+         Some(dm) => (
+             dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
+-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
++            if arena.has("dflash2.fc.p12_sm") { dm.estimate_p12_scratch_vram_bytes(tp, df_max_batch, max_step_tokens) } else { dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens) },
+         ),
+         None => (0, 0),
+     };
+@@ -617,24 +651,35 @@ fn budget_shared_kv_blocks(
+     let free_now = device_query(sess.device_id())
+         .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
+     let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
+-        1024 * 1024 * 1024
++        if plan.graph_buckets.len() <= 1 {
++            192 * 1024 * 1024
++        } else {
++            320 * 1024 * 1024
++        }
+     } else if plan.enable_cudagraph {
+-        512 * 1024 * 1024
+-    } else {
+         256 * 1024 * 1024
++    } else {
++        128 * 1024 * 1024
+     };
+-    let weight_delta = (arena.manifest.arena_bytes as usize)
+-        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
+-    let plan_budget = (plan.vram.kv_cache_bytes as usize)
+-        .saturating_sub(weight_delta)
+-        .saturating_sub(df_scratch)
+-        .saturating_sub(graph_headroom)
+-        .saturating_sub(swa_fixed_bytes);
++    // Weights, activation scratch, and RoPE cache are already allocated on device,
++    // so live cudaMemGetInfo free_now reflects exact remaining VRAM (including all
++    // savings from P12 weight compression and host-mapped embeddings). Size the KV
++    // pool directly from live_budget instead of clamping by planner's conservative
++    // pre-load scratch estimate.
+     let live_budget = free_now
+         .saturating_sub(df_scratch)
+         .saturating_sub(graph_headroom)
+         .saturating_sub(swa_fixed_bytes);
+-    let usable_bytes = plan_budget.min(live_budget);
++    let usable_bytes = live_budget;
++    tracing::info!(
++        free_now_mib = free_now / (1024 * 1024),
++        df_scratch_mib = df_scratch / (1024 * 1024),
++        graph_headroom_mib = graph_headroom / (1024 * 1024),
++        swa_fixed_mib = swa_fixed_bytes / (1024 * 1024),
++        kv_budget_mib = usable_bytes / (1024 * 1024),
++        per_blk,
++        "muse_glimmer live KV budget"
++    );
+     // The planner counts blocks of every layer; with the SWA ring a block holds the global
+     // layers only, so its block count is not a limit here (as for Inkling-2).
+     let blocks = if swa_fixed_bytes > 0 {
+diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
+index 82fffb0..2b51601 100644
+--- a/crates/onecat-models/src/qwen4_moe/buffers.rs
++++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
+@@ -322,15 +322,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
+     // + optional DFlash2 M8/aux/graphs (~480 MiB) + multi-tier spec graph node headroom (~48 MiB).
+     let total_layers = a.num_kv_layers + a.num_gdn_layers;
+     let moe_router_pack_bytes = total_layers * 1024 * 1024;
+-    let use_hc_1hop = a.tp_size == 4 && a.nvlink_full_mesh;
+-    let skip_optional_hc_m8 =
+-        !use_hc_1hop && a.total_vram_bytes > 0 && a.total_vram_bytes < 24 * 1024 * 1024 * 1024;
+-    let hc_m8_pack_bytes = if a.use_hc {
+-        if use_hc_1hop {
++    // Derive optional HC prepack affordability directly from live remaining VRAM after arena,
++    // base GDN state, mandatory scratch, and minimum KV blocks (never a fixed threshold).
++    let use_hc_1hop_hw = a.tp_size == 4 && a.nvlink_full_mesh;
++    let raw_hc_bytes = if a.use_hc {
++        if use_hc_1hop_hw {
+             ((2 * total_layers + 3) * ((a.hidden_size * a.hidden_size) / 2 + 32 * 1024))
+                 .min(512 * 1024 * 1024)
+-        } else if skip_optional_hc_m8 {
+-            // Optional `pack_hc_m8` (~658 MiB) is skipped on <24 GiB PCIe cards (#1930).
++        } else if a.total_vram_bytes > 0 && a.total_vram_bytes < 24 * 1024 * 1024 * 1024 {
+             0
+         } else {
+             let lowrank = if a.hidden_size >= 2560 { 320 } else { 256 };
+@@ -346,6 +345,25 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
+     } else {
+         0
+     };
++    let mandatory_before_hc = base_gdn_phys_bytes
++        + workspace_bytes
++        + act_bytes
++        + logits_bytes
++        + hot_lm_bytes
++        + dcp_scratch_bytes
++        + moe_router_pack_bytes
++        + a.prefill_lane_reserve_bytes
++        + df_aux_pack_bytes
++        + spec_multitier_graph_headroom
++        + 64 * total_per_block;
++    let remaining_after_arena = a.usable_vram_bytes.saturating_sub(a.arena_bytes);
++    let hc_m8_pack_bytes = if remaining_after_arena
++        >= mandatory_before_hc.saturating_add(raw_hc_bytes)
++    {
++        raw_hc_bytes
++    } else {
++        0
++    };
+     let runtime_graph_headroom = if a.has_dflash2 {
+         if a.max_batch <= 4 {
+             288 * 1024 * 1024
+@@ -427,12 +445,15 @@ pub(super) fn post_kv_physical_headroom_bytes(a: &Qwen4KvBudgetArgs) -> usize {
+         a.num_kv_layers * ((3 * q_dim + 2 * kv_dim + idx_dim) * a.hidden_size + 128 * 1024);
+     let sw_pack =
+         (a.num_kv_layers + a.num_gdn_layers) * (4 / a.tp_size.max(1)).clamp(1, 4) * 1024 * 1024;
+-    let safety = if a.total_vram_bytes > 0 && a.total_vram_bytes < 24 * 1024 * 1024 * 1024 {
+-        768 * 1024 * 1024
++    let safety = 64 * 1024 * 1024;
++    // On <24 GiB cards, pack.rs dynamically guards optional gdn_m8/attn_m8 against live free VRAM
++    // (has_vram_headroom); reserve only mandatory post-KV allocations here.
++    let opt_m8 = if a.total_vram_bytes > 0 && a.total_vram_bytes < 24 * 1024 * 1024 * 1024 {
++        0
+     } else {
+-        384 * 1024 * 1024
++        gdn_m8 + attn_m8
+     };
+-    gdn_m8 + attn_m8 + sw_pack + 280 * 1024 * 1024 + safety
++    opt_m8 + sw_pack + 128 * 1024 * 1024 + safety
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -566,7 +587,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
+     if let Ok(info) = onecat_ops::runtime::device_query(sess.device_id()) {
+         let cap = (arena.manifest.arena_bytes as usize)
+             .saturating_add((info.free_vram_bytes as usize).saturating_sub(post_kv_headroom));
+-        budget_args.usable_vram_bytes = budget_args.usable_vram_bytes.min(cap);
++        budget_args.usable_vram_bytes = cap;
+     }
+     let mut budget = compute_qwen4_kv_budget(&budget_args);
+     // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
+diff --git a/crates/onecat-models/src/qwen4_moe/moe.rs b/crates/onecat-models/src/qwen4_moe/moe.rs
+index 2f01b56..7892ec3 100644
+--- a/crates/onecat-models/src/qwen4_moe/moe.rs
++++ b/crates/onecat-models/src/qwen4_moe/moe.rs
+@@ -12,7 +12,7 @@ use onecat_ops::norm_hc as ops_hc;
+ use onecat_ops::spec as ops_spec;
+ use onecat_ops::{
+     Comm, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp16Desc,
+-    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatMoeRouterDesc, OnecatStream, P2pLlHandle, Session,
++    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatMoeActivation, OnecatMoeP12Desc, OnecatMoeRouterDesc, OnecatStream, P2pLlHandle, Session,
+ };
+ 
+ use crate::LinearWeight;
+@@ -88,23 +88,32 @@ impl Qwen4ExecView<'_> {
+             return Ok((DevicePtr::null(), DevicePtr::null()));
+         };
+         let sc = self.scratch;
+-        sh_gu.forward(
++        if !sh_gu.forward_p12_swiglu(
+             sess,
+             mlp_in_ptr.as_ptr(),
+-            sc.d_gate_up.as_mut_ptr(),
+-            num_tokens,
+-            ws_ptr.as_mut_ptr(),
+-            ws_bytes,
+-            stream,
+-        )?;
+-        ops_hc::silu_and_mul_fp16(
+-            DevicePtr::from_buf(&sc.d_gate_up),
+-            DeviceMutPtr::from_buf(&sc.d_mlp_mid),
+-            num_tokens,
++            sc.d_mlp_mid.as_mut_ptr(),
+             self.shared.shared_inter_local,
+-            0.0,
++            num_tokens,
+             stream,
+-        )?;
++        )? {
++            sh_gu.forward(
++                sess,
++                mlp_in_ptr.as_ptr(),
++                sc.d_gate_up.as_mut_ptr(),
++                num_tokens,
++                ws_ptr.as_mut_ptr(),
++                ws_bytes,
++                stream,
++            )?;
++            ops_hc::silu_and_mul_fp16(
++                DevicePtr::from_buf(&sc.d_gate_up),
++                DeviceMutPtr::from_buf(&sc.d_mlp_mid),
++                num_tokens,
++                self.shared.shared_inter_local,
++                0.0,
++                stream,
++            )?;
++        }
+         sh_down.forward(
+             sess,
+             sc.d_mlp_mid.as_ptr(),
+@@ -149,23 +158,32 @@ impl Qwen4ExecView<'_> {
+         };
+         let sh = self.shared;
+         let sc = self.scratch;
+-        sh_gu.forward(
++        if !sh_gu.forward_p12_swiglu(
+             sess,
+             mlp_in_ptr.as_ptr(),
+-            sc.d_gate_up.as_mut_ptr(),
+-            num_tokens,
+-            ws_ptr.as_mut_ptr(),
+-            ws_bytes,
+-            stream,
+-        )?;
+-        ops_hc::silu_and_mul_fp16(
+-            DevicePtr::from_buf(&sc.d_gate_up),
+-            DeviceMutPtr::from_buf(&sc.d_mlp_mid),
+-            num_tokens,
++            sc.d_mlp_mid.as_mut_ptr(),
+             sh.shared_inter_local,
+-            0.0,
++            num_tokens,
+             stream,
+-        )?;
++        )? {
++            sh_gu.forward(
++                sess,
++                mlp_in_ptr.as_ptr(),
++                sc.d_gate_up.as_mut_ptr(),
++                num_tokens,
++                ws_ptr.as_mut_ptr(),
++                ws_bytes,
++                stream,
++            )?;
++            ops_hc::silu_and_mul_fp16(
++                DevicePtr::from_buf(&sc.d_gate_up),
++                DeviceMutPtr::from_buf(&sc.d_mlp_mid),
++                num_tokens,
++                sh.shared_inter_local,
++                0.0,
++                stream,
++            )?;
++        }
+         if let Some(ref sh_gate) = moe.shared_gate {
+             sh_gate.forward(
+                 sess,
+@@ -221,18 +239,12 @@ impl Qwen4ExecView<'_> {
+                         ws_bytes,
+                         stream,
+                     )?;
+-                    // `hc_combine_fp16` (`hc_count = 1`) computes `x + 2.0 * sigmoid(gate) * y`;
+-                    // scale `d_shared_out` by `0.5` (`1.0 / 2.0`) to match FP16/BF16 alpha=0.5.
+-                    ops_spec::spec_scale_rows_fp16(
+-                        DeviceMutPtr::from_buf(&sc.d_shared_out),
+-                        DevicePtr::from_buf(&sc.d_ones_f32),
+-                        num_tokens,
+-                        sh.hidden_size,
+-                        2.0,
+-                        stream,
+-                    )?;
+                 }
+             }
++            let hc_gate_scale = match *sh_down {
++                LinearWeight::Fp16 { .. } | LinearWeight::Bf16 { .. } => 2.0f32,
++                _ => 1.0f32,
++            };
+             ops_hc::hc_combine_fp16(
+                 &OnecatHcCombineDesc {
+                     x_residual: sc.d_moe_out.as_ptr(),
+@@ -242,6 +254,7 @@ impl Qwen4ExecView<'_> {
+                     num_tokens,
+                     hc_count: 1,
+                     hidden_size: sh.hidden_size,
++                    eps: hc_gate_scale,
+                     ..Default::default()
+                 },
+                 stream,
+@@ -439,6 +452,60 @@ impl Qwen4ExecView<'_> {
+                 ws_bytes,
+                 stream,
+             ),
++            MoeExpertFormat::P12 {
++                w13_sm,
++                w13_ex,
++                w13_luts,
++                w13_rowptr,
++                w13_ecol,
++                w13_eval,
++                w2_sm,
++                w2_ex,
++                w2_luts,
++                w2_rowptr,
++                w2_ecol,
++                w2_eval,
++            } => {
++                self.run_moe_router_topk(
++                    sess, &moe.gate, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
++                )?;
++                ops_moe::moe_p12_forward(
++                    sess,
++                    &OnecatMoeP12Desc {
++                        hidden_states: mlp_in_ptr.as_ptr(),
++                        w13_sm: w13_sm.as_ptr(),
++                        w13_ex: w13_ex.as_ptr(),
++                        w13_luts: w13_luts.as_ptr(),
++                        w13_rowptr: w13_rowptr.as_ptr(),
++                        w13_ecol: w13_ecol.as_ptr(),
++                        w13_eval: w13_eval.as_ptr(),
++                        w2_sm: w2_sm.as_ptr(),
++                        w2_ex: w2_ex.as_ptr(),
++                        w2_luts: w2_luts.as_ptr(),
++                        w2_rowptr: w2_rowptr.as_ptr(),
++                        w2_ecol: w2_ecol.as_ptr(),
++                        w2_eval: w2_eval.as_ptr(),
++                        expert_ids: DevicePtr::from_buf(&sc.d_expert_ids).as_typed_ptr::<i32>(),
++                        expert_weights: DevicePtr::from_buf(&sc.d_expert_weights)
++                            .as_typed_ptr::<f32>(),
++                        per_expert_scale: ptr::null(),
++                        output: sc.d_moe_out.as_mut_ptr(),
++                        workspace: ws_ptr.as_mut_ptr(),
++                        workspace_bytes: ws_bytes,
++                        num_tokens,
++                        num_experts: sh.num_experts,
++                        top_k: sh.top_k,
++                        hidden_size: sh.hidden_size,
++                        intermediate_size: sh.moe_inter_local,
++                        activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
++                    },
++                    stream,
++                )?;
++                let out_in_moe = self.combine_shared_expert_with_moe_out(
++                    sess, moe, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
++                )?;
++                Ok((out_in_moe, false, false))
++            }
+             MoeExpertFormat::Dense {
+                 w13_weight,
+                 w2_weight,
+diff --git a/crates/onecat-models/src/qwen4_moe/pack.rs b/crates/onecat-models/src/qwen4_moe/pack.rs
+index 116757d..9329133 100644
+--- a/crates/onecat-models/src/qwen4_moe/pack.rs
++++ b/crates/onecat-models/src/qwen4_moe/pack.rs
+@@ -415,7 +415,15 @@ pub(super) fn pack_hc_and_attn_weights(
+     // (`hc.rs` falls back cleanly to cuBLAS `hc_mix_fast`). On ALL <24 GiB cards (including 16 GiB
+     // NVLink, #1951), guard optional INT8-QPN8 decode packs against live free VRAM headroom so
+     // startup and eager graph capture never OOM.
+-    let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
++    let est_hc_1hop_bytes = ((2 * layers.len() + 3)
++        * (((hidden_size as usize) * (hidden_size as usize)) / 2 + 32 * 1024))
++        .min(512 * 1024 * 1024);
++    let hc_1hop_vram_ok = total_vram_bytes == 0
++        || total_vram_bytes >= 24 * 1024 * 1024 * 1024
++        || onecat_ops::runtime::device_query(sess.device_id())
++            .ok()
++            .is_none_or(|info| (info.free_vram_bytes as usize) >= est_hc_1hop_bytes.saturating_add(64 * 1024 * 1024));
++    let use_hc_1hop = tp_size == 4 && nvlink_full_mesh && hc_1hop_vram_ok;
+     let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
+     let skip_opt_hc_m8 = !use_hc_1hop && tight_vram;
+     let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
+diff --git a/crates/onecat-models/src/qwen4_moe/ple.rs b/crates/onecat-models/src/qwen4_moe/ple.rs
+index 49dbffc..2f89d86 100644
+--- a/crates/onecat-models/src/qwen4_moe/ple.rs
++++ b/crates/onecat-models/src/qwen4_moe/ple.rs
+@@ -104,8 +104,17 @@ pub(super) fn init_ple_state(
+         ple_num_rows,
+         ple_row_dim,
+     )?;
++    let is_p12_ple = table_path
++        .file_name()
++        .and_then(|n| n.to_str())
++        .is_some_and(|n| n == "ple_ngram_p12.bin");
++    let ple_row_stride = if is_p12_ple {
++        ple_row_dim + ple_row_dim / 2
++    } else {
++        ple_row_dim
++    };
+     let expected_bytes = ple_num_rows
+-        .checked_mul(ple_row_dim)
++        .checked_mul(ple_row_stride)
+         .filter(|&n| n > 0)
+         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
+     let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
+@@ -206,6 +215,39 @@ pub(super) fn init_ple_state(
+             head_offsets,
+             head_vocab_sizes,
+             fp8_lut: build_ple_fp8_to_fp16_lut(ws_v[0]),
++            p12_lut: if is_p12_ple {
++                let b = std::fs::read(arena.pack_dir().join("ple_ngram_p12.lut"))?;
++                anyhow::ensure!(b.len() == 16, "ple_ngram_p12.lut must be 16 bytes");
++                let mut lut = [0u8; 16];
++                lut.copy_from_slice(&b);
++                Some(lut)
++            } else {
++                None
++            },
++            p12_fp16_lut: if is_p12_ple {
++                let b = std::fs::read(arena.pack_dir().join("ple_ngram_p12.lut"))?;
++                let mut tbl = Box::new([0u16; 4096]);
++                for code in 0..15usize {
++                    let exp = b[code] as u16;
++                    for s in 0..256usize {
++                        let bf = (((s >> 7) as u16) << 15) | (exp << 7) | ((s & 0x7F) as u16);
++                        tbl[(code << 8) | s] = onecat_weights::f32_to_f16(f32::from_bits((bf as u32) << 16));
++                    }
++                }
++                Some(tbl)
++            } else {
++                None
++            },
++            p12_esc: if is_p12_ple {
++                let ep = arena.pack_dir().join("ple_ngram_p12.esc");
++                if ep.is_file() && std::fs::metadata(&ep).map(|m| m.len()).unwrap_or(0) > 0 {
++                    Some(MmapReadOnly::open_random(&ep)?)
++                } else {
++                    None
++                }
++            } else {
++                None
++            },
+         },
+         ngram_ctx,
+     });
+@@ -235,13 +277,28 @@ impl PleTable {
+         let row_dim = self.row_dim;
+         let mut row_offs = [0usize; 16];
+         self.compute_token_row_offs(current, prev1, prev2, &mut row_offs);
++        let pf_stride = if self.p12_fp16_lut.is_some() {
++            row_dim + row_dim / 2
++        } else {
++            row_dim
++        };
+         for &off in &row_offs {
+-            prefetch_ple_row(table, off, row_dim);
++            let pf_off = if pf_stride == row_dim { off } else { (off / row_dim) * pf_stride };
++            prefetch_ple_row(table, pf_off, pf_stride);
+         }
+-        for (h, &off) in row_offs.iter().enumerate() {
+-            let src = &table[off..off + row_dim];
+-            let out_slice = &mut dst[h * row_dim..(h + 1) * row_dim];
+-            decode_fp8_row_lut(src, out_slice, &self.fp8_lut);
++        if let Some(ref p12_fp16_lut) = self.p12_fp16_lut {
++            let esc = self.p12_esc.as_ref().map(|m| m.as_slice());
++            for (h, &off) in row_offs.iter().enumerate() {
++                let row_idx = off / row_dim;
++                let out_slice = &mut dst[h * row_dim..(h + 1) * row_dim];
++                decode_p12_ple_row(table, row_idx, row_dim, p12_fp16_lut, esc, out_slice);
++            }
++        } else {
++            for (h, &off) in row_offs.iter().enumerate() {
++                let src = &table[off..off + row_dim];
++                let out_slice = &mut dst[h * row_dim..(h + 1) * row_dim];
++                decode_fp8_row_lut(src, out_slice, &self.fp8_lut);
++            }
+         }
+     }
+ }
+@@ -335,11 +392,52 @@ impl PleShared {
+             }
+ 
+             let table = self.table.mmap.as_slice();
+-            let lut = &self.table.fp8_lut;
+-            if use_parallel {
+-                decode_ple_rows_parallel(table, row_offs, row_dim, lut, h_buf, num_tokens);
++            if let Some(ref p12_fp16_lut) = self.table.p12_fp16_lut {
++                let esc = self.table.p12_esc.as_ref().map(|m| m.as_slice());
++                let stride = row_dim + row_dim / 2;
++                let decode_chunk = |offs: &[usize], dst: &mut [u16]| {
++                    const PF: usize = 16;
++                    for &off in offs.iter().take(offs.len().min(PF)) {
++                        prefetch_ple_row(table, (off / row_dim) * stride, stride);
++                    }
++                    for (i, &off) in offs.iter().enumerate() {
++                        if i + PF < offs.len() {
++                            prefetch_ple_row(table, (offs[i + PF] / row_dim) * stride, stride);
++                        }
++                        decode_p12_ple_row(
++                            table,
++                            off / row_dim,
++                            row_dim,
++                            p12_fp16_lut,
++                            esc,
++                            &mut dst[i * row_dim..(i + 1) * row_dim],
++                        );
++                    }
++                };
++                let workers = if use_parallel { (num_tokens / 16).min(8) } else { 1 };
++                if workers <= 1 || row_offs.is_empty() {
++                    decode_chunk(row_offs, h_buf);
++                } else {
++                    let chunk_rows = row_offs.len().div_ceil(workers);
++                    let chunk_elems = chunk_rows * row_dim;
++                    std::thread::scope(|s| {
++                        let mut iter = row_offs.chunks(chunk_rows).zip(h_buf.chunks_mut(chunk_elems));
++                        let first = iter.next();
++                        for (oc, dc) in iter {
++                            s.spawn(move || decode_chunk(oc, dc));
++                        }
++                        if let Some((oc, dc)) = first {
++                            decode_chunk(oc, dc);
++                        }
++                    });
++                }
+             } else {
+-                decode_ple_rows_serial(table, row_offs, row_dim, lut, h_buf);
++                let lut = &self.table.fp8_lut;
++                if use_parallel {
++                    decode_ple_rows_parallel(table, row_offs, row_dim, lut, h_buf, num_tokens);
++                } else {
++                    decode_ple_rows_serial(table, row_offs, row_dim, lut, h_buf);
++                }
+             }
+             slot_idx
+         };
+@@ -437,8 +535,14 @@ impl PleShared {
+                 let table = self.table.mmap.as_slice();
+                 let total_rows = draft_tokens * 16;
+                 const PREFETCH_AHEAD: usize = 16;
++                let pf_stride = if self.table.p12_fp16_lut.is_some() {
++                    row_dim + row_dim / 2
++                } else {
++                    row_dim
++                };
+                 for &off in scratch.row_offs.iter().take(total_rows.min(PREFETCH_AHEAD)) {
+-                    prefetch_ple_row(table, off, row_dim);
++                    let pf_off = if pf_stride == row_dim { off } else { (off / row_dim) * pf_stride };
++                    prefetch_ple_row(table, pf_off, pf_stride);
+                 }
+                 let mut idx = 0usize;
+                 for s in 0..actual_b {
+@@ -446,19 +550,29 @@ impl PleShared {
+                         let tok_base = (s * k1 + 1 + j) * 16;
+                         for h in 0..16usize {
+                             if idx + PREFETCH_AHEAD < total_rows {
+-                                prefetch_ple_row(
++                                let raw_off = scratch.row_offs[idx + PREFETCH_AHEAD];
++                                let pf_off = if pf_stride == row_dim { raw_off } else { (raw_off / row_dim) * pf_stride };
++                                prefetch_ple_row(table, pf_off, pf_stride);
++                            }
++                            let off = scratch.row_offs[idx];
++                            let dst_off = (tok_base + h) * row_dim;
++                            if let Some(ref p12_fp16_lut) = self.table.p12_fp16_lut {
++                                let esc = self.table.p12_esc.as_ref().map(|m| m.as_slice());
++                                decode_p12_ple_row(
+                                     table,
+-                                    scratch.row_offs[idx + PREFETCH_AHEAD],
++                                    off / row_dim,
+                                     row_dim,
++                                    p12_fp16_lut,
++                                    esc,
++                                    &mut h_buf[dst_off..dst_off + row_dim],
++                                );
++                            } else {
++                                decode_fp8_row_lut(
++                                    &table[off..off + row_dim],
++                                    &mut h_buf[dst_off..dst_off + row_dim],
++                                    &self.table.fp8_lut,
+                                 );
+                             }
+-                            let off = scratch.row_offs[idx];
+-                            let dst_off = (tok_base + h) * row_dim;
+-                            decode_fp8_row_lut(
+-                                &table[off..off + row_dim],
+-                                &mut h_buf[dst_off..dst_off + row_dim],
+-                                &self.table.fp8_lut,
+-                            );
+                             idx += 1;
+                         }
+                     }
+@@ -769,6 +883,9 @@ mod tests {
+             head_offsets: std::array::from_fn(|h| (h as i64) * 32),
+             head_vocab_sizes: [32i64; 16],
+             fp8_lut: build_ple_fp8_to_fp16_lut(0.5),
++            p12_lut: None,
++            p12_fp16_lut: None,
++            p12_esc: None,
+         };
+         let (emb_dim, qsl) = (16 * row_dim, [0usize, 36, 548, n]);
+         let (mut row_offs, mut direct) = (vec![0usize; n * 16], vec![0u16; n * emb_dim]);
+@@ -793,3 +910,66 @@ mod tests {
+         assert_eq!(par, direct);
+     }
+ }
++
++#[inline]
++fn decode_p12_ple_row(
++    table: &[u8],
++    row_idx: usize,
++    row_dim: usize,
++    fp16_lut: &[u16; 4096],
++    esc_bytes: Option<&[u8]>,
++    out_fp16: &mut [u16],
++) {
++    let stride = row_dim + row_dim / 2;
++    let base = row_idx * stride;
++    let sm = &table[base..base + row_dim];
++    let ex = &table[base + row_dim..base + stride];
++    let mut has_esc = false;
++    for c2 in 0..(row_dim / 2) {
++        let eb = ex[c2];
++        let code0 = (eb & 0x0F) as usize;
++        let code1 = (eb >> 4) as usize;
++        let c0 = c2 * 2;
++        let c1 = c0 + 1;
++        if code0 == 15 || code1 == 15 {
++            has_esc = true;
++        }
++        out_fp16[c0] = fp16_lut[(code0 << 8) | (sm[c0] as usize)];
++        out_fp16[c1] = fp16_lut[(code1 << 8) | (sm[c1] as usize)];
++    }
++    if has_esc && let Some(esc) = esc_bytes {
++        let n = esc.len() / 8;
++        if n > 0 {
++            let target = row_idx as u32;
++            let mut lo = 0usize;
++            let mut hi = n;
++            while lo < hi {
++                let mid = (lo + hi) / 2;
++                let r = u32::from_le_bytes([
++                    esc[mid * 8],
++                    esc[mid * 8 + 1],
++                    esc[mid * 8 + 2],
++                    esc[mid * 8 + 3],
++                ]);
++                if r < target {
++                    lo = mid + 1;
++                } else {
++                    hi = mid;
++                }
++            }
++            while lo < n {
++                let o = lo * 8;
++                let r = u32::from_le_bytes([esc[o], esc[o + 1], esc[o + 2], esc[o + 3]]);
++                if r != target {
++                    break;
++                }
++                let col = u16::from_le_bytes([esc[o + 4], esc[o + 5]]) as usize;
++                let bf = u16::from_le_bytes([esc[o + 6], esc[o + 7]]);
++                if col < row_dim {
++                    out_fp16[col] = onecat_weights::f32_to_f16(f32::from_bits((bf as u32) << 16));
++                }
++                lo += 1;
++            }
++        }
++    }
++}
+diff --git a/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs b/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs
+index 3078415..528a74c 100644
+--- a/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs
++++ b/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs
+@@ -257,10 +257,17 @@ fn resolve_ple_bin_path(pack_dir: &Path) -> Option<PathBuf> {
+         if let (Some(rows), Some(dim)) = (
+             val.get("num_rows").and_then(|v| v.as_u64()),
+             val.get("row_dim").and_then(|v| v.as_u64()),
+-        ) && let Some(expected) = rows.checked_mul(dim)
+-            && file_meta.len() != expected
+-        {
+-            return None;
++        ) {
++            let row_bytes = if raw_table.ends_with("ple_ngram_p12.bin") {
++                dim.saturating_add(dim / 2)
++            } else {
++                dim
++            };
++            if let Some(expected) = rows.checked_mul(row_bytes)
++                && file_meta.len() != expected
++            {
++                return None;
++            }
+         }
+         return Some(local);
+     }
+diff --git a/crates/onecat-models/src/qwen4_moe/types.rs b/crates/onecat-models/src/qwen4_moe/types.rs
+index 516eca0..e424abc 100644
+--- a/crates/onecat-models/src/qwen4_moe/types.rs
++++ b/crates/onecat-models/src/qwen4_moe/types.rs
+@@ -50,6 +50,9 @@ pub(super) struct PleTable {
+     pub(super) head_offsets: [i64; 16],
+     pub(super) head_vocab_sizes: [i64; 16],
+     pub(super) fp8_lut: [u16; 256],
++    pub(super) p12_lut: Option<[u8; 16]>,
++    pub(super) p12_fp16_lut: Option<Box<[u16; 4096]>>,
++    pub(super) p12_esc: Option<MmapReadOnly>,
+ }
+ 
+ /// Shared read-only + disjoint-slot PLE state (`Send + Sync`, shared via `Arc<PleShared>`
+@@ -169,6 +172,21 @@ pub(super) enum MoeExpertFormat {
+         rw_packed: Option<DeviceBuffer>,
+         sw_packed: Option<DeviceBuffer>,
+     },
++    /// LLM-Fold12 lossless 12-bit BF16 MoE experts (dispatched via `libp12_moe.so`).
++    P12 {
++        w13_sm: DevicePtr,
++        w13_ex: DevicePtr,
++        w13_luts: DevicePtr,
++        w13_rowptr: DevicePtr,
++        w13_ecol: DevicePtr,
++        w13_eval: DevicePtr,
++        w2_sm: DevicePtr,
++        w2_ex: DevicePtr,
++        w2_luts: DevicePtr,
++        w2_rowptr: DevicePtr,
++        w2_ecol: DevicePtr,
++        w2_eval: DevicePtr,
++    },
+     /// Unquantized dense FP16 / BF16 experts (`[E, 2*I, H]`, `[E, H, I]`).
+     Dense {
+         w13_weight: DevicePtr,
+diff --git a/crates/onecat-models/src/qwen4_moe/weights.rs b/crates/onecat-models/src/qwen4_moe/weights.rs
+index 5db74db..a155134 100644
+--- a/crates/onecat-models/src/qwen4_moe/weights.rs
++++ b/crates/onecat-models/src/qwen4_moe/weights.rs
+@@ -185,9 +185,12 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
+     let w13_qweight_key = format!("{mlp_prefix}.experts.w13.qweight");
+     let w13_packed_key = format!("{mlp_prefix}.experts.w13.weight_packed");
+     let w13_weight_key = format!("{mlp_prefix}.experts.w13.weight");
++    let w13_p12_sm_key = format!("{mlp_prefix}.experts.w13.p12_sm");
+ 
+-    let has_moe =
+-        arena.has(&w13_qweight_key) || arena.has(&w13_packed_key) || arena.has(&w13_weight_key);
++    let has_moe = arena.has(&w13_qweight_key)
++        || arena.has(&w13_packed_key)
++        || arena.has(&w13_weight_key)
++        || arena.has(&w13_p12_sm_key);
+     if !has_moe {
+         return Ok(MoeOrDenseMlp::Dense {
+             gate_up: LinearWeight::resolve(arena, &format!("{mlp_prefix}.gate_up_proj"))?,
+@@ -202,7 +205,33 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
+     let shared_down =
+         LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.down_proj"));
+ 
+-    let format = if let Some((w13_meta, w13_qw)) = arena.get_opt(&w13_qweight_key) {
++    let format = if arena.has(&w13_p12_sm_key) {
++        let opt_ptr = |k: String| {
++            arena
++                .get_opt(&k)
++                .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p))
++        };
++        let (_, w13_sm) = arena.get(&w13_p12_sm_key)?;
++        let (_, w13_ex) = arena.get(&format!("{mlp_prefix}.experts.w13.p12_ex"))?;
++        let (_, w13_luts) = arena.get(&format!("{mlp_prefix}.experts.w13.p12_lut"))?;
++        let (_, w2_sm) = arena.get(&format!("{mlp_prefix}.experts.w2.p12_sm"))?;
++        let (_, w2_ex) = arena.get(&format!("{mlp_prefix}.experts.w2.p12_ex"))?;
++        let (_, w2_luts) = arena.get(&format!("{mlp_prefix}.experts.w2.p12_lut"))?;
++        MoeExpertFormat::P12 {
++            w13_sm: DevicePtr::from_raw(w13_sm),
++            w13_ex: DevicePtr::from_raw(w13_ex),
++            w13_luts: DevicePtr::from_raw(w13_luts),
++            w13_rowptr: opt_ptr(format!("{mlp_prefix}.experts.w13.p12_rowptr")),
++            w13_ecol: opt_ptr(format!("{mlp_prefix}.experts.w13.p12_ecol")),
++            w13_eval: opt_ptr(format!("{mlp_prefix}.experts.w13.p12_eval")),
++            w2_sm: DevicePtr::from_raw(w2_sm),
++            w2_ex: DevicePtr::from_raw(w2_ex),
++            w2_luts: DevicePtr::from_raw(w2_luts),
++            w2_rowptr: opt_ptr(format!("{mlp_prefix}.experts.w2.p12_rowptr")),
++            w2_ecol: opt_ptr(format!("{mlp_prefix}.experts.w2.p12_ecol")),
++            w2_eval: opt_ptr(format!("{mlp_prefix}.experts.w2.p12_eval")),
++        }
++    } else if let Some((w13_meta, w13_qw)) = arena.get_opt(&w13_qweight_key) {
+         let (_, w2_qw) = arena.get(&format!("{mlp_prefix}.experts.w2.qweight"))?;
+         let (s13_meta, w13_sc) = arena.get(&format!("{mlp_prefix}.experts.w13.scales"))?;
+         let (_, w2_sc) = arena.get(&format!("{mlp_prefix}.experts.w2.scales"))?;
+diff --git a/crates/onecat-ops/src/lib.rs b/crates/onecat-ops/src/lib.rs
+index 0f5f188..b3288d9 100644
+--- a/crates/onecat-ops/src/lib.rs
++++ b/crates/onecat-ops/src/lib.rs
+@@ -60,7 +60,7 @@ pub use onecat_sys::ffi::{
+     OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc,
+     OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc,
+     OnecatDequantWna16Desc, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc,
+-    OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc,
++    OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc, OnecatGemmP12Desc,
+     OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+     OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
+     OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
+@@ -71,7 +71,7 @@ pub use onecat_sys::ffi::{
+     OnecatLoraBgmvDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+     OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
+     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
++    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeP12Desc,
+     OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc,
+     OnecatMoeMxfp4LatentDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc,
+     OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc,
+diff --git a/crates/onecat-ops/src/linear.rs b/crates/onecat-ops/src/linear.rs
+index 63f4b21..0a3d613 100644
+--- a/crates/onecat-ops/src/linear.rs
++++ b/crates/onecat-ops/src/linear.rs
+@@ -17,7 +17,7 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
+ 
+ pub use crate::lm_head::*;
+ pub use crate::tensor::*;
+-pub use onecat_sys::ffi::{OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatLoraBgmvDesc};
++pub use onecat_sys::ffi::{OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatGemmP12Desc, OnecatLoraBgmvDesc};
+ 
+ /// Typed parameter bundle for WNA16 QPN repacking.
+ #[derive(Debug, Copy, Clone)]
+@@ -46,6 +46,47 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
+     Ok(())
+ }
+ 
++#[inline]
++pub fn gemm_p12(sess: &Session, desc: &OnecatGemmP12Desc, stream: OnecatStream) -> Result<()> {
++    check(unsafe { ffi::onecat_gemm_p12(sess.raw(), desc, stream) })?;
++    Ok(())
++}
++
++#[inline]
++#[allow(clippy::too_many_arguments)]
++pub fn gemm_p12_split4(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    out0: *mut std::ffi::c_void,
++    out1: *mut std::ffi::c_void,
++    out2: *mut std::ffi::c_void,
++    out3: *mut std::ffi::c_void,
++    d0: i32,
++    d1: i32,
++    d2: i32,
++    d3: i32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe {
++        ffi::onecat_gemm_p12_split4(
++            sess.raw(), desc, out0, out1, out2, out3, d0, d1, d2, d3, stream,
++        )
++    })?;
++    Ok(())
++}
++
++#[inline]
++pub fn gemm_p12_swiglu(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    out_mid: *mut std::ffi::c_void,
++    inter_local: i32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe { ffi::onecat_gemm_p12_swiglu(sess.raw(), desc, out_mid, inter_local, stream) })?;
++    Ok(())
++}
++
+ #[inline]
+ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
+     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;
+diff --git a/crates/onecat-ops/src/mem.rs b/crates/onecat-ops/src/mem.rs
+index 26ff4f5..868c301 100644
+--- a/crates/onecat-ops/src/mem.rs
++++ b/crates/onecat-ops/src/mem.rs
+@@ -610,6 +610,54 @@ pub fn pinned_ring_submit_h2d(
+     Ok(())
+ }
+ 
++
++/// Zero-copy page-locked mapped host buffer (`cudaHostAllocMapped | cudaHostAllocPortable`),
++/// directly readable by all GPUs via its `DevicePtr`.
++pub struct MappedHostBuffer {
++    host_ptr: *mut std::ffi::c_void,
++    dev_ptr: DevicePtr,
++    len: usize,
++}
++
++unsafe impl Send for MappedHostBuffer {}
++unsafe impl Sync for MappedHostBuffer {}
++
++impl MappedHostBuffer {
++    pub fn alloc(bytes: usize) -> Result<Self> {
++        let mut h: *mut std::ffi::c_void = std::ptr::null_mut();
++        let mut d: *mut std::ffi::c_void = std::ptr::null_mut();
++        let st = unsafe { onecat_sys::ffi::onecat_host_alloc_mapped(bytes, &mut h, &mut d) };
++        check(st)?;
++        Ok(Self {
++            host_ptr: h,
++            dev_ptr: DevicePtr::from_raw(d as *const std::ffi::c_void),
++            len: bytes,
++        })
++    }
++
++    #[inline]
++    pub fn device_ptr(&self) -> DevicePtr {
++        self.dev_ptr
++    }
++
++    #[inline]
++    pub fn as_host_mut_slice(&mut self) -> &mut [u8] {
++        if self.len == 0 || self.host_ptr.is_null() {
++            return &mut [];
++        }
++        unsafe { std::slice::from_raw_parts_mut(self.host_ptr as *mut u8, self.len) }
++    }
++}
++
++impl Drop for MappedHostBuffer {
++    fn drop(&mut self) {
++        if !self.host_ptr.is_null() {
++            let _ = unsafe { onecat_sys::ffi::onecat_host_free_mapped(self.host_ptr) };
++            self.host_ptr = std::ptr::null_mut();
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/onecat-ops/src/moe.rs b/crates/onecat-ops/src/moe.rs
+index 1266455..6bc6eae 100644
+--- a/crates/onecat-ops/src/moe.rs
++++ b/crates/onecat-ops/src/moe.rs
+@@ -320,3 +320,12 @@ pub fn moe_router_gemv_topk_sqrtsoftplus_fp32(
+     check(unsafe { ffi::onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(desc, stream) })?;
+     Ok(())
+ }
++
++pub fn moe_p12_forward(
++    sess: &Session,
++    desc: &ffi::OnecatMoeP12Desc,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe { ffi::onecat_moe_p12_forward(sess.raw(), desc, stream) })?;
++    Ok(())
++}
+diff --git a/crates/onecat-plan/src/accel_spec.rs b/crates/onecat-plan/src/accel_spec.rs
+index d258cdf..f327adc 100644
+--- a/crates/onecat-plan/src/accel_spec.rs
++++ b/crates/onecat-plan/src/accel_spec.rs
+@@ -123,7 +123,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
+                     df_meta_span = Some((t.offset, t.nbytes));
+                 }
+             }
+-            "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
++            "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" | "dflash2.fc.p12_sm" => {
+                 has_df_fc = true;
+             }
+             "dflash2.candidate_selector.hidden_projection.weight" => has_sel_hp = true,
+diff --git a/crates/onecat-plan/src/qwen4_budget.rs b/crates/onecat-plan/src/qwen4_budget.rs
+index 36a6d4c..b249660 100644
+--- a/crates/onecat-plan/src/qwen4_budget.rs
++++ b/crates/onecat-plan/src/qwen4_budget.rs
+@@ -64,7 +64,11 @@ pub(crate) fn evaluate_qwen4_single(
+     } else {
+         free_vram_bytes
+     };
+-    let usable_vram_bytes = requested_bytes.min(tight_vram_cap);
++    let usable_vram_bytes = if config.gpu_memory_util > 0.92 {
++        requested_bytes.min(free_vram_bytes.saturating_sub(384 * MIB))
++    } else {
++        requested_bytes.min(tight_vram_cap)
++    };
+ 
+     let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
+     let use_hc = pack_probe.map_or(
+diff --git a/crates/onecat-sys/src/ffi.rs b/crates/onecat-sys/src/ffi.rs
+index c736f6e..9932f24 100644
+--- a/crates/onecat-sys/src/ffi.rs
++++ b/crates/onecat-sys/src/ffi.rs
+@@ -481,6 +481,56 @@ impl Default for OnecatP2pArConvRmsNormDesc {
+ // ops_gemm.h structs
+ // ============================================================================
+ 
++#[repr(C)]
++#[derive(Debug, Copy, Clone)]
++pub struct OnecatGemmP12Desc {
++    pub input: *const c_void,
++    pub sm: *const c_void,
++    pub ex: *const c_void,
++    pub exp_lut: *const c_void,
++    pub rowptr: *const c_void,
++    pub ecol: *const c_void,
++    pub eval: *const c_void,
++    pub bias: *const c_void,
++    pub output: *mut c_void,
++    pub workspace: *mut c_void,
++    pub workspace_bytes: usize,
++    pub m: i32,
++    pub n: i32,
++    pub k: i32,
++    pub num_escapes: i32,
++    pub dp_slot0: [*mut c_void; 3],
++    pub dp_slot1: [*mut c_void; 3],
++    pub dp_push_gen: *const c_void,
++    pub dp_world_size: i32,
++}
++
++impl Default for OnecatGemmP12Desc {
++    fn default() -> Self {
++        Self {
++            input: std::ptr::null(),
++            sm: std::ptr::null(),
++            ex: std::ptr::null(),
++            exp_lut: std::ptr::null(),
++            rowptr: std::ptr::null(),
++            ecol: std::ptr::null(),
++            eval: std::ptr::null(),
++            bias: std::ptr::null(),
++            output: std::ptr::null_mut(),
++            workspace: std::ptr::null_mut(),
++            workspace_bytes: 0,
++            m: 0,
++            n: 0,
++            k: 0,
++            num_escapes: 0,
++            dp_slot0: [std::ptr::null_mut(); 3],
++            dp_slot1: [std::ptr::null_mut(); 3],
++            dp_push_gen: std::ptr::null(),
++            dp_world_size: 0,
++        }
++    }
++}
++
+ #[repr(C)]
+ #[derive(Debug, Copy, Clone)]
+ pub struct OnecatGemmFp16Desc {
+@@ -6469,6 +6519,37 @@ unsafe extern "C" {
+         desc: *const OnecatGemmFp16Desc,
+         stream: OnecatStream,
+     ) -> OnecatStatus;
++    pub fn onecat_host_alloc_mapped(
++        bytes: usize,
++        host_out: *mut *mut c_void,
++        dev_out: *mut *mut c_void,
++    ) -> OnecatStatus;
++    pub fn onecat_host_free_mapped(host_ptr: *mut c_void) -> OnecatStatus;
++    pub fn onecat_gemm_p12(
++        sess: OnecatSession,
++        desc: *const OnecatGemmP12Desc,
++        stream: OnecatStream,
++    ) -> OnecatStatus;
++    pub fn onecat_gemm_p12_split4(
++        sess: OnecatSession,
++        desc: *const OnecatGemmP12Desc,
++        out0: *mut ::std::os::raw::c_void,
++        out1: *mut ::std::os::raw::c_void,
++        out2: *mut ::std::os::raw::c_void,
++        out3: *mut ::std::os::raw::c_void,
++        d0: i32,
++        d1: i32,
++        d2: i32,
++        d3: i32,
++        stream: OnecatStream,
++    ) -> OnecatStatus;
++    pub fn onecat_gemm_p12_swiglu(
++        sess: OnecatSession,
++        desc: *const OnecatGemmP12Desc,
++        out_mid: *mut ::std::os::raw::c_void,
++        inter_local: i32,
++        stream: OnecatStream,
++    ) -> OnecatStatus;
+     pub fn onecat_gemm_nvfp4(
+         sess: OnecatSession,
+         desc: *const OnecatGemmNvfp4Desc,
+@@ -7868,3 +7949,40 @@ unsafe extern "C" {
+     pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
+     pub fn onecat_tracer_reset(tracer: OnecatTracer);
+ }
++
++#[repr(C)]
++#[derive(Debug, Copy, Clone)]
++pub struct OnecatMoeP12Desc {
++    pub hidden_states: *const ::std::os::raw::c_void,
++    pub w13_sm: *const ::std::os::raw::c_void,
++    pub w13_ex: *const ::std::os::raw::c_void,
++    pub w13_luts: *const ::std::os::raw::c_void,
++    pub w13_rowptr: *const ::std::os::raw::c_void,
++    pub w13_ecol: *const ::std::os::raw::c_void,
++    pub w13_eval: *const ::std::os::raw::c_void,
++    pub w2_sm: *const ::std::os::raw::c_void,
++    pub w2_ex: *const ::std::os::raw::c_void,
++    pub w2_luts: *const ::std::os::raw::c_void,
++    pub w2_rowptr: *const ::std::os::raw::c_void,
++    pub w2_ecol: *const ::std::os::raw::c_void,
++    pub w2_eval: *const ::std::os::raw::c_void,
++    pub expert_ids: *const i32,
++    pub expert_weights: *const f32,
++    pub per_expert_scale: *const f32,
++    pub output: *mut ::std::os::raw::c_void,
++    pub workspace: *mut ::std::os::raw::c_void,
++    pub workspace_bytes: usize,
++    pub num_tokens: i32,
++    pub num_experts: i32,
++    pub top_k: i32,
++    pub hidden_size: i32,
++    pub intermediate_size: i32,
++    pub activation: OnecatMoeActivation,
++}
++unsafe extern "C" {
++    pub fn onecat_moe_p12_forward(
++        sess: OnecatSession,
++        desc: *const OnecatMoeP12Desc,
++        stream: OnecatStream,
++    ) -> OnecatStatus;
++}
+diff --git a/crates/onecat-weights/src/auto_pack/detect.rs b/crates/onecat-weights/src/auto_pack/detect.rs
+index eb16ff2..7795268 100644
+--- a/crates/onecat-weights/src/auto_pack/detect.rs
++++ b/crates/onecat-weights/src/auto_pack/detect.rs
+@@ -353,6 +353,7 @@ pub(super) fn dispatch_specialized_family(
+             tp_size: opts.tp_size,
+             dflash2_dir: opts.dflash2_dir.clone(),
+             prepack_qpn2: opts.prepack_qpn2,
++            p12: opts.p12,
+             dedup_replicated: opts.dedup_replicated,
+         };
+         return Ok(Some(pack_muse_glimmer_to_onecw(
+diff --git a/crates/onecat-weights/src/auto_pack/mod.rs b/crates/onecat-weights/src/auto_pack/mod.rs
+index c4e5274..8a0f6dd 100644
+--- a/crates/onecat-weights/src/auto_pack/mod.rs
++++ b/crates/onecat-weights/src/auto_pack/mod.rs
+@@ -40,6 +40,7 @@ pub struct HfPackOptions {
+     pub dspark_dir: Option<PathBuf>,
+     pub embed_from: Option<PathBuf>,
+     pub prepack_qpn2: bool,
++    pub p12: bool,
+     pub dedup_replicated: bool,
+ }
+ 
+@@ -54,6 +55,7 @@ impl Default for HfPackOptions {
+             dspark_dir: None,
+             embed_from: None,
+             prepack_qpn2: false,
++            p12: true,
+             dedup_replicated: true,
+         }
+     }
+diff --git a/crates/onecat-weights/src/hf_linear.rs b/crates/onecat-weights/src/hf_linear.rs
+index 1689735..d6e77d9 100644
+--- a/crates/onecat-weights/src/hf_linear.rs
++++ b/crates/onecat-weights/src/hf_linear.rs
+@@ -635,15 +635,25 @@ pub(crate) fn emit_sharded_linear(
+         LinearFmt::Dense => {
+             let w_key = format!("{hf_prefix}.weight");
+             let (raw, shape, dt) = slice_2d_for_rank(src, &w_key, mode, ctx, kv_heads)?;
+-            let fp16 = bytes_to_fp16(dt, &raw).with_context(|| {
+-                format!("failed to convert dense weight '{w_key}' (dtype={dt:?}, shape={shape:?}) to FP16")
+-            })?;
+-            emit_fp16_tensor(
+-                writer,
+-                format!("{canonical_prefix}.weight"),
+-                &fp16,
+-                vec![shape[0] as i64, shape[1] as i64],
+-            )?;
++            if dt == SourceDtype::Bf16 && shape[0] >= 256 && (shape[1] & 15) == 0 {
++                crate::p12_pack::emit_p12_bf16_tensor(
++                    writer,
++                    canonical_prefix,
++                    &raw,
++                    shape[0],
++                    shape[1],
++                )?;
++            } else {
++                let fp16 = bytes_to_fp16(dt, &raw).with_context(|| {
++                    format!("failed to convert dense weight '{w_key}' (dtype={dt:?}, shape={shape:?}) to FP16")
++                })?;
++                emit_fp16_tensor(
++                    writer,
++                    format!("{canonical_prefix}.weight"),
++                    &fp16,
++                    vec![shape[0] as i64, shape[1] as i64],
++                )?;
++            }
+         }
+     }
+     emit_sharded_bias(
+@@ -710,19 +720,34 @@ pub(crate) fn emit_fused_gate_up(
+             let u_key = format!("{hf_up_prefix}.weight");
+             let (gr, g_sh, g_dt) = slice_2d_for_rank(src, &g_key, ShardMode::Col, ctx, None)?;
+             let (ur, u_sh, u_dt) = slice_2d_for_rank(src, &u_key, ShardMode::Col, ctx, None)?;
+-            let g_f16 = bytes_to_fp16(g_dt, &gr).with_context(|| {
+-                format!("failed to convert dense gate weight '{g_key}' (dtype={g_dt:?}, shape={g_sh:?}) to FP16")
+-            })?;
+-            let u_f16 = bytes_to_fp16(u_dt, &ur).with_context(|| {
+-                format!("failed to convert dense up weight '{u_key}' (dtype={u_dt:?}, shape={u_sh:?}) to FP16")
+-            })?;
+-            let fused = concat_rows(&[&g_f16, &u_f16]);
+-            emit_fp16_tensor(
+-                writer,
+-                format!("{canonical_prefix}.weight"),
+-                &fused,
+-                vec![(g_sh[0] + u_sh[0]) as i64, g_sh[1] as i64],
+-            )
++            if g_dt == SourceDtype::Bf16
++                && u_dt == SourceDtype::Bf16
++                && (g_sh[0] + u_sh[0]) >= 256
++                && (g_sh[1] & 15) == 0
++            {
++                let fused_bf16 = concat_rows(&[&gr, &ur]);
++                crate::p12_pack::emit_p12_bf16_tensor(
++                    writer,
++                    canonical_prefix,
++                    &fused_bf16,
++                    g_sh[0] + u_sh[0],
++                    g_sh[1],
++                )
++            } else {
++                let g_f16 = bytes_to_fp16(g_dt, &gr).with_context(|| {
++                    format!("failed to convert dense gate weight '{g_key}' (dtype={g_dt:?}, shape={g_sh:?}) to FP16")
++                })?;
++                let u_f16 = bytes_to_fp16(u_dt, &ur).with_context(|| {
++                    format!("failed to convert dense up weight '{u_key}' (dtype={u_dt:?}, shape={u_sh:?}) to FP16")
++                })?;
++                let fused = concat_rows(&[&g_f16, &u_f16]);
++                emit_fp16_tensor(
++                    writer,
++                    format!("{canonical_prefix}.weight"),
++                    &fused,
++                    vec![(g_sh[0] + u_sh[0]) as i64, g_sh[1] as i64],
++                )
++            }
+         }
+         _ => {
+             let (g_f16, g_sh) = load_rank_col_fp16(src, hf_gate_prefix, g_fmt, ctx)?;
+diff --git a/crates/onecat-weights/src/lib.rs b/crates/onecat-weights/src/lib.rs
+index a78c42a..844fbff 100644
+--- a/crates/onecat-weights/src/lib.rs
++++ b/crates/onecat-weights/src/lib.rs
+@@ -29,6 +29,7 @@ pub mod pack_mistral5;
+ mod pack_mistral5_layers;
+ mod pack_mistral5_moe;
+ mod pack_mistral5_vision;
++pub mod p12_pack;
+ pub mod pack_muse_glimmer;
+ pub mod pack_ops;
+ pub mod pack_qwen4;
+diff --git a/crates/onecat-weights/src/loader.rs b/crates/onecat-weights/src/loader.rs
+index 0a1d6f3..662446d 100644
+--- a/crates/onecat-weights/src/loader.rs
++++ b/crates/onecat-weights/src/loader.rs
+@@ -431,11 +431,20 @@ pub fn validate_local_ple_sidecar(
+     num_rows: usize,
+     row_dim: usize,
+ ) -> Result<PathBuf> {
++    let local_path = resolve_local_ple_sidecar_path(pack_dir, recorded_path)?;
++    let is_p12 = local_path
++        .file_name()
++        .and_then(|n| n.to_str())
++        .is_some_and(|n| n == "ple_ngram_p12.bin");
++    let row_stride = if is_p12 {
++        (row_dim + row_dim / 2) as u64
++    } else {
++        row_dim as u64
++    };
+     let expected_bytes = (num_rows as u64)
+-        .checked_mul(row_dim as u64)
++        .checked_mul(row_stride)
+         .filter(|&n| n > 0)
+         .ok_or_else(|| anyhow::anyhow!("invalid PLE table dimensions {num_rows}x{row_dim}"))?;
+-    let local_path = resolve_local_ple_sidecar_path(pack_dir, recorded_path)?;
+     let meta = std::fs::metadata(&local_path).with_context(|| {
+         format!(
+             "missing local PLE sidecar '{}' in pack directory '{}' (metadata recorded '{}'; refusing external fallback)",
+diff --git a/crates/onecat-weights/src/pack_gemma4.rs b/crates/onecat-weights/src/pack_gemma4.rs
+index 65f766c..a5a0177 100644
+--- a/crates/onecat-weights/src/pack_gemma4.rs
++++ b/crates/onecat-weights/src/pack_gemma4.rs
+@@ -120,7 +120,14 @@ pub fn pack_gemma4_to_onecw(
+         "row_major",
+         vec![meta_bytes.len() as i64],
+     )?;
+-    emit_rep_fp16_all(&mut writers, &src, &spec.embed_key, "embed_tokens.weight")?;
++    if spec.lm_head_sharded && opts.tp_size > 1 {
++        let em_meta = src.meta(&spec.embed_key).ok_or_else(|| anyhow::anyhow!("missing embed key {}", spec.embed_key))?;
++        let em_raw = src.read_tensor_vec(&spec.embed_key)?;
++        let em_fp16 = bytes_to_fp16(em_meta.dtype, &em_raw)?;
++        std::fs::write(out_dir.join("embed_tokens.fp16.bin"), &em_fp16)?;
++    } else {
++        emit_rep_fp16_all(&mut writers, &src, &spec.embed_key, "embed_tokens.weight")?;
++    }
+     if let Some(ref lp) = spec.lm_head_prefix
+         && !spec.lm_head_sharded
+     {
+diff --git a/crates/onecat-weights/src/pack_gemma4_meta.rs b/crates/onecat-weights/src/pack_gemma4_meta.rs
+index ff32b56..550ad70 100644
+--- a/crates/onecat-weights/src/pack_gemma4_meta.rs
++++ b/crates/onecat-weights/src/pack_gemma4_meta.rs
+@@ -203,8 +203,14 @@ pub(super) fn resolve_gemma4_spec(
+                 || src.meta(&format!("{p}.weight_packed")).is_some()
+         })
+         .map(str::to_string);
++    let lm_head_prefix = lm_head_prefix.or_else(|| {
++        if meta.tie_word_embeddings && tp > 1 && meta.vocab_size.is_multiple_of(tp) {
++            Some(embed_key.strip_suffix(".weight").unwrap_or(&embed_key).to_string())
++        } else {
++            None
++        }
++    });
+     let lm_head_sharded = lm_head_prefix.is_some()
+-        && !meta.tie_word_embeddings
+         && tp > 1
+         && meta.vocab_size.is_multiple_of(tp);
+     let mtp_prefix = if meta.has_mtp {
+diff --git a/crates/onecat-weights/src/pack_gemma4_moe.rs b/crates/onecat-weights/src/pack_gemma4_moe.rs
+index 9741524..e405344 100644
+--- a/crates/onecat-weights/src/pack_gemma4_moe.rs
++++ b/crates/onecat-weights/src/pack_gemma4_moe.rs
+@@ -253,6 +253,10 @@ fn emit_moe_3d_stacked(
+         .element_bytes()
+         .ok_or_else(|| anyhow::anyhow!("unsupported 3D MoE dtype {:?}", dn_m.dtype))?;
+     let (exp_gu, exp_dn) = (2 * inter * h * gu_eb, h * inter * dn_eb);
++    let use_p12 = gu_m.dtype == SourceDtype::Bf16
++        && dn_m.dtype == SourceDtype::Bf16
++        && h.is_multiple_of(16)
++        && il.is_multiple_of(16);
+     for (rank, writer) in writers.iter_mut().enumerate() {
+         let mut w13 = Vec::with_capacity(e_cnt * 2 * il * h * 2);
+         let mut w2 = Vec::with_capacity(e_cnt * h * il * 2);
+@@ -260,32 +264,68 @@ fn emit_moe_3d_stacked(
+             let cb = il * h * gu_eb;
+             let gb = e * exp_gu + rank * cb;
+             let ub = e * exp_gu + inter * h * gu_eb + rank * cb;
+-            w13.extend_from_slice(&bytes_to_fp16(gu_m.dtype, &gu_all[gb..gb + cb])?);
+-            w13.extend_from_slice(&bytes_to_fp16(gu_m.dtype, &gu_all[ub..ub + cb])?);
++            if use_p12 {
++                w13.extend_from_slice(&gu_all[gb..gb + cb]);
++                w13.extend_from_slice(&gu_all[ub..ub + cb]);
++            } else {
++                w13.extend_from_slice(&bytes_to_fp16(gu_m.dtype, &gu_all[gb..gb + cb])?);
++                w13.extend_from_slice(&bytes_to_fp16(gu_m.dtype, &gu_all[ub..ub + cb])?);
++            }
+             let de = &dn_all[e * exp_dn..(e + 1) * exp_dn];
+             let mut dr = Vec::with_capacity(h * il * dn_eb);
+             for r in 0..h {
+                 let off = (r * inter + rank * il) * dn_eb;
+                 dr.extend_from_slice(&de[off..off + il * dn_eb]);
+             }
+-            let mut df16 = bytes_to_fp16(dn_m.dtype, &dr)?;
+-            if fold_pes && (pe_scale - 1.0).abs() > 1e-7 {
+-                scale_fp16_bytes_inplace(&mut df16, pe_scale);
++            if use_p12 {
++                if fold_pes && (pe_scale - 1.0).abs() > 1e-7 {
++                    for pair in dr.chunks_exact_mut(2) {
++                        let bits = u16::from_le_bytes([pair[0], pair[1]]);
++                        let v = f32::from_bits((bits as u32) << 16) * pe_scale;
++                        let b = v.to_bits();
++                        let round = b.wrapping_add(0x7FFF + ((b >> 16) & 1));
++                        let out = (round >> 16) as u16;
++                        let ob = out.to_le_bytes();
++                        pair[0] = ob[0];
++                        pair[1] = ob[1];
++                    }
++                }
++                w2.extend_from_slice(&dr);
++            } else {
++                let mut df16 = bytes_to_fp16(dn_m.dtype, &dr)?;
++                if fold_pes && (pe_scale - 1.0).abs() > 1e-7 {
++                    scale_fp16_bytes_inplace(&mut df16, pe_scale);
++                }
++                w2.extend_from_slice(&df16);
+             }
+-            w2.extend_from_slice(&df16);
+         }
+-        emit_fp16_tensor(
+-            writer,
+-            format!("layers.{layer_idx}.moe.experts.w13.weight"),
+-            &w13,
+-            vec![e_cnt as i64, (2 * il) as i64, h as i64],
+-        )?;
+-        emit_fp16_tensor(
+-            writer,
+-            format!("layers.{layer_idx}.moe.experts.w2.weight"),
+-            &w2,
+-            vec![e_cnt as i64, h as i64, il as i64],
+-        )?;
++        if use_p12 {
++            let p13 = crate::p12_pack::pack_bf16_moe_to_p12(&w13, e_cnt, 2 * il, h)?;
++            let p2 = crate::p12_pack::pack_bf16_moe_to_p12(&w2, e_cnt, h, il)?;
++            crate::p12_pack::emit_p12_moe_onecw(
++                writer,
++                &format!("layers.{layer_idx}.moe.experts.w13"),
++                &p13,
++            )?;
++            crate::p12_pack::emit_p12_moe_onecw(
++                writer,
++                &format!("layers.{layer_idx}.moe.experts.w2"),
++                &p2,
++            )?;
++        } else {
++            emit_fp16_tensor(
++                writer,
++                format!("layers.{layer_idx}.moe.experts.w13.weight"),
++                &w13,
++                vec![e_cnt as i64, (2 * il) as i64, h as i64],
++            )?;
++            emit_fp16_tensor(
++                writer,
++                format!("layers.{layer_idx}.moe.experts.w2.weight"),
++                &w2,
++                vec![e_cnt as i64, h as i64, il as i64],
++            )?;
++        }
+     }
+     Ok(())
+ }
+diff --git a/crates/onecat-weights/src/pack_muse_glimmer.rs b/crates/onecat-weights/src/pack_muse_glimmer.rs
+index c85b6d3..985fe9f 100644
+--- a/crates/onecat-weights/src/pack_muse_glimmer.rs
++++ b/crates/onecat-weights/src/pack_muse_glimmer.rs
+@@ -19,6 +19,7 @@ use crate::hf_linear::{
+     LinearFmt, RankCtx, ShardMode, detect_linear_fmt, emit_fp16_tensor, emit_fused_gate_up,
+     emit_nvfp4_pair, emit_sharded_linear, has_linear, resolve_nvfp4_keys, slice_2d_for_rank,
+ };
++use crate::p12_pack::emit_p12_bf16_tensor;
+ use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
+ use crate::pack_ops::{
+     bytes_to_fp16, bytes_to_fp16_scaled, concat_rows, copy_hf_aux_files, dequant_nvfp4_to_fp16,
+@@ -49,6 +50,7 @@ pub struct MuseGlimmerPackOptions {
+     pub tp_size: usize,
+     pub dflash2_dir: Option<PathBuf>,
+     pub prepack_qpn2: bool,
++    pub p12: bool,
+     pub dedup_replicated: bool,
+ }
+ 
+@@ -58,6 +60,7 @@ impl Default for MuseGlimmerPackOptions {
+             tp_size: 4,
+             dflash2_dir: None,
+             prepack_qpn2: true,
++            p12: true,
+             dedup_replicated: true,
+         }
+     }
+@@ -172,7 +175,7 @@ pub fn pack_muse_glimmer_to_onecw(
+         vec![meta_bytes.len() as i64],
+         1.0,
+     )?;
+-    emit_padded_embed_fp16(&mut writers, &src, &spec)?;
++    emit_padded_embed_fp16(&mut writers, &src, &spec, opts.p12, out_dir)?;
+     emit_rep_fp16_all(&mut writers, &src, &spec.norm_key, "norm.weight")?;
+ 
+     for i in 0..m.num_hidden_layers {
+@@ -212,7 +215,7 @@ pub fn pack_muse_glimmer_to_onecw(
+     }
+ 
+     let has_dflash2 = if let Some(ref df_dir) = opts.dflash2_dir {
+-        dflash2::emit_replicated(df_dir, &mut writers, tp, opts.prepack_qpn2)?;
++        dflash2::emit_replicated(df_dir, &mut writers, tp, opts.prepack_qpn2, opts.p12)?;
+         true
+     } else {
+         false
+@@ -233,7 +236,8 @@ pub fn pack_muse_glimmer_to_onecw(
+                     tp_size: tp,
+                     prepack_qpn2: opts.prepack_qpn2,
+                 };
+-                scope.spawn(move || emit_rank_layers_and_head(writer, src_ref, spec_ref, ctx))
++                let use_p12 = opts.p12;
++                scope.spawn(move || emit_rank_layers_and_head(writer, src_ref, spec_ref, ctx, use_p12))
+             })
+             .collect();
+         for h in handles {
+@@ -244,7 +248,7 @@ pub fn pack_muse_glimmer_to_onecw(
+     })?;
+ 
+     if let Some(ref df_dir) = opts.dflash2_dir {
+-        dflash2::emit_sharded(df_dir, &mut writers, tp, m.vocab_size, opts.prepack_qpn2)?;
++        dflash2::emit_sharded(df_dir, &mut writers, tp, m.vocab_size, opts.prepack_qpn2, opts.p12)?;
+     }
+ 
+     let rank_stats = std::thread::scope(|scope| -> Result<Vec<OnecwWriteStats>> {
+@@ -309,11 +313,49 @@ pub fn pack_muse_glimmer_to_onecw(
+     })
+ }
+ 
++fn emit_p12_sharded_linear(
++    writer: &mut OnecwWriter,
++    src: &SafetensorsSource,
++    src_prefix: &str,
++    dst_prefix: &str,
++    mode: ShardMode,
++    ctx: RankCtx,
++) -> Result<()> {
++    let key = format!("{src_prefix}.weight");
++    let (raw, sh, dt) = slice_2d_for_rank(src, &key, mode, ctx, None)?;
++    if dt == crate::source::SourceDtype::Bf16 && sh[1] % 16 == 0 {
++        return emit_p12_bf16_tensor(writer, dst_prefix, &raw, sh[0], sh[1]);
++    }
++    emit_sharded_linear(writer, src, src_prefix, dst_prefix, mode, ctx, None)
++}
++
++fn emit_p12_fused_gate_up(
++    writer: &mut OnecwWriter,
++    src: &SafetensorsSource,
++    gate_prefix: &str,
++    up_prefix: &str,
++    dst_prefix: &str,
++    ctx: RankCtx,
++) -> Result<()> {
++    let (g_raw, g_sh, g_dt) = slice_2d_for_rank(src, &format!("{gate_prefix}.weight"), ShardMode::Col, ctx, None)?;
++    let (u_raw, u_sh, u_dt) = slice_2d_for_rank(src, &format!("{up_prefix}.weight"), ShardMode::Col, ctx, None)?;
++    if g_dt == crate::source::SourceDtype::Bf16
++        && u_dt == crate::source::SourceDtype::Bf16
++        && g_sh[1] == u_sh[1]
++        && g_sh[1] % 16 == 0
++    {
++        let merged = concat_rows(&[g_raw.as_slice(), u_raw.as_slice()]);
++        return emit_p12_bf16_tensor(writer, dst_prefix, &merged, g_sh[0] + u_sh[0], g_sh[1]);
++    }
++    emit_fused_gate_up(writer, src, gate_prefix, up_prefix, dst_prefix, ctx)
++}
++
+ fn emit_rank_layers_and_head(
+     writer: &mut OnecwWriter,
+     src: &SafetensorsSource,
+     spec: &ResolvedSpec,
+     ctx: RankCtx,
++    use_p12: bool,
+ ) -> Result<()> {
+     let m = &spec.meta;
+     let kvh = Some(m.num_key_value_heads);
+@@ -336,35 +378,42 @@ fn emit_rank_layers_and_head(
+             ],
+             &format!("{cp}.self_attn.qkvg_proj"),
+             ctx,
++            use_p12,
+         )?;
+-        emit_sharded_linear(
+-            writer,
+-            src,
+-            &format!("{lp}.self_attn.o_proj"),
+-            &format!("{cp}.self_attn.o_proj"),
+-            ShardMode::Row,
+-            ctx,
+-            None,
+-        )?;
+-        emit_fused_gate_up(
+-            writer,
+-            src,
+-            &format!("{lp}.mlp.gate_proj"),
+-            &format!("{lp}.mlp.up_proj"),
+-            &format!("{cp}.mlp.gate_up_proj"),
+-            ctx,
+-        )?;
+-        emit_sharded_linear(
+-            writer,
+-            src,
+-            &format!("{lp}.mlp.down_proj"),
+-            &format!("{cp}.mlp.down_proj"),
+-            ShardMode::Row,
+-            ctx,
+-            None,
+-        )?;
++        if use_p12 && !m.is_nvfp4 {
++            emit_p12_sharded_linear(writer, src, &format!("{lp}.self_attn.o_proj"), &format!("{cp}.self_attn.o_proj"), ShardMode::Row, ctx)?;
++            emit_p12_fused_gate_up(writer, src, &format!("{lp}.mlp.gate_proj"), &format!("{lp}.mlp.up_proj"), &format!("{cp}.mlp.gate_up_proj"), ctx)?;
++            emit_p12_sharded_linear(writer, src, &format!("{lp}.mlp.down_proj"), &format!("{cp}.mlp.down_proj"), ShardMode::Row, ctx)?;
++        } else {
++            emit_sharded_linear(
++                writer,
++                src,
++                &format!("{lp}.self_attn.o_proj"),
++                &format!("{cp}.self_attn.o_proj"),
++                ShardMode::Row,
++                ctx,
++                None,
++            )?;
++            emit_fused_gate_up(
++                writer,
++                src,
++                &format!("{lp}.mlp.gate_proj"),
++                &format!("{lp}.mlp.up_proj"),
++                &format!("{cp}.mlp.gate_up_proj"),
++                ctx,
++            )?;
++            emit_sharded_linear(
++                writer,
++                src,
++                &format!("{lp}.mlp.down_proj"),
++                &format!("{cp}.mlp.down_proj"),
++                ShardMode::Row,
++                ctx,
++                None,
++            )?;
++        }
+     }
+-    emit_padded_lm_head(writer, src, spec, ctx)
++    emit_padded_lm_head(writer, src, spec, ctx, use_p12)
+ }
+ 
+ /// Fuses `[q, gate, k, v]` into a single rank-local row-concatenated tensor so SM70 hits
+@@ -376,6 +425,7 @@ fn emit_fused_qkvg(
+     parts: [(&str, ShardMode, Option<usize>); 4],
+     dst_prefix: &str,
+     ctx: RankCtx,
++    use_p12: bool,
+ ) -> Result<()> {
+     let fmts = [
+         detect_linear_fmt(src, parts[0].0)?,
+@@ -420,18 +470,28 @@ fn emit_fused_qkvg(
+         );
+     }
+     let (mut bufs, mut rows, mut k_cols) = (Vec::new(), 0usize, 0usize);
++    let mut all_bf16 = use_p12;
+     for (pfx, mode, kv) in parts {
+         let key = format!("{pfx}.weight");
+         let (raw, sh, dt) = slice_2d_for_rank(src, &key, mode, ctx, kv)?;
+         rows += sh[0];
+         k_cols = sh[1];
+-        bufs.push(bytes_to_fp16(dt, &raw)?);
++        if all_bf16 && dt == crate::source::SourceDtype::Bf16 {
++            bufs.push(raw);
++        } else {
++            all_bf16 = false;
++            bufs.push(bytes_to_fp16(dt, &raw)?);
++        }
+     }
+     let refs: Vec<&[u8]> = bufs.iter().map(Vec::as_slice).collect();
++    let merged = concat_rows(&refs);
++    if all_bf16 && k_cols % 16 == 0 {
++        return emit_p12_bf16_tensor(writer, dst_prefix, &merged, rows, k_cols);
++    }
+     emit_fp16_tensor(
+         writer,
+         format!("{dst_prefix}.weight"),
+-        &concat_rows(&refs),
++        &merged,
+         vec![rows as i64, k_cols as i64],
+     )
+ }
+@@ -440,6 +500,8 @@ fn emit_padded_embed_fp16(
+     writers: &mut [OnecwWriter],
+     src: &SafetensorsSource,
+     spec: &ResolvedSpec,
++    host_mapped_p12: bool,
++    out_dir: &Path,
+ ) -> Result<()> {
+     let m = &spec.meta;
+     let h = m.hidden_size;
+@@ -480,6 +542,10 @@ fn emit_padded_embed_fp16(
+             spec.embed_prefix
+         ),
+     }
++    if host_mapped_p12 {
++        std::fs::write(out_dir.join("embed_tokens.fp16.bin"), &out)?;
++        return Ok(());
++    }
+     emit_rep_raw_all(
+         writers,
+         "embed_tokens.weight",
+@@ -496,6 +562,7 @@ fn emit_padded_lm_head(
+     src: &SafetensorsSource,
+     spec: &ResolvedSpec,
+     ctx: RankCtx,
++    use_p12: bool,
+ ) -> Result<()> {
+     let m = &spec.meta;
+     let h = m.hidden_size;
+@@ -533,6 +600,14 @@ fn emit_padded_lm_head(
+             let meta = src
+                 .meta(&key)
+                 .ok_or_else(|| anyhow::anyhow!("missing lm_head tensor '{key}'"))?;
++            if use_p12 && meta.dtype == crate::SourceDtype::Bf16 && (spec.meta.output_multiplier - 1.0).abs() < 1e-6 {
++                let mut bf16 = vec![0u8; vl * h * 2];
++                if valid_cnt > 0 {
++                    let raw = src.read_row_slice(&key, r_start, valid_cnt)?;
++                    bf16[..raw.len()].copy_from_slice(&raw);
++                }
++                return emit_p12_bf16_tensor(writer, "lm_head", &bf16, vl, h);
++            }
+             let mut fp16 = vec![0u8; vl * h * 2];
+             if valid_cnt > 0 {
+                 let raw = src.read_row_slice(&key, r_start, valid_cnt)?;
+diff --git a/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs b/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
+index ce7ffff..f99b808 100644
+--- a/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
++++ b/crates/onecat-weights/src/pack_muse_glimmer_dflash2.rs
+@@ -9,8 +9,11 @@ use anyhow::{Context, Result, bail};
+ use serde_json::Value;
+ 
+ use crate::hf_linear::{
+-    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear, has_linear,
++    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear, has_linear, slice_2d_for_rank,
+ };
++use crate::p12_pack::{emit_p12_bf16_tensor, pack_bf16_to_p12};
++use crate::pack_ops::concat_rows;
++use crate::source::SourceDtype;
+ use crate::onecw_writer::OnecwWriter;
+ use crate::pack_dflash2::{
+     DFlash2SourceKind, DFlash2Spec, detect_dflash2_source, pack_dflash2_replicated_phase,
+@@ -64,6 +67,7 @@ pub(super) fn emit_replicated(
+     writers: &mut [OnecwWriter],
+     tp: usize,
+     prepack_qpn2: bool,
++    use_p12: bool,
+ ) -> Result<()> {
+     match detect_dflash2_source(df_dir)? {
+         Some(DFlash2SourceKind::Gguf) => {
+@@ -96,13 +100,31 @@ pub(super) fn emit_replicated(
+         1.0,
+     )?;
+ 
+-    emit_rep_linear_all(
+-        writers,
+-        &src,
+-        &join_pfx(pfx, "fc"),
+-        "dflash2.fc",
+-        prepack_qpn2,
+-    )?;
++    let fc_key = format!("{}.weight", join_pfx(pfx, "fc"));
++    if use_p12 && src.meta(&fc_key).is_some_and(|m| m.dtype == SourceDtype::Bf16 && m.shape.len() == 2 && m.shape[1] % 16 == 0) {
++        let sh = src.meta(&fc_key).context("missing fc meta")?.shape.clone();
++        let raw = src.read_tensor_vec(&fc_key)?;
++        let p = pack_bf16_to_p12(&raw, sh[0], sh[1])?;
++        emit_rep_raw_all(writers, "dflash2.fc.p12_sm", &p.sm, "uint8", "row_major", vec![sh[0] as i64, sh[1] as i64], 1.0)?;
++        emit_rep_raw_all(writers, "dflash2.fc.p12_ex", &p.ex, "uint8", "row_major", vec![sh[0] as i64, (sh[1] / 2) as i64], 1.0)?;
++        emit_rep_raw_all(writers, "dflash2.fc.p12_lut", &p.exp_lut, "uint8", "row_major", vec![16], 1.0)?;
++        if !p.ecol.is_empty() {
++            let rp_b: Vec<u8> = p.rowptr.iter().flat_map(|v| v.to_le_bytes()).collect();
++            let ec_b: Vec<u8> = p.ecol.iter().flat_map(|v| v.to_le_bytes()).collect();
++            let ev_b: Vec<u8> = p.eval.iter().flat_map(|v| v.to_le_bytes()).collect();
++            emit_rep_raw_all(writers, "dflash2.fc.p12_rowptr", &rp_b, "int32", "row_major", vec![p.rowptr.len() as i64], 1.0)?;
++            emit_rep_raw_all(writers, "dflash2.fc.p12_ecol", &ec_b, "int32", "row_major", vec![p.ecol.len() as i64], 1.0)?;
++            emit_rep_raw_all(writers, "dflash2.fc.p12_eval", &ev_b, "fp32", "row_major", vec![p.eval.len() as i64], 1.0)?;
++        }
++    } else {
++        emit_rep_linear_all(
++            writers,
++            &src,
++            &join_pfx(pfx, "fc"),
++            "dflash2.fc",
++            prepack_qpn2,
++        )?;
++    }
+     emit_rep_fp16_all(
+         writers,
+         &src,
+@@ -141,6 +163,7 @@ pub(super) fn emit_sharded(
+     tp: usize,
+     padded_vocab: usize,
+     prepack_qpn2: bool,
++    use_p12: bool,
+ ) -> Result<()> {
+     match detect_dflash2_source(df_dir)? {
+         Some(DFlash2SourceKind::Gguf) => {
+@@ -168,24 +191,35 @@ pub(super) fn emit_sharded(
+                 ("mlp.down_proj", ShardMode::Row, None),
+             ] {
+                 let rel = format!("layers.{d}.{rel_s}");
+-                emit_sharded_linear(
+-                    writer,
+-                    &src,
+-                    &join_pfx(pfx, &rel),
+-                    &format!("dflash2.{rel}"),
+-                    mode,
+-                    ctx,
+-                    kv_arg,
+-                )?;
++                let src_rel = join_pfx(pfx, &rel);
++                let dst_rel = format!("dflash2.{rel}");
++                let w_key = format!("{src_rel}.weight");
++                if use_p12 && src.meta(&w_key).is_some_and(|m| m.dtype == SourceDtype::Bf16) {
++                    let (raw, sh, _) = slice_2d_for_rank(&src, &w_key, mode, ctx, kv_arg)?;
++                    if sh[1] % 16 == 0 {
++                        emit_p12_bf16_tensor(writer, &dst_rel, &raw, sh[0], sh[1])?;
++                    } else {
++                        emit_sharded_linear(writer, &src, &src_rel, &dst_rel, mode, ctx, kv_arg)?;
++                    }
++                } else {
++                    emit_sharded_linear(writer, &src, &src_rel, &dst_rel, mode, ctx, kv_arg)?;
++                }
++            }
++            let g_pfx = join_pfx(pfx, &format!("layers.{d}.mlp.gate_proj"));
++            let u_pfx = join_pfx(pfx, &format!("layers.{d}.mlp.up_proj"));
++            let gu_dst = format!("dflash2.layers.{d}.mlp.gate_up_proj");
++            if use_p12 && src.meta(&format!("{g_pfx}.weight")).is_some_and(|m| m.dtype == SourceDtype::Bf16) {
++                let (g_raw, g_sh, _) = slice_2d_for_rank(&src, &format!("{g_pfx}.weight"), ShardMode::Col, ctx, None)?;
++                let (u_raw, u_sh, _) = slice_2d_for_rank(&src, &format!("{u_pfx}.weight"), ShardMode::Col, ctx, None)?;
++                if g_sh[1] == u_sh[1] && g_sh[1] % 16 == 0 {
++                    let merged = concat_rows(&[g_raw.as_slice(), u_raw.as_slice()]);
++                    emit_p12_bf16_tensor(writer, &gu_dst, &merged, g_sh[0] + u_sh[0], g_sh[1])?;
++                } else {
++                    emit_fused_gate_up(writer, &src, &g_pfx, &u_pfx, &gu_dst, ctx)?;
++                }
++            } else {
++                emit_fused_gate_up(writer, &src, &g_pfx, &u_pfx, &gu_dst, ctx)?;
+             }
+-            emit_fused_gate_up(
+-                writer,
+-                &src,
+-                &join_pfx(pfx, &format!("layers.{d}.mlp.gate_proj")),
+-                &join_pfx(pfx, &format!("layers.{d}.mlp.up_proj")),
+-                &format!("dflash2.layers.{d}.mlp.gate_up_proj"),
+-                ctx,
+-            )?;
+         }
+         for cb in [
+             "candidate_selector.predecessor_codebook",
+diff --git a/crates/onecat-weights/src/pack_qwen4.rs b/crates/onecat-weights/src/pack_qwen4.rs
+index 4e2da5c..a47626b 100644
+--- a/crates/onecat-weights/src/pack_qwen4.rs
++++ b/crates/onecat-weights/src/pack_qwen4.rs
+@@ -204,7 +204,7 @@ pub fn pack_qwen4_to_onecw_with_options(
+         })
+         .collect::<Result<Vec<_>>>()?;
+ 
+-    let shard_embed = shard_embed_tokens && tp > 1;
++    let shard_embed = (shard_embed_tokens || std::env::var("LLM_FOLD12_SHARD_EMBED").as_deref() != Ok("0")) && tp > 1;
+     emit_replicated_phase(
+         &mut writers,
+         &store,
+@@ -215,8 +215,9 @@ pub fn pack_qwen4_to_onecw_with_options(
+         out_dir,
+         shard_embed,
+     )?;
+-    if store.has("model.visual.patch_embed.proj.weight")
+-        || store.has("visual.patch_embed.proj.weight")
++    let text_only = std::env::var("LLM_FOLD12_TEXT_ONLY").as_deref() == Ok("1");
++    if !text_only && (store.has("model.visual.patch_embed.proj.weight")
++        || store.has("visual.patch_embed.proj.weight"))
+     {
+         let n_vis =
+             crate::pack_vision::emit_vision_tensors_to_streaming_writers(&store, &mut writers)?;
+diff --git a/crates/onecat-weights/src/pack_qwen4_aux.rs b/crates/onecat-weights/src/pack_qwen4_aux.rs
+index 798c1c1..5319d7e 100644
+--- a/crates/onecat-weights/src/pack_qwen4_aux.rs
++++ b/crates/onecat-weights/src/pack_qwen4_aux.rs
+@@ -378,8 +378,14 @@ pub(crate) fn pack_ple_ngram_bin(
+         .get(1)
+         .ok_or_else(|| anyhow::anyhow!("expected 2D PLE shard tensor"))?;
+ 
++    let is_bf16_p12 = first_meta.dtype == crate::st_reader::RawStDtype::Bf16 && row_dim.is_multiple_of(2);
++    let row_stride = if is_bf16_p12 {
++        row_dim + row_dim / 2
++    } else {
++        row_dim
++    };
+     let mut total_rows = 0usize;
+-    let mut chunks: Vec<(usize, usize, usize, u64)> = Vec::new();
++    let mut chunks: Vec<(usize, usize, usize, u64, usize)> = Vec::new();
+     let rows_per_chunk = (8 * 1024 * 1024 / row_dim.max(1)).max(1);
+     let mut file_off = 0u64;
+     for (idx, (shard_id, key)) in shards.iter().enumerate() {
+@@ -393,20 +399,61 @@ pub(crate) fn pack_ple_ngram_bin(
+         let mut r = 0usize;
+         while r < shard_rows {
+             let take = (shard_rows - r).min(rows_per_chunk);
+-            chunks.push((idx, r, take, file_off));
+-            file_off += (take * row_dim) as u64;
++            chunks.push((idx, r, take, file_off, total_rows + r));
++            file_off += (take * row_stride) as u64;
+             r += take;
+         }
+         total_rows += shard_rows;
+     }
+-    let expected_bytes = (total_rows * row_dim) as u64;
+-    let bin_path = out_dir.join("ple_ngram_fp8.bin");
+-
+-    if skip_if_exists && bin_path.is_file() && fs::metadata(&bin_path)?.len() == expected_bytes {
++    let expected_bytes = (total_rows * row_stride) as u64;
++    let bin_name = if is_bf16_p12 {
++        "ple_ngram_p12.bin"
++    } else {
++        "ple_ngram_fp8.bin"
++    };
++    let bin_path = out_dir.join(bin_name);
++    let lut_path = out_dir.join("ple_ngram_p12.lut");
++    let esc_path = out_dir.join("ple_ngram_p12.esc");
++
++    if skip_if_exists
++        && bin_path.is_file()
++        && fs::metadata(&bin_path)?.len() == expected_bytes
++        && (!is_bf16_p12 || (lut_path.is_file() && esc_path.is_file()))
++    {
+         return Ok((bin_path, total_rows, row_dim));
+     }
+ 
+-    let tmp_path = out_dir.join("ple_ngram_fp8.bin.tmp");
++    // Build global top-15 BF16 exponent LUT (sampled every 16th chunk -> <0.5s)
++    let mut exp_lut = [0u8; 16];
++    let mut exp_to_code = [15u8; 256];
++    if is_bf16_p12 {
++        let mut hist = [0u64; 256];
++        for (ci, &(shard_idx, row_start, row_count, _, _)) in chunks.iter().enumerate() {
++            if ci % 16 != 0 && ci + 1 != chunks.len() {
++                continue;
++            }
++            let buf = store.read_row_slice(&shards[shard_idx].1, row_start, row_count)?;
++            for pair in buf.chunks_exact(2) {
++                let u = u16::from_le_bytes([pair[0], pair[1]]);
++                let e = ((u >> 7) & 0xFF) as usize;
++                if e != 0 {
++                    hist[e] += 1;
++                }
++            }
++        }
++        let mut order: Vec<(u64, u8)> = (1u16..256).map(|e| (hist[e as usize], e as u8)).collect();
++        order.sort_by(|a, b| b.0.cmp(&a.0));
++        for (i, &(cnt, e)) in order.iter().take(15).enumerate() {
++            if cnt > 0 {
++                exp_lut[i] = e;
++                exp_to_code[e as usize] = i as u8;
++            }
++        }
++        exp_lut[15] = 0;
++        exp_to_code[0] = 15;
++    }
++    let all_escapes: Mutex<Vec<(u32, u16, u16)>> = Mutex::new(Vec::new());
++    let tmp_path = out_dir.join(format!("{bin_name}.tmp"));
+     let written = {
+         let out_file = File::create(&tmp_path)?;
+         out_file.set_len(expected_bytes)?;
+@@ -419,6 +466,7 @@ pub(crate) fn pack_ple_ngram_bin(
+         std::thread::scope(|s| {
+             let (chunks_r, shards_r, out_r) = (&chunks, &shards, &out_file);
+             let (next_r, wr_r, ab_r, er_r) = (&next_chunk, &written_bytes, &aborted, &first_err);
++            let (esc_r, e2c_r) = (&all_escapes, &exp_to_code);
+             for _ in 0..workers {
+                 s.spawn(move || {
+                     while !ab_r.load(Ordering::Acquire) {
+@@ -426,12 +474,56 @@ pub(crate) fn pack_ple_ngram_bin(
+                         if ci >= chunks_r.len() {
+                             return;
+                         }
+-                        let (shard_idx, row_start, row_count, dst_off) = chunks_r[ci];
++                        let (shard_idx, row_start, row_count, dst_off, global_row_start) = chunks_r[ci];
+                         let res = store
+                             .read_row_slice(&shards_r[shard_idx].1, row_start, row_count)
+                             .and_then(|buf| {
+-                                out_r.write_all_at(&buf, dst_off)?;
+-                                Ok(buf.len() as u64)
++                                if !is_bf16_p12 {
++                                    out_r.write_all_at(&buf, dst_off)?;
++                                    return Ok(buf.len() as u64);
++                                }
++                                let mut out_chunk = vec![0u8; row_count * row_stride];
++                                let mut local_esc: Vec<(u32, u16, u16)> = Vec::new();
++                                for r in 0..row_count {
++                                    let g_row = (global_row_start + r) as u32;
++                                    let src_row = &buf[r * row_dim * 2..(r + 1) * row_dim * 2];
++                                    let dst_row = &mut out_chunk[r * row_stride..(r + 1) * row_stride];
++                                    let (sm_row, ex_row) = dst_row.split_at_mut(row_dim);
++                                    for c2 in 0..(row_dim / 2) {
++                                        let c0 = c2 * 2;
++                                        let c1 = c0 + 1;
++                                        let u0 = u16::from_le_bytes([src_row[c0 * 2], src_row[c0 * 2 + 1]]);
++                                        let u1 = u16::from_le_bytes([src_row[c1 * 2], src_row[c1 * 2 + 1]]);
++                                        let e0 = ((u0 >> 7) & 0xFF) as usize;
++                                        let e1 = ((u1 >> 7) & 0xFF) as usize;
++                                        let code0 = e2c_r[e0];
++                                        let code1 = e2c_r[e1];
++                                        if code0 == 15 {
++                                            sm_row[c0] = 0;
++                                            if (u0 & 0x7FFF) != 0 {
++                                                local_esc.push((g_row, c0 as u16, u0));
++                                            }
++                                        } else {
++                                            sm_row[c0] = (((u0 >> 15) as u8) << 7) | ((u0 & 0x7F) as u8);
++                                        }
++                                        if code1 == 15 {
++                                            sm_row[c1] = 0;
++                                            if (u1 & 0x7FFF) != 0 {
++                                                local_esc.push((g_row, c1 as u16, u1));
++                                            }
++                                        } else {
++                                            sm_row[c1] = (((u1 >> 15) as u8) << 7) | ((u1 & 0x7F) as u8);
++                                        }
++                                        ex_row[c2] = (code0 & 0x0F) | ((code1 & 0x0F) << 4);
++                                    }
++                                }
++                                if !local_esc.is_empty()
++                                    && let Ok(mut g) = esc_r.lock()
++                                {
++                                    g.extend_from_slice(&local_esc);
++                                }
++                                out_r.write_all_at(&out_chunk, dst_off)?;
++                                Ok(out_chunk.len() as u64)
+                             });
+                         match res {
+                             Ok(n) => {
+@@ -468,6 +560,20 @@ pub(crate) fn pack_ple_ngram_bin(
+         bail!("PLE bytes {written} != expected {expected_bytes}");
+     }
+     fs::rename(&tmp_path, &bin_path)?;
++    if is_bf16_p12 {
++        fs::write(&lut_path, &exp_lut)?;
++        let mut escs = all_escapes
++            .into_inner()
++            .map_err(|_| anyhow::anyhow!("PLE escape mutex poisoned"))?;
++        escs.sort_unstable_by_key(|&(row, col, _)| (row, col));
++        let mut esc_bytes = Vec::with_capacity(escs.len() * 8);
++        for (row, col, val) in escs {
++            esc_bytes.extend_from_slice(&row.to_le_bytes());
++            esc_bytes.extend_from_slice(&col.to_le_bytes());
++            esc_bytes.extend_from_slice(&val.to_le_bytes());
++        }
++        fs::write(&esc_path, &esc_bytes)?;
++    }
+     Ok((bin_path, total_rows, row_dim))
+ }
+ 
+@@ -535,15 +641,18 @@ pub(crate) fn emit_ple_replicated(
+     let offs = read_i64("ngram_heads_offsets")?;
+     let vsiz = read_i64("ngram_heads_vocab_sizes")?;
+     let ws_key = format!("{pp}.ple_embedding.ngram_embedding.weight_scale");
+-    let ws_meta = store
+-        .meta(&ws_key)
+-        .ok_or_else(|| anyhow::anyhow!("missing '{ws_key}'"))?;
+-    let ws_f32 = bytes_to_f32_raw(ws_meta.dtype, &store.read_tensor(&ws_key)?)?;
+-    let ws_bytes: [u8; 4] = ws_f32
+-        .get(..4)
+-        .and_then(|s| s.try_into().ok())
+-        .ok_or_else(|| anyhow::anyhow!("PLE weight_scale '{ws_key}' shorter than 4 bytes"))?;
+-    let ws_scalar = f32::from_le_bytes(ws_bytes);
++    let (ws_f32, ws_shape, ws_scalar) = if let Some(ws_meta) = store.meta(&ws_key) {
++        let ws_f32 = bytes_to_f32_raw(ws_meta.dtype, &store.read_tensor(&ws_key)?)?;
++        let ws_bytes: [u8; 4] = ws_f32
++            .get(..4)
++            .and_then(|s| s.try_into().ok())
++            .ok_or_else(|| anyhow::anyhow!("PLE weight_scale '{ws_key}' shorter than 4 bytes"))?;
++        let ws_shape: Vec<i64> = ws_meta.shape.iter().map(|&d| d as i64).collect();
++        (ws_f32, ws_shape, f32::from_le_bytes(ws_bytes))
++    } else {
++        // BF16 / P12 PLE has no FP8 weight_scale tensor; unit scale 1.0.
++        (1.0f32.to_le_bytes().to_vec(), vec![1i64], 1.0f32)
++    };
+ 
+     let emit_i64 = |ws: &mut [StreamingOnecwWriter], name: &str, vals: &[i64]| -> Result<()> {
+         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+@@ -564,7 +673,6 @@ pub(crate) fn emit_ple_replicated(
+         &format!("layers.{pli}.ple.ngram_heads_vocab_sizes"),
+         &vsiz,
+     )?;
+-    let ws_shape: Vec<i64> = ws_meta.shape.iter().map(|&d| d as i64).collect();
+     emit_rep_raw(
+         writers,
+         &format!("layers.{pli}.ple.weight_scale"),
+diff --git a/crates/onecat-weights/src/pack_qwen4_layers.rs b/crates/onecat-weights/src/pack_qwen4_layers.rs
+index 0e6f27f..c61cd85 100644
+--- a/crates/onecat-weights/src/pack_qwen4_layers.rs
++++ b/crates/onecat-weights/src/pack_qwen4_layers.rs
+@@ -8,7 +8,7 @@ use serde_json::Value;
+ use crate::pack_ops::{concat_rows, deinterleave_q_and_gate};
+ use crate::pack_qwen4::pack_qwen4_linear::{
+     ShardedTensor, nvfp4_linear_info, prepare_fused_gate_up_linear, prepare_kv_sharded_linear,
+-    prepare_prefused_gate_up_linear, prepare_sharded_fp16, prepare_sharded_linear,
++    prepare_prefused_gate_up_linear, pack_ranks_to_p12_sharded, prepare_sharded_fp16, prepare_sharded_linear,
+     read_tensor_fp16_if_fp8, write_rank_tensor,
+ };
+ use crate::pack_qwen4::pack_qwen4_moe::{
+@@ -20,7 +20,7 @@ use crate::pack_qwen4_aux::{
+     emit_dflash2_sharded, packer_threads, row_slice_bytes, run_ordered_pipeline,
+     write_ranks_parallel,
+ };
+-use crate::st_reader::RawSafetensorsStore;
++use crate::st_reader::{RawSafetensorsStore, RawStDtype};
+ use crate::stream_writer::{StreamingOnecwWriter, bytes_to_f32_raw, bytes_to_fp16_raw};
+ 
+ struct PreparedQwen4Layer {
+@@ -86,30 +86,53 @@ fn prepare_qwen4_layer(
+                 .ok_or_else(|| anyhow::anyhow!("missing '{key}'"))?;
+             let (dtype, raw) = read_tensor_fp16_if_fp8(store, &key)?;
+             let eb = dtype.elem_bytes();
+-            let mut per_rank = Vec::with_capacity(tp);
+-            for r in 0..tp {
+-                let q = bytes_to_fp16_raw(
+-                    dtype,
+-                    row_slice_bytes(&raw, &m.shape, eb, r * k_local, k_local)?,
+-                )?;
+-                let k = bytes_to_fp16_raw(
+-                    dtype,
+-                    row_slice_bytes(&raw, &m.shape, eb, q_total + r * k_local, k_local)?,
+-                )?;
+-                let v = bytes_to_fp16_raw(
+-                    dtype,
+-                    row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + r * v_local, v_local)?,
+-                )?;
+-                per_rank.push(concat_rows(&[&q, &k, &v]));
++            let l_rows = 2 * k_local + v_local;
++            let l_cols = m.shape[1];
++            if dtype == RawStDtype::Bf16
++                && l_rows >= 64
++                && l_cols >= 64
++                && l_rows.is_multiple_of(16)
++                && l_cols.is_multiple_of(16)
++            {
++                let mut per_rank = Vec::with_capacity(tp);
++                for r in 0..tp {
++                    let q = row_slice_bytes(&raw, &m.shape, eb, r * k_local, k_local)?;
++                    let k = row_slice_bytes(&raw, &m.shape, eb, q_total + r * k_local, k_local)?;
++                    let v = row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + r * v_local, v_local)?;
++                    per_rank.push(concat_rows(&[q, k, v]));
++                }
++                attn_tensors.extend(pack_ranks_to_p12_sharded(
++                    &format!("layers.{i}.linear_attn.in_proj_qkv"),
++                    l_rows,
++                    l_cols,
++                    &per_rank,
++                )?);
++            } else {
++                let mut per_rank = Vec::with_capacity(tp);
++                for r in 0..tp {
++                    let q = bytes_to_fp16_raw(
++                        dtype,
++                        row_slice_bytes(&raw, &m.shape, eb, r * k_local, k_local)?,
++                    )?;
++                    let k = bytes_to_fp16_raw(
++                        dtype,
++                        row_slice_bytes(&raw, &m.shape, eb, q_total + r * k_local, k_local)?,
++                    )?;
++                    let v = bytes_to_fp16_raw(
++                        dtype,
++                        row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + r * v_local, v_local)?,
++                    )?;
++                    per_rank.push(concat_rows(&[&q, &k, &v]));
++                }
++                attn_tensors.push(ShardedTensor {
++                    canon: format!("layers.{i}.linear_attn.in_proj_qkv.weight"),
++                    dtype: "fp16",
++                    layout: "row_major",
++                    global_scale: 1.0,
++                    shape: vec![l_rows as i64, l_cols as i64],
++                    per_rank,
++                });
+             }
+-            attn_tensors.push(ShardedTensor {
+-                canon: format!("layers.{i}.linear_attn.in_proj_qkv.weight"),
+-                dtype: "fp16",
+-                layout: "row_major",
+-                global_scale: 1.0,
+-                shape: vec![(2 * k_local + v_local) as i64, m.shape[1] as i64],
+-                per_rank,
+-            });
+         }
+ 
+         let ckey = format!("{lp}.linear_attn.conv1d.weight");
+diff --git a/crates/onecat-weights/src/pack_qwen4_linear.rs b/crates/onecat-weights/src/pack_qwen4_linear.rs
+index cdf574b..35c2c8e 100644
+--- a/crates/onecat-weights/src/pack_qwen4_linear.rs
++++ b/crates/onecat-weights/src/pack_qwen4_linear.rs
+@@ -213,6 +213,104 @@ pub(crate) fn prepare_sharded_fp16(
+     }
+ }
+ 
++
++pub(crate) fn pack_ranks_to_p12_sharded(
++    canon_prefix: &str,
++    rows: usize,
++    cols: usize,
++    bf16_per_rank: &[Vec<u8>],
++) -> Result<Vec<ShardedTensor>> {
++    let tp = bf16_per_rank.len();
++    let mut packed = Vec::with_capacity(tp);
++    for r in 0..tp {
++        packed.push(crate::p12_pack::pack_bf16_to_p12(&bf16_per_rank[r], rows, cols)?);
++    }
++    let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
++    let mut sm_ranks = Vec::with_capacity(tp);
++    let mut ex_ranks = Vec::with_capacity(tp);
++    let mut lut_ranks = Vec::with_capacity(tp);
++    let mut rp_ranks = Vec::with_capacity(tp);
++    let mut ec_ranks = Vec::with_capacity(tp);
++    let mut ev_ranks = Vec::with_capacity(tp);
++    for x in packed {
++        sm_ranks.push(x.sm);
++        ex_ranks.push(x.ex);
++        lut_ranks.push(x.exp_lut.to_vec());
++        if max_esc > 0 {
++            let mut rp_b = Vec::with_capacity(x.rowptr.len() * 4);
++            for v in &x.rowptr {
++                rp_b.extend_from_slice(&v.to_le_bytes());
++            }
++            let mut ec_b = Vec::with_capacity(max_esc * 4);
++            for v in &x.ecol {
++                ec_b.extend_from_slice(&v.to_le_bytes());
++            }
++            ec_b.resize(max_esc * 4, 0);
++            let mut ev_b = Vec::with_capacity(max_esc * 4);
++            for v in &x.eval {
++                ev_b.extend_from_slice(&v.to_le_bytes());
++            }
++            ev_b.resize(max_esc * 4, 0);
++            rp_ranks.push(rp_b);
++            ec_ranks.push(ec_b);
++            ev_ranks.push(ev_b);
++        }
++    }
++    let mut out = vec![
++        ShardedTensor {
++            canon: format!("{canon_prefix}.p12_sm"),
++            dtype: "uint8",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![rows as i64, cols as i64],
++            per_rank: sm_ranks,
++        },
++        ShardedTensor {
++            canon: format!("{canon_prefix}.p12_ex"),
++            dtype: "uint8",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![rows as i64, (cols / 2) as i64],
++            per_rank: ex_ranks,
++        },
++        ShardedTensor {
++            canon: format!("{canon_prefix}.p12_lut"),
++            dtype: "uint8",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![16],
++            per_rank: lut_ranks,
++        },
++    ];
++    if max_esc > 0 {
++        out.push(ShardedTensor {
++            canon: format!("{canon_prefix}.p12_rowptr"),
++            dtype: "int32",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![(rows + 1) as i64],
++            per_rank: rp_ranks,
++        });
++        out.push(ShardedTensor {
++            canon: format!("{canon_prefix}.p12_ecol"),
++            dtype: "int32",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![max_esc as i64],
++            per_rank: ec_ranks,
++        });
++        out.push(ShardedTensor {
++            canon: format!("{canon_prefix}.p12_eval"),
++            dtype: "fp32",
++            layout: "row_major",
++            global_scale: 1.0,
++            shape: vec![max_esc as i64],
++            per_rank: ev_ranks,
++        });
++    }
++    Ok(out)
++}
++
+ pub(crate) fn prepare_sharded_linear(
+     store: &RawSafetensorsStore,
+     src_prefix: &str,
+@@ -282,9 +380,39 @@ pub(crate) fn prepare_sharded_linear(
+             },
+         ]);
+     }
++    let wk = format!("{src_prefix}.weight");
++    if let Some(m) = store.meta(&wk)
++        && m.dtype == RawStDtype::Bf16
++        && m.shape.len() == 2
++        && !canon_prefix.contains("hc")
++        && !canon_prefix.contains("gate")
++    {
++        let (rows, cols) = (m.shape[0], m.shape[1]);
++        let (l_rows, l_cols) = if axis == 0 {
++            (rows / tp, cols)
++        } else {
++            (rows, cols / tp)
++        };
++        if (axis == 0 && rows.is_multiple_of(tp) || axis == 1 && cols.is_multiple_of(tp))
++            && l_rows >= 64
++            && l_cols >= 64
++            && l_rows.is_multiple_of(16)
++            && l_cols.is_multiple_of(16)
++        {
++            let raw = store.read_tensor(&wk)?;
++            let per_rank = if axis == 0 {
++                (0..tp)
++                    .map(|r| Ok(row_slice_bytes(&raw, &m.shape, 2, r * l_rows, l_rows)?.to_vec()))
++                    .collect::<Result<Vec<_>>>()?
++            } else {
++                split_cols_tp(&raw, rows, cols, 2, tp)?
++            };
++            return pack_ranks_to_p12_sharded(canon_prefix, l_rows, l_cols, &per_rank);
++        }
++    }
+     Ok(vec![prepare_sharded_fp16(
+         store,
+-        &format!("{src_prefix}.weight"),
++        &wk,
+         format!("{canon_prefix}.weight"),
+         axis,
+         tp,
+@@ -549,10 +677,34 @@ pub(crate) fn prepare_fused_gate_up_linear(
+             },
+         ]);
+     }
++    let gk = format!("{gate_prefix}.weight");
++    let uk = format!("{up_prefix}.weight");
++    if let (Some(gm), Some(um)) = (store.meta(&gk), store.meta(&uk))
++        && gm.dtype == RawStDtype::Bf16
++        && um.dtype == RawStDtype::Bf16
++        && gm.shape == um.shape
++        && gm.shape.len() == 2
++        && gm.shape[0].is_multiple_of(tp)
++    {
++        let chunk = gm.shape[0] / tp;
++        let l_rows = 2 * chunk;
++        let l_cols = gm.shape[1];
++        if l_rows >= 64 && l_cols >= 64 && l_rows.is_multiple_of(16) && l_cols.is_multiple_of(16) {
++            let g_raw = store.read_tensor(&gk)?;
++            let u_raw = store.read_tensor(&uk)?;
++            let mut per_rank = Vec::with_capacity(tp);
++            for r in 0..tp {
++                let gr = row_slice_bytes(&g_raw, &gm.shape, 2, r * chunk, chunk)?;
++                let ur = row_slice_bytes(&u_raw, &um.shape, 2, r * chunk, chunk)?;
++                per_rank.push(concat_rows(&[gr, ur]));
++            }
++            return pack_ranks_to_p12_sharded(canon_prefix, l_rows, l_cols, &per_rank);
++        }
++    }
+     Ok(vec![prepare_fused_gate_up_fp16(
+         store,
+-        &format!("{gate_prefix}.weight"),
+-        &format!("{up_prefix}.weight"),
++        &gk,
++        &uk,
+         format!("{canon_prefix}.weight"),
+         tp,
+     )?])
+diff --git a/crates/onecat-weights/src/pack_qwen4_moe.rs b/crates/onecat-weights/src/pack_qwen4_moe.rs
+index 6790581..45cc335 100644
+--- a/crates/onecat-weights/src/pack_qwen4_moe.rs
++++ b/crates/onecat-weights/src/pack_qwen4_moe.rs
+@@ -114,6 +114,11 @@ pub(crate) struct Nvfp4MoeChunk {
+     pub(crate) w2_g: Vec<f32>,
+ }
+ 
++pub(crate) struct P12MoeData {
++    pub(crate) w13_per_rank: Vec<crate::p12_pack::P12MoePacked>,
++    pub(crate) w2_per_rank: Vec<crate::p12_pack::P12MoePacked>,
++}
++
+ pub(crate) struct DenseMoeData {
+     pub(crate) num_experts: usize,
+     pub(crate) hidden_size: usize,
+@@ -134,6 +139,10 @@ pub(crate) enum PreparedMoePayload {
+         dims: Nvfp4MoeDims,
+         chunks: Vec<Nvfp4MoeChunk>,
+     },
++    P12Experts {
++        canon_prefix: String,
++        data: P12MoeData,
++    },
+     DenseExperts {
+         canon_prefix: String,
+         data: DenseMoeData,
+diff --git a/crates/onecat-weights/src/pack_qwen4_moe_3d.rs b/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
+index 02cbb59..b7bdc66 100644
+--- a/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
++++ b/crates/onecat-weights/src/pack_qwen4_moe_3d.rs
+@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
+ 
+ use crate::pack_ops::{dequant_fp8_block_to_fp16, infer_fp8_block_size};
+ use crate::pack_qwen4::pack_qwen4_moe::{
+-    DenseMoeData, Fp8MoeChunk, Fp8MoeDims, Nvfp4MoeChunk, Nvfp4MoeDims, PreparedMoePayload,
++    DenseMoeData, Fp8MoeChunk, P12MoeData, Fp8MoeDims, Nvfp4MoeChunk, Nvfp4MoeDims, PreparedMoePayload,
+ };
+ use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
+ use crate::st_reader::RawSafetensorsStore;
+@@ -95,8 +95,20 @@ pub(crate) fn prepare_packed3d_dense(
+             dm.shape
+         );
+     }
+-    let gu_raw = bytes_to_fp16_raw(gum.dtype, &store.read_tensor(&guk)?)?;
+-    let d_raw = bytes_to_fp16_raw(dm.dtype, &store.read_tensor(&dk)?)?;
++    let is_bf16_p12 = gum.dtype == crate::st_reader::RawStDtype::Bf16
++        && dm.dtype == crate::st_reader::RawStDtype::Bf16
++        && hidden_size.is_multiple_of(16)
++        && inter_local.is_multiple_of(16);
++    let gu_raw = if is_bf16_p12 {
++        store.read_tensor(&guk)?
++    } else {
++        bytes_to_fp16_raw(gum.dtype, &store.read_tensor(&guk)?)?
++    };
++    let d_raw = if is_bf16_p12 {
++        store.read_tensor(&dk)?
++    } else {
++        bytes_to_fp16_raw(dm.dtype, &store.read_tensor(&dk)?)?
++    };
+     let gu_exp_bytes = 2 * moe_inter * hidden_size * 2;
+     let d_exp_bytes = hidden_size * moe_inter * 2;
+     let mut w13_per_rank: Vec<Vec<u8>> = (0..tp)
+@@ -124,6 +136,31 @@ pub(crate) fn prepare_packed3d_dense(
+         let d_e = &d_raw[e * d_exp_bytes..(e + 1) * d_exp_bytes];
+         append_col_split_tp(d_e, hidden_size, moe_inter, 2, &mut w2_per_rank)?;
+     }
++    if is_bf16_p12 {
++        let mut w13_p12 = Vec::with_capacity(tp);
++        let mut w2_p12 = Vec::with_capacity(tp);
++        for r in 0..tp {
++            w13_p12.push(crate::p12_pack::pack_bf16_moe_to_p12(
++                &w13_per_rank[r],
++                num_experts,
++                2 * inter_local,
++                hidden_size,
++            )?);
++            w2_p12.push(crate::p12_pack::pack_bf16_moe_to_p12(
++                &w2_per_rank[r],
++                num_experts,
++                hidden_size,
++                inter_local,
++            )?);
++        }
++        return Ok(PreparedMoePayload::P12Experts {
++            canon_prefix: canon_mlp_prefix.to_string(),
++            data: P12MoeData {
++                w13_per_rank: w13_p12,
++                w2_per_rank: w2_p12,
++            },
++        });
++    }
+     Ok(PreparedMoePayload::DenseExperts {
+         canon_prefix: canon_mlp_prefix.to_string(),
+         data: DenseMoeData {
+diff --git a/crates/onecat-weights/src/pack_qwen4_moe_write.rs b/crates/onecat-weights/src/pack_qwen4_moe_write.rs
+index 5b97583..c366698 100644
+--- a/crates/onecat-weights/src/pack_qwen4_moe_write.rs
++++ b/crates/onecat-weights/src/pack_qwen4_moe_write.rs
+@@ -178,6 +178,18 @@ pub(crate) fn write_moe_payload_for_rank(
+             }
+             Ok(())
+         }
++        PreparedMoePayload::P12Experts { canon_prefix, data } => {
++            crate::p12_pack::emit_p12_moe_streamed(
++                w,
++                &format!("{canon_prefix}.experts.w13"),
++                &data.w13_per_rank[r],
++            )?;
++            crate::p12_pack::emit_p12_moe_streamed(
++                w,
++                &format!("{canon_prefix}.experts.w2"),
++                &data.w2_per_rank[r],
++            )
++        }
+         PreparedMoePayload::DenseExperts { canon_prefix, data } => {
+             let w13 = &data.w13_per_rank[r];
+             let w2 = &data.w2_per_rank[r];
+diff --git a/csrc/sm70/include/onecat/ops_gemm.h b/csrc/sm70/include/onecat/ops_gemm.h
+index 49ce223..a1b800d 100644
+--- a/csrc/sm70/include/onecat/ops_gemm.h
++++ b/csrc/sm70/include/onecat/ops_gemm.h
+@@ -572,6 +572,46 @@ typedef struct OnecatLoraBgmvDesc {
+ OnecatStatus onecat_lora_bgmv_add_fp16(const OnecatLoraBgmvDesc* desc,
+                                        OnecatStream stream);
+ 
++// ---- LLM-Fold12 (P12) Lossless 12-bit BF16 Linear (SM70) ----
++typedef struct OnecatGemmP12Desc {
++  const void* input;     // [M, K] FP16
++  const void* sm;        // [N, K] uint8 (sign + 7-bit mantissa)
++  const void* ex;        // [N, K/2] uint8 (4-bit LUT index pairs)
++  const void* exp_lut;   // [16] uint8 exponent LUT (byte 15 == 0)
++  const void* rowptr;    // [N+1] int32 CSR escape offsets
++  const void* ecol;      // [E] int32 CSR escape column indices
++  const void* eval;      // [E] float32 CSR escape values
++  const void* bias;      // optional [N] FP16 (NULL = no bias)
++  void* output;          // [M, N] FP16
++  void* workspace;       // scratch buffer for prefill unpack [chunk_n, K] FP16
++  size_t workspace_bytes;
++  int32_t m;
++  int32_t n;
++  int32_t k;
++  int32_t num_escapes;
++  // Optional 1-hop NVLink DirectPush peer mailbox (all NULL / 0 = disabled).
++  void* dp_slot0[3];
++  void* dp_slot1[3];
++  const void* dp_push_gen;
++  int32_t dp_world_size;
++} OnecatGemmP12Desc;
++
++OnecatStatus onecat_gemm_p12(OnecatSession sess,
++                             const OnecatGemmP12Desc* desc,
++                             OnecatStream stream);
++
++OnecatStatus onecat_gemm_p12_split4(OnecatSession sess,
++                                    const OnecatGemmP12Desc* desc,
++                                    void* out0, void* out1, void* out2, void* out3,
++                                    int32_t d0, int32_t d1, int32_t d2, int32_t d3,
++                                    OnecatStream stream);
++
++OnecatStatus onecat_gemm_p12_swiglu(OnecatSession sess,
++                                    const OnecatGemmP12Desc* desc,
++                                    void* out_mid,
++                                    int32_t inter_local,
++                                    OnecatStream stream);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/csrc/sm70/include/onecat/ops_moe.h b/csrc/sm70/include/onecat/ops_moe.h
+index 2bf57c4..2d3c2f5 100644
+--- a/csrc/sm70/include/onecat/ops_moe.h
++++ b/csrc/sm70/include/onecat/ops_moe.h
+@@ -520,6 +520,40 @@ typedef struct OnecatMoeMxfp4LatentDesc {
+ OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
+     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);
+ 
++
++// ---- LLM-Fold12 P12 Lossless 12-bit BF16 MoE Forward (via libp12_moe.so) ----
++typedef struct OnecatMoeP12Desc {
++  const void* hidden_states;      // [num_tokens, hidden_size] FP16
++  const void* w13_sm;             // [E * 2 * inter, hidden] uint8
++  const void* w13_ex;             // [E * 2 * inter, hidden/2] uint8
++  const void* w13_luts;           // [E, 16] uint8
++  const void* w13_rowptr;         // [E * 2 * inter + 1] int32 (nullable)
++  const void* w13_ecol;           // [esc] int32 (nullable)
++  const void* w13_eval;           // [esc] fp32 (nullable)
++  const void* w2_sm;              // [E * hidden, inter] uint8
++  const void* w2_ex;              // [E * hidden, inter/2] uint8
++  const void* w2_luts;            // [E, 16] uint8
++  const void* w2_rowptr;          // [E * hidden + 1] int32 (nullable)
++  const void* w2_ecol;            // [esc] int32 (nullable)
++  const void* w2_eval;            // [esc] fp32 (nullable)
++  const int32_t* expert_ids;      // [num_tokens, top_k]
++  const float* expert_weights;    // [num_tokens, top_k]
++  const float* per_expert_scale;  // Optional [E] fp32 (nullable)
++  void* output;                   // [num_tokens, hidden_size] FP16
++  void* workspace;
++  size_t workspace_bytes;
++  int32_t num_tokens;
++  int32_t num_experts;
++  int32_t top_k;
++  int32_t hidden_size;
++  int32_t intermediate_size;
++  OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU
++} OnecatMoeP12Desc;
++
++OnecatStatus onecat_moe_p12_forward(OnecatSession sess,
++                                    const OnecatMoeP12Desc* desc,
++                                    OnecatStream stream);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/csrc/sm70/include/onecat/runtime.h b/csrc/sm70/include/onecat/runtime.h
+index 6d7f234..b6c7b73 100644
+--- a/csrc/sm70/include/onecat/runtime.h
++++ b/csrc/sm70/include/onecat/runtime.h
+@@ -165,6 +165,10 @@ OnecatStream onecat_sm_partition_stream(OnecatSmPartition part);
+ OnecatStatus onecat_sm_partition_query(OnecatSmPartition part,
+                                        OnecatSmPartitionInfo* out_info);
+ 
++// ---- Zero-Copy Mapped Pinned Host Memory (GPU-accessible via DevicePtr) ----
++OnecatStatus onecat_host_alloc_mapped(size_t bytes, void** host_out, void** dev_out);
++OnecatStatus onecat_host_free_mapped(void* host_ptr);
++
+ // ---- Automated C <-> Rust ABI Layout Verification Table ----
+ typedef struct OnecatAbiLayoutEntry {
+   const char* struct_name;
+diff --git a/csrc/sm70/kernels/norm_quant/hc_mix.cu b/csrc/sm70/kernels/norm_quant/hc_mix.cu
+index 29bebf3..65a999e 100644
+--- a/csrc/sm70/kernels/norm_quant/hc_mix.cu
++++ b/csrc/sm70/kernels/norm_quant/hc_mix.cu
+@@ -250,7 +250,8 @@ __global__ __launch_bounds__(kThreads, (kThreads == 256) ? 4 : 3) void
+ hc_combine_fp16_kernel(
+     const __half* __restrict__ x_residual, const __half* __restrict__ block_out,
+     const __half* __restrict__ inj_logits, __half* __restrict__ out_hyper,
+-    int32_t num_tokens, int32_t hc_count, int32_t hidden_size) {
++    int32_t num_tokens, int32_t hc_count, int32_t hidden_size,
++    float gate_scale) {
+   const int32_t tok = static_cast<int32_t>(blockIdx.x);
+   if (tok >= num_tokens) {
+     return;
+@@ -272,7 +273,7 @@ hc_combine_fp16_kernel(
+       unpack_u4_to_f32x8(bv, b0, b1, b2, b3, b4, b5, b6, b7);
+       for (int32_t c = 0; c < hc_count; ++c) {
+         const float w_inj =
+-            2.0f * fast_sigmoid_f32(__half2float(__ldg(inj_row + c)) * inv_hc);
++            gate_scale * fast_sigmoid_f32(__half2float(__ldg(inj_row + c)) * inv_hc);
+         const int64_t br_off =
+             tok_hyper_off + static_cast<int64_t>(c) * hidden_size;
+         const uint4 rv =
+@@ -296,7 +297,7 @@ hc_combine_fp16_kernel(
+       const float bv = __half2float(__ldg(blk_row + d));
+       for (int32_t c = 0; c < hc_count; ++c) {
+         const float w_inj =
+-            2.0f * fast_sigmoid_f32(__half2float(__ldg(inj_row + c)) * inv_hc);
++            gate_scale * fast_sigmoid_f32(__half2float(__ldg(inj_row + c)) * inv_hc);
+         const int64_t idx =
+             tok_hyper_off + static_cast<int64_t>(c) * hidden_size + d;
+         const float rv = __half2float(__ldg(x_residual + idx));
+@@ -1095,6 +1096,7 @@ OnecatStatus onecat_hc_combine_fp16(const OnecatHcCombineDesc* desc,
+   const int32_t num_tokens = desc->num_tokens;
+   const int32_t hc_count = (desc->hc_count > 0) ? desc->hc_count : 4;
+   const int32_t hidden_size = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
++  const float gate_scale = (desc->eps > 0.0f) ? desc->eps : 2.0f;
+   if (num_tokens < 0 || hc_count <= 0 || hidden_size <= 0) {
+     onecat::detail::set_last_error(
+         "onecat_hc_combine_fp16: invalid dimensions");
+@@ -1125,21 +1127,21 @@ OnecatStatus onecat_hc_combine_fp16(const OnecatHcCombineDesc* desc,
+             static_cast<const __half*>(x_residual),
+             static_cast<const __half*>(block_out),
+             static_cast<const __half*>(inj_logits),
+-            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size);
++            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size, gate_scale);
+   } else if (vec8) {
+     hc_combine_fp16_kernel<true, 256>
+         <<<static_cast<unsigned int>(num_tokens), 256, 0, cu_stream>>>(
+             static_cast<const __half*>(x_residual),
+             static_cast<const __half*>(block_out),
+             static_cast<const __half*>(inj_logits),
+-            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size);
++            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size, gate_scale);
+   } else {
+     hc_combine_fp16_kernel<false, 256>
+         <<<static_cast<unsigned int>(num_tokens), 256, 0, cu_stream>>>(
+             static_cast<const __half*>(x_residual),
+             static_cast<const __half*>(block_out),
+             static_cast<const __half*>(inj_logits),
+-            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size);
++            static_cast<__half*>(out_hyper), num_tokens, hc_count, hidden_size, gate_scale);
+   }
+   return onecat::detail::check_cuda(cudaGetLastError(),
+                                     "onecat_hc_combine_fp16");
+diff --git a/csrc/sm70/runtime/device_session.cpp b/csrc/sm70/runtime/device_session.cpp
+index 6f63b1c..67bfd82 100644
+--- a/csrc/sm70/runtime/device_session.cpp
++++ b/csrc/sm70/runtime/device_session.cpp
+@@ -625,3 +625,27 @@ OnecatStatus onecat_event_elapsed_us(OnecatEvent start, OnecatEvent end,
+ }
+ 
+ }  // extern "C"
++
++extern "C" OnecatStatus onecat_host_alloc_mapped(size_t bytes, void** host_out, void** dev_out) {
++  if (!host_out || !dev_out) return ONECAT_ERR_INVALID_ARG;
++  *host_out = nullptr;
++  *dev_out = nullptr;
++  if (bytes == 0) return ONECAT_OK;
++  void* h = nullptr;
++  ONECAT_CUDA_CHECK(cudaHostAlloc(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
++  void* d = nullptr;
++  cudaError_t err = cudaHostGetDevicePointer(&d, h, 0);
++  if (err != cudaSuccess) {
++    cudaFreeHost(h);
++    ONECAT_CUDA_CHECK(err);
++  }
++  *host_out = h;
++  *dev_out = d;
++  return ONECAT_OK;
++}
++
++extern "C" OnecatStatus onecat_host_free_mapped(void* host_ptr) {
++  if (!host_ptr) return ONECAT_OK;
++  ONECAT_CUDA_CHECK(cudaFreeHost(host_ptr));
++  return ONECAT_OK;
++}

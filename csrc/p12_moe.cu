@@ -1184,9 +1184,10 @@ __global__ void __launch_bounds__(256, 3) k_p12_moe_w13_act_wmma_h16(
 
   const int n_base = (int)blockIdx.x * 32;
   const int tile_idx = (int)blockIdx.y;
+  const int cnt = __ldg(tile_cnt + tile_idx);
+  if (cnt <= 0) return;
   const int e = __ldg(tile_e + tile_idx);
   const int st = __ldg(tile_st + tile_idx);
-  const int cnt = __ldg(tile_cnt + tile_idx);
 
   const int tid = (int)threadIdx.x;
   const int wid = tid >> 5;
@@ -1467,9 +1468,10 @@ __global__ void __launch_bounds__(256, 3) k_p12_moe_w2_wmma_h16(
 
   const int h_base = (int)blockIdx.x * 64;
   const int tile_idx = (int)blockIdx.y;
+  const int cnt = __ldg(tile_cnt + tile_idx);
+  if (cnt <= 0) return;
   const int e = __ldg(tile_e + tile_idx);
   const int st = __ldg(tile_st + tile_idx);
-  const int cnt = __ldg(tile_cnt + tile_idx);
 
   const int tid = (int)threadIdx.x;
   const int wid = tid >> 5;
