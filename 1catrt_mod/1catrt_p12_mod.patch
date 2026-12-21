@@ -5081,7 +5081,7 @@ index a78c42a..844fbff 100644
  pub mod pack_ops;
  pub mod pack_qwen4;
 diff --git a/crates/onecat-weights/src/loader.rs b/crates/onecat-weights/src/loader.rs
-index 0a1d6f3..662446d 100644
+index 0a1d6f3..7f4e891 100644
 --- a/crates/onecat-weights/src/loader.rs
 +++ b/crates/onecat-weights/src/loader.rs
 @@ -431,11 +431,20 @@ pub fn validate_local_ple_sidecar(
@@ -5107,6 +5107,32 @@ index 0a1d6f3..662446d 100644
      let meta = std::fs::metadata(&local_path).with_context(|| {
          format!(
              "missing local PLE sidecar '{}' in pack directory '{}' (metadata recorded '{}'; refusing external fallback)",
+@@ -677,11 +686,24 @@ fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes:
+         .is_some_and(|v| !v.is_empty())
+         || std::env::var_os("ONECAT_ENGRAM_SERVE").is_some_and(|v| !v.is_empty());
+     let ple_bytes = detect_ple_file_bytes(pack_dir);
++    let cpu_kv_tokens = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++        .unwrap_or(0);
++    // Reserve host RAM for VMM/pinned CPU KV + indexer tables (~16 KiB/token across TP ranks)
++    // when CPU KV overflow is active alongside a host-resident PLE table so `.1cw` page cache
++    // does not evict PLE pages below 100% residency.
++    let cpu_kv_host_bytes = if ple_bytes > 0 && cpu_kv_tokens > 0 {
++        cpu_kv_tokens.saturating_mul(16 * 1024)
++    } else {
++        0
++    };
+     let sidecar_bytes = if engram_ram_active {
+         ple_bytes.max(48 * 1024 * 1024 * 1024)
+     } else {
+         ple_bytes
+-    };
++    }
++    .saturating_add(cpu_kv_host_bytes);
+     if sidecar_bytes == 0 || this_rank_bytes == 0 {
+         return 0;
+     }
 diff --git a/crates/onecat-weights/src/pack_gemma4.rs b/crates/onecat-weights/src/pack_gemma4.rs
 index 65f766c..b83e213 100644
 --- a/crates/onecat-weights/src/pack_gemma4.rs
