@@ -150,7 +150,9 @@ def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max
     tight_vram = est_gib_per_gpu > (min_free_gib * 0.78)
     gpu_memory_util = 0.98 if tight_vram else 0.95
     if tight_vram:
-        if chunk is None:
+        if chunk is not None and chunk > 1024:
+            chunk = 1024
+        elif chunk is None:
             chunk = 512
         if max_conc > 1:
             max_conc = 1

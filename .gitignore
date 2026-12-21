@@ -8,3 +8,4 @@ build/
 dist/
 python/yuzuri_1cat/_libs/
 .vk-venv/
+runs/

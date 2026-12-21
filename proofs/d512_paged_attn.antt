@@ -1,0 +1,129 @@
+-- LLM-Fold12 / 1CatRT SM70 PagedAttention (head_dim = 512) Formal Specification & Proof in AnTT
+-- Proves:
+--   1. 2-chunk (2 x 256) element addressing bounds, injectivity, and surjectivity for head_dim = 512
+--   2. 2-chunk transposed K-block write bounds and injectivity (no chunk-0 / chunk-1 aliasing)
+--   3. Split-K partition disjointness and full coverage over [kv_lo, kv_hi) for any num_splits >= 1
+--   4. 32-token tile padding alignment bounds (cur_b_pad = ((cur_b + 31) / 32) * 32)
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, mul-add-div_right, mul-add-mod_self_right
+from std.Bool use cond
+from std.Path use ap, ◌≡◌
+
+-- ============================================================================
+-- 1. head_dim = 512 Two-Chunk Addressing (chunk in 0..1, lane in 0..31, i in 0..7)
+-- ============================================================================
+
+abbrev pub d512_local_off : ℕ → ℕ → ℕ → ℕ
+d512_local_off chunk lane i = chunk * 256 + lane * 8 + i
+
+abbrev pub d512_elem_off : ℕ → ℕ → ℕ → ℕ → ℕ
+d512_elem_off sh chunk lane i = sh * 512 + d512_local_off chunk lane i
+
+-- Theorem 1: Every (chunk, lane, i) stays strictly inside [sh*512, (sh+1)*512)
+pub d512_elem_in_bounds :
+  (sh chunk lane i : ℕ) →
+  chunk < 2 → lane < 32 → i < 8 →
+  (sh * 512 ≤ d512_elem_off sh chunk lane i) × (d512_elem_off sh chunk lane i < (sh + 1) * 512)
+d512_elem_in_bounds sh chunk lane i hc hl hi = (omega, omega)
+
+-- Theorem 2: 2-chunk addressing is injective (zero aliasing between chunk 0 & 1, lanes, or rows)
+pub d512_elem_injective :
+  (sh1 c1 l1 i1 sh2 c2 l2 i2 : ℕ) →
+  c1 < 2 → l1 < 32 → i1 < 8 →
+  c2 < 2 → l2 < 32 → i2 < 8 →
+  d512_elem_off sh1 c1 l1 i1 ≡ d512_elem_off sh2 c2 l2 i2 →
+  (sh1 ≡ sh2) × (c1 ≡ c2) × (l1 ≡ l2) × (i1 ≡ i2)
+d512_elem_injective sh1 c1 l1 i1 sh2 c2 l2 i2 hc1 hl1 hi1 hc2 hl2 hi2 heq = (omega, omega, omega, omega)
+
+-- Theorem 3: Surjectivity — every d < 512 is uniquely covered by (d/256, (d%256)/8, d%8)
+pub d512_local_surjective :
+  (d : ℕ) → d < 512 →
+  (d / 256 < 2) × ((d % 256) / 8 < 32) × (d % 8 < 8) ×
+  (d512_local_off (d / 256) ((d % 256) / 8) (d % 8) ≡ d)
+d512_local_surjective d hd = (omega, omega, omega, omega)
+
+-- ============================================================================
+-- 2. Two-Chunk Transposed K-Block Write: k_block[(chunk*256 + d) * cur_b_pad + t]
+-- ============================================================================
+
+abbrev pub k_transpose_off : ℕ → ℕ → ℕ → ℕ → ℕ
+k_transpose_off chunk d cur_b_pad t = (chunk * 256 + d) * cur_b_pad + t
+
+-- Theorem 4: Transposed K-block write stays within [0, 512 * cur_b_pad)
+pub k_transpose_in_bounds :
+  (chunk d cur_b_pad t : ℕ) →
+  chunk < 2 → d < 256 → t < cur_b_pad →
+  k_transpose_off chunk d cur_b_pad t < 512 * cur_b_pad
+k_transpose_in_bounds chunk d cur_b_pad t hc hd ht = grind
+
+-- Theorem 5: Transposed K-block write is injective (zero chunk-0 / chunk-1 collisions)
+pub k_transpose_injective :
+  (c1 d1 t1 c2 d2 t2 cur_b_pad : ℕ) →
+  c1 < 2 → d1 < 256 → t1 < cur_b_pad →
+  c2 < 2 → d2 < 256 → t2 < cur_b_pad →
+  k_transpose_off c1 d1 cur_b_pad t1 ≡ k_transpose_off c2 d2 cur_b_pad t2 →
+  (c1 ≡ c2) × (d1 ≡ d2) × (t1 ≡ t2)
+k_transpose_injective c1 d1 t1 c2 d2 t2 cur_b_pad hc1 hd1 ht1 hc2 hd2 ht2 heq =
+  let hpos : 0 < cur_b_pad = omega in
+  let hq = ap (λ x . x / cur_b_pad) heq in
+  let hr = ap (λ x . x % cur_b_pad) heq in
+  let hq1 = mul-add-div_right hpos (c1 * 256 + d1) t1 in
+  let hq2 = mul-add-div_right hpos (c2 * 256 + d2) t2 in
+  let hz1 = div-eq_of_lt ht1 in
+  let hz2 = div-eq_of_lt ht2 in
+  let hm1 = mul-add-mod_self_right (c1 * 256 + d1) cur_b_pad t1 in
+  let hm2 = mul-add-mod_self_right (c2 * 256 + d2) cur_b_pad t2 in
+  let hr1 = mod-eq_of_lt ht1 in
+  let hr2 = mod-eq_of_lt ht2 in
+  grind (hq, hr, hq1, hq2, hz1, hz2, hm1, hm2, hr1, hr2)
+
+-- ============================================================================
+-- 3. Split-K Partition Disjointness & Coverage (arbitrary total_kv, num_splits >= 1)
+-- ============================================================================
+
+abbrev pub splitk_chunk : ℕ → ℕ → ℕ
+splitk_chunk total_kv num_splits = (total_kv + num_splits - 1) / num_splits
+
+abbrev pub splitk_begin : ℕ → ℕ → ℕ → ℕ → ℕ
+splitk_begin kv_lo total_kv num_splits s = kv_lo + s * splitk_chunk total_kv num_splits
+
+abbrev pub nat_min : ℕ → ℕ → ℕ
+nat_min a b = cond (leb a b) a b
+
+abbrev pub splitk_end : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+splitk_end kv_lo kv_hi total_kv num_splits s =
+  nat_min kv_hi (splitk_begin kv_lo total_kv num_splits s + splitk_chunk total_kv num_splits)
+
+-- Theorem 6: Adjacent and non-adjacent splits never overlap (zero double-counting)
+pub splitk_disjoint :
+  (kv_lo kv_hi total_kv num_splits s1 s2 : ℕ) →
+  1 ≤ num_splits → s1 < s2 →
+  splitk_end kv_lo kv_hi total_kv num_splits s1 ≤ splitk_begin kv_lo total_kv num_splits s2
+splitk_disjoint kv_lo kv_hi total_kv num_splits s1 s2 hns hlt = grind
+
+-- Theorem 7: Every position pos in [kv_lo, kv_hi) is covered by some split s < num_splits
+pub splitk_covers_all :
+  (kv_lo kv_hi num_splits pos : ℕ) →
+  1 ≤ num_splits → kv_lo ≤ pos → pos < kv_hi →
+  let total_kv = kv_hi - kv_lo in
+  let c = splitk_chunk total_kv num_splits in
+  let s = (pos - kv_lo) / c in
+  (s < num_splits) ×
+  (splitk_begin kv_lo total_kv num_splits s ≤ pos) ×
+  (pos < splitk_end kv_lo kv_hi total_kv num_splits s)
+splitk_covers_all kv_lo kv_hi num_splits pos hns hlo hhi = grind
+
+-- ============================================================================
+-- 4. 32-Token Tile Padding Alignment (cur_b_pad = ((cur_b + 31) / 32) * 32)
+-- ============================================================================
+
+abbrev pub pad32 : ℕ → ℕ
+pad32 cur_b = ((cur_b + 31) / 32) * 32
+
+-- Theorem 8: pad32 is >= cur_b, multiple of 32, and adds at most 31 padding slots
+pub pad32_spec :
+  (cur_b : ℕ) →
+  (cur_b ≤ pad32 cur_b) × (pad32 cur_b % 32 ≡ 0) × (pad32 cur_b < cur_b + 32)
+pad32_spec cur_b = (omega, omega, omega)
