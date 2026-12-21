@@ -1,0 +1,174 @@
+-- LLM-Fold12 (P12) Bit-Exact Lossless BF16 Encoding Specification & Proof in AnTT
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ============================================================================
+-- 1. BF16 Bit-Field Extraction & Normalization (u < 65536 = 2^16)
+-- ============================================================================
+--   bit 15      : sign     (0 or 1)
+--   bits 14..7  : exponent (0..255)
+--   bits 6..0   : mantissa (0..127)
+
+abbrev pub bf16_sign : ℕ → ℕ
+bf16_sign u = u / 32768
+
+abbrev pub bf16_exp : ℕ → ℕ
+bf16_exp u = (u / 128) % 256
+
+abbrev pub bf16_mant : ℕ → ℕ
+bf16_mant u = u % 128
+
+-- Normalize signed zero (-0.0 = 0x8000 -> +0.0 = 0x0000); all other u < 65536 unchanged.
+abbrev pub normalize_bf16 : ℕ → ℕ
+normalize_bf16 u = cond (eqb (u % 32768) 0) 0 u
+
+-- P12 sm byte encoding: sign in bit 7, 7-bit mantissa in bits 6..0.
+-- Matches Rust/AVX2: (((u >> 8) & 0x80) | (u & 0x7F))
+abbrev pub encode_sm : ℕ → ℕ
+encode_sm u = bf16_sign u * 128 + bf16_mant u
+
+-- P12 non-escape reconstruction from (sm, exp):
+--   bf16 = (sm / 128) * 32768 + exp * 128 + (sm % 128)
+abbrev pub decode_p12_non_esc : ℕ → ℕ → ℕ
+decode_p12_non_esc sm exp = (sm / 128) * 32768 + exp * 128 + (sm % 128)
+
+-- ============================================================================
+-- 2. Core Bit-Exactness Theorems (Non-Escape, Nibble Pack, Escape f32)
+-- ============================================================================
+
+-- Theorem 1: Non-escape P12 roundtrip is bit-exact for EVERY u < 65536.
+pub p12_non_esc_roundtrip : (u : ℕ) → u < 65536 → decode_p12_non_esc (encode_sm u) (bf16_exp u) ≡ u
+p12_non_esc_roundtrip u h = omega
+
+-- Theorem 2: encode_sm always fits in a u8 (< 256).
+pub encode_sm_bound : (u : ℕ) → u < 65536 → encode_sm u < 256
+encode_sm_bound u h = omega
+
+-- Theorem 3: Nibble pair pack/unpack & AVX2 vpmaddubsw(code, 0x1001) exactness.
+abbrev pub pack_ex_pair : ℕ → ℕ → ℕ
+pack_ex_pair c0 c1 = c1 * 16 + c0
+
+abbrev pub unpack_ex_lo : ℕ → ℕ
+unpack_ex_lo b = b % 16
+
+abbrev pub unpack_ex_hi : ℕ → ℕ
+unpack_ex_hi b = b / 16
+
+abbrev pub maddubs_ex_pair : ℕ → ℕ → ℕ
+maddubs_ex_pair c0 c1 = c0 * 1 + c1 * 16
+
+pub ex_pair_lo_exact : (c0 c1 : ℕ) → c0 < 16 → c1 < 16 → unpack_ex_lo (pack_ex_pair c0 c1) ≡ c0
+ex_pair_lo_exact c0 c1 h0 h1 = omega
+
+pub ex_pair_hi_exact : (c0 c1 : ℕ) → c0 < 16 → c1 < 16 → unpack_ex_hi (pack_ex_pair c0 c1) ≡ c1
+ex_pair_hi_exact c0 c1 h0 h1 = omega
+
+pub maddubs_pack_exact : (c0 c1 : ℕ) → c0 < 16 → c1 < 16 → maddubs_ex_pair c0 c1 ≡ pack_ex_pair c0 c1
+maddubs_pack_exact c0 c1 h0 h1 = omega
+
+pub maddubs_no_saturate : (c0 c1 : ℕ) → c0 < 16 → c1 < 16 → maddubs_ex_pair c0 c1 < 256
+maddubs_no_saturate c0 c1 h0 h1 = omega
+
+-- Theorem 4: CSR escape f32 storage ((u as u32) << 16, decoded by >> 16) is exact.
+abbrev pub encode_esc_u32 : ℕ → ℕ
+encode_esc_u32 u = u * 65536
+
+abbrev pub decode_esc_u32 : ℕ → ℕ
+decode_esc_u32 w = w / 65536
+
+pub esc_u32_roundtrip : (u : ℕ) → u < 65536 → decode_esc_u32 (encode_esc_u32 u) ≡ u
+esc_u32_roundtrip u h = omega
+
+-- ============================================================================
+-- 3. AVX2 Pass 1 Branchless Histogram Equivalence
+-- ============================================================================
+-- Scalar checks `if (u & 0x7FFF) != 0 { hist[exp(u)] += 1 }` and reads hist[1..254].
+-- For any u < 65536 with bf16_exp u >= 1, (u % 32768) cannot be 0, so skipping the
+-- zero check in Pass 1 leaves hist[1..254] 100% identical!
+
+pub pass1_branchless_exact : (u : ℕ) → u < 65536 → 1 ≤ bf16_exp u → eqb (u % 32768) 0 ≡ false
+pass1_branchless_exact u hlt hexp = grind
+
+-- ============================================================================
+-- 4. AVX2 Contiguous-Exponent SIMD Fast Path (Wrapping u8 Sub + min_epu8)
+-- ============================================================================
+
+abbrev pub simd_contig_code : ℕ → ℕ → ℕ
+simd_contig_code base exp = cond (ltb exp base) 15 (cond (ltb (exp - base) 15) (exp - base) 15)
+
+-- Models AVX2: _mm256_min_epu8(_mm256_sub_epi8(exp, base), 15)
+abbrev pub u8_wrap_sub : ℕ → ℕ → ℕ
+u8_wrap_sub a b = (a + 256 - b) % 256
+
+abbrev pub avx2_contig_code : ℕ → ℕ → ℕ
+avx2_contig_code base exp = cond (ltb (u8_wrap_sub exp base) 15) (u8_wrap_sub exp base) 15
+
+-- Theorem 5: Contiguous code reconstructs exact exponent when base <= exp < base + 15.
+pub simd_contig_exact : (base exp : ℕ) → base ≤ exp → exp < base + 15 → base + simd_contig_code base exp ≡ exp
+simd_contig_exact base exp hlo hhi = grind
+
+-- Theorem 6: Wrapping u8 subtraction + min_epu8(_, 15) is BIT-EXACTLY EQUAL to
+-- simd_contig_code for ALL exp < 256 whenever base <= 240!
+pub avx2_contig_equiv : (base exp : ℕ) → base ≤ 240 → exp < 256 → avx2_contig_code base exp ≡ simd_contig_code base exp
+avx2_contig_equiv base exp hbase hexp = grind
+
+-- ============================================================================
+-- 5. Full Unified P12 Element Encode/Decode Roundtrip (Zero + In-LUT + Escape)
+-- ============================================================================
+
+abbrev pub p12_code_of : (ℕ → ℕ) → ℕ → ℕ
+p12_code_of exp_to_code u = cond (eqb (u % 32768) 0) 15 (exp_to_code (bf16_exp u))
+
+abbrev pub p12_sm_of : (ℕ → ℕ) → ℕ → ℕ
+p12_sm_of exp_to_code u = cond (ltb (p12_code_of exp_to_code u) 15) (encode_sm u) 0
+
+abbrev pub p12_is_esc : (ℕ → ℕ) → ℕ → Bool
+p12_is_esc exp_to_code u = cond (eqb (u % 32768) 0) false (cond (ltb (exp_to_code (bf16_exp u)) 15) false true)
+
+abbrev pub p12_decode_elem : (ℕ → ℕ) → ℕ → ℕ → Bool → ℕ → ℕ
+p12_decode_elem lut sm code is_esc eval_w =
+  cond (ltb code 15)
+       (decode_p12_non_esc sm (lut code))
+       (cond is_esc (decode_esc_u32 eval_w) 0)
+
+-- Theorem 7: Full element roundtrip for EVERY u < 65536 (handles +/-0.0, in-LUT, and CSR escape!)
+pub p12_full_elem_roundtrip :
+  (u : ℕ) (exp_to_code lut : ℕ → ℕ) →
+  u < 65536 →
+  (exp_to_code (bf16_exp u) < 15 → lut (exp_to_code (bf16_exp u)) ≡ bf16_exp u) →
+  p12_decode_elem lut (p12_sm_of exp_to_code u) (p12_code_of exp_to_code u) (p12_is_esc exp_to_code u) (encode_esc_u32 u)
+    ≡ normalize_bf16 u
+p12_full_elem_roundtrip u exp_to_code lut hlt hlut = grind
+
+-- ============================================================================
+-- 6. Full Row-Level Lossless Roundtrip (Arbitrary-Length BF16 Row)
+-- ============================================================================
+
+pub map_nat : (ℕ → ℕ) → List ℕ → List ℕ
+map_nat f [] = []
+map_nat f (x ∷ xs) = f x ∷ map_nat f xs
+
+abbrev pub p12_roundtrip_one : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+p12_roundtrip_one exp_to_code lut u =
+  p12_decode_elem lut (p12_sm_of exp_to_code u) (p12_code_of exp_to_code u) (p12_is_esc exp_to_code u) (encode_esc_u32 u)
+
+pub data AllBF16 : List ℕ → Type 0 where
+  nil_bf16 : AllBF16 []
+  cons_bf16 : {x : ℕ} {xs : List ℕ} → x < 65536 → AllBF16 xs → AllBF16 (x ∷ xs)
+
+-- Theorem 8: Arbitrary-length BF16 row roundtrip is 100% bit-exact lossless!
+pub p12_row_roundtrip :
+  (exp_to_code lut : ℕ → ℕ) →
+  ((e : ℕ) → e < 256 → exp_to_code e < 15 → lut (exp_to_code e) ≡ e) →
+  (xs : List ℕ) →
+  AllBF16 xs →
+  map_nat (p12_roundtrip_one exp_to_code lut) xs ≡ map_nat normalize_bf16 xs
+unfolding map_nat
+p12_row_roundtrip exp_to_code lut hlut [] nil_bf16 = refl
+p12_row_roundtrip exp_to_code lut hlut (x ∷ xs) (cons_bf16 hx hxs) =
+  let hhead = p12_full_elem_roundtrip x exp_to_code lut hx (hlut (bf16_exp x) omega) in
+  let htail = p12_row_roundtrip exp_to_code lut hlut xs hxs in
+  λ i . hhead i ∷ htail i
