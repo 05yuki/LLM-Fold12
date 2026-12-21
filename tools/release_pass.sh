@@ -368,31 +368,105 @@ for row in "${CONFIGS[@]}"; do
   run_one "$name" "$mdir" "$cpukv" "$tiers" || FAILS=$((FAILS + 1))
 done
 
-# Generate Markdown summary table
-python3 - "$RESULTS" "$SUMMARY" "$PASS" "$PROOF_STATUS" << "PY"
-import csv, sys
+# Generate Markdown summary table + automatic regression audit against README.md
+python3 - "$RESULTS" "$SUMMARY" "$PASS" "$PROOF_STATUS" "$ROOT/README.md" << "PY"
+import csv, os, re, sys
 from collections import OrderedDict
 
-tsv_path, md_path, pass_id, proof_status = sys.argv[1:5]
+tsv_path, md_path, pass_id, proof_status, readme_path = sys.argv[1:6]
 rows = OrderedDict()
 with open(tsv_path) as f:
     for r in csv.DictReader(f, delimiter="\t"):
-        c = rows.setdefault(r["config"], {"boot": r["boot_s"], "kv": r["kv_tokens"], "tiers": {}, "fails": []})
+        c = rows.setdefault(r["config"], {"boot": r["boot_s"], "kv": r["kv_tokens"], "tiers": {}, "raw": {}, "fails": []})
         t = r["tier"]
         st_val = r["status"]
         dec_val = r["decode_tps"]
         if st_val not in ("PASS", "EOS_EARLY"):
             c["fails"].append(f"{t}:{st_val}")
+        pf = float(r["prefill_tps"] or 0)
+        try:
+            dec_f = float(dec_val)
+        except (ValueError, TypeError):
+            dec_f = None
+        c["raw"][t] = (pf, dec_f)
         if t == "short":
             c["tiers"][t] = dec_val
         else:
-            pf = float(r["prefill_tps"] or 0)
             c["tiers"][t] = f"{pf:,.0f} / {dec_val}"
+
+# Parse previous README.md V100 Results table for mechanical cell-by-cell regression audit
+cfg_to_readme = {
+    "nemochonk-gpu": "NemoChonk-Nano-95B-A7B-Preview",
+    "nemochonk-1m": "NemoChonk-Nano-95B-A7B-Preview (1M CPU KV)",
+    "muse-gpu": "Muse-Glimmer-1.5-30B",
+    "muse-1m": "Muse-Glimmer-1.5-30B (1M CPU KV)",
+    "qwen4-gpu": "Qwen4-35B-A3B",
+    "qwen4-1m": "Qwen4-35B-A3B (1M CPU KV)",
+    "qwen38-27b": "Qwen3.8-27B",
+    "qwen35": "Qwen3.5-35B-A3B",
+    "gemma4-31b": "Gemma 4 31B-it",
+    "gemma4-26b": "Gemma 4 26B-A4B-it",
+}
+prev = {}
+if os.path.isfile(readme_path):
+    in_v100 = False
+    for ln in open(readme_path):
+        if "Four Tesla V100" in ln:
+            in_v100 = True
+            continue
+        if in_v100 and ln.startswith("### "):
+            break
+        if in_v100 and ln.startswith("| ") and not ln.startswith("| Model") and not ln.startswith("|---"):
+            cols = [x.strip() for x in ln.strip().strip("|").split("|")]
+            if len(cols) >= 7:
+                prev[cols[0]] = cols[1:]
+
+def parse_pairs(s):
+    return {m.group(2): float(m.group(1).replace(",", "")) for m in re.finditer(r"([\d,.]+)\s*\(([^)]+)\)", s)}
+
+regressions = []
+for name, d in rows.items():
+    rname = cfg_to_readme.get(name)
+    if not rname or rname not in prev:
+        continue
+    pc = prev[rname]
+    # KV pool
+    try:
+        old_kv = float(pc[1].replace(",", "").replace("K", "")) * 1000.0
+        new_kv = float(d["kv"])
+        if old_kv > 0 and (new_kv - old_kv) / old_kv < -0.05:
+            regressions.append(f"{name} KV_pool: {old_kv/1000:.1f}K -> {new_kv/1000:.1f}K ({100*(new_kv-old_kv)/old_kv:+.1f}%)")
+    except Exception:
+        pass
+    # Short decode
+    try:
+        old_dec = float(pc[3])
+        new_dec = d["raw"].get("short", (0.0, None))[1]
+        if new_dec is not None and old_dec > 0 and (new_dec - old_dec) / old_dec < -0.05:
+            regressions.append(f"{name} short_dec: {old_dec:.1f} -> {new_dec:.1f} ({100*(new_dec-old_dec)/old_dec:+.1f}%)")
+    except Exception:
+        pass
+    # Prefill & Long decode per tier
+    old_pf = parse_pairs(pc[4])
+    old_ld = parse_pairs(pc[5])
+    for t, ov in old_pf.items():
+        if t in d["raw"]:
+            nv = d["raw"][t][0]
+            if ov > 0 and (nv - ov) / ov < -0.05:
+                regressions.append(f"{name} PF_{t}: {ov:.0f} -> {nv:.0f} ({100*(nv-ov)/ov:+.1f}%)")
+    for t, ov in old_ld.items():
+        if t in d["raw"] and d["raw"][t][1] is not None:
+            nv = d["raw"][t][1]
+            if ov > 0 and (nv - ov) / ov < -0.05:
+                regressions.append(f"{name} LD_{t}: {ov:.1f} -> {nv:.1f} ({100*(nv-ov)/ov:+.1f}%)")
+
+reg_line = "PASS (0 cells < -5%)" if not regressions else f"WARN ({len(regressions)} cells < -5%)"
 
 lines = [
     f"# LLM-Fold12 Release Pass `{pass_id}`",
     "",
     f"- **Proof Gate (AnTT/Rattle)**: `{proof_status}`",
+    f"- **Regression Audit vs README.md**: `{reg_line}`",
     "",
     "| Config | Boot | KV tokens | Short dec | 4K pf / dec | 16K pf / dec | 64K pf / dec | 128K pf / dec | Status |",
     "|---|---:|---:|---:|---:|---:|---:|---:|---|",
@@ -404,6 +478,11 @@ for name, d in rows.items():
     ts = d["tiers"]
     s0, s4, s16, s64, s128 = ts.get("short", "-"), ts.get("4K", "-"), ts.get("16K", "-"), ts.get("64K", "-"), ts.get("128K", "-")
     lines.append(f"| {name} | {boot}s | {kv} | {s0} | {s4} | {s16} | {s64} | {s128} | {st} |")
+if regressions:
+    lines.append("")
+    lines.append("### Regressions vs README.md (>5% drop)")
+    for item in regressions:
+        lines.append(f"- {item}")
 with open(md_path, "w") as f:
     f.write("\n".join(lines) + "\n")
 print("\n".join(lines))

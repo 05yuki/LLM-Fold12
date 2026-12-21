@@ -97,29 +97,33 @@ def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max
     has_bf16_ple = "BF16" in roles["ple"]
 
     assist_path, assist_kind = detect_assistant(model_dir, assistant_arg)
+    # Derive estimated post-weight free VRAM per GPU (P12-adjusted, vision/PLE-excluded).
+    est_gpu_bytes = 0.0
+    for sf in sorted(model_dir.glob("*.safetensors")):
+        with sf.open("rb") as f:
+            hlen = int.from_bytes(f.read(8), "little")
+            hdr = json.loads(f.read(hlen))
+        for k, meta in hdr.items():
+            if k == "__metadata__" or not isinstance(meta, dict):
+                continue
+            kl = k.lower()
+            if any(skip in kl for skip in ("vision", "visual", "ple_embedding", "ngram_embedding")):
+                continue
+            dt = str(meta.get("dtype", ""))
+            offs = meta.get("data_offsets") or [0, 0]
+            nbytes = max(0, int(offs[1]) - int(offs[0]))
+            scale = 0.75 if dt == "BF16" else 1.0
+            # 1D tensors, norms, routers, and MTP/draft heads are replicated across TP ranks
+            shape = meta.get("shape") or []
+            replicated = (len(shape) <= 1) or any(tok in kl for tok in ("norm", "router", "mtp.", "shared_expert_gate"))
+            est_gpu_bytes += (nbytes * scale) * (max(1, tp) if replicated else 1.0)
+    # Include ~6% P12 LUT/escape/alignment + CUDA context overhead
+    est_per_gpu_gib = (est_gpu_bytes / (1024 ** 3)) / max(1, tp) * 1.06
+    post_w_free = min_free_gib - est_per_gpu_gib
     if chunk is None:
-        # Derive prefill_chunk from estimated post-weight free VRAM per GPU (safetensors headers + nvidia-smi).
-        est_gpu_bytes = 0.0
-        for sf in sorted(model_dir.glob("*.safetensors")):
-            with sf.open("rb") as f:
-                hlen = int.from_bytes(f.read(8), "little")
-                hdr = json.loads(f.read(hlen))
-            for k, meta in hdr.items():
-                if k == "__metadata__" or not isinstance(meta, dict):
-                    continue
-                kl = k.lower()
-                if any(skip in kl for skip in ("vision", "visual", "ple_embedding", "ngram_embedding")):
-                    continue
-                dt = str(meta.get("dtype", ""))
-                offs = meta.get("data_offsets") or [0, 0]
-                nbytes = max(0, int(offs[1]) - int(offs[0]))
-                scale = 0.75 if dt == "BF16" else 1.0
-                est_gpu_bytes += nbytes * scale
-        est_per_gpu_gib = (est_gpu_bytes / (1024 ** 3)) / max(1, tp)
-        post_w_free = min_free_gib - est_per_gpu_gib
-        if post_w_free >= 4.0:
-            chunk = 4096 if is_moe else 8192
-        elif post_w_free >= 1.5:
+        if post_w_free >= 3.5:
+            chunk = 4096
+        elif post_w_free >= 1.8:
             chunk = 2048
         else:
             chunk = 1024
@@ -145,9 +149,9 @@ def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max
          f"{assist_kind} ({Path(assist_path).name})" if assist_path else "no sibling assistant checkpoint"),
     ]
 
-    sf_bytes = sum(f.stat().st_size for f in model_dir.glob("*.safetensors"))
-    est_gib_per_gpu = (sf_bytes / (1024**3)) / max(tp, 1)
-    tight_vram = est_gib_per_gpu > (min_free_gib * 0.78)
+    tight_vram = post_w_free < 3.0
+    if assist_kind == "dflash2" and max_conc > 1:
+        max_conc = 1
     gpu_memory_util = 0.98 if tight_vram else 0.95
     if tight_vram:
         if chunk is not None and chunk > 1024:

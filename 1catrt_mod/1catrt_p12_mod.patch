@@ -2690,102 +2690,171 @@ index a399dd1..54e6ac0 100644
              sess,
              input.num_tokens,
 diff --git a/crates/onecat-models/src/muse_glimmer/layers.rs b/crates/onecat-models/src/muse_glimmer/layers.rs
-index 58a8b20..077e96f 100644
+index 58a8b20..e711bed 100644
 --- a/crates/onecat-models/src/muse_glimmer/layers.rs
 +++ b/crates/onecat-models/src/muse_glimmer/layers.rs
-@@ -133,7 +133,50 @@ pub(super) fn forward_backbone(
+@@ -66,6 +66,42 @@ pub(super) fn forward_backbone(
+     } else {
+         None
+     };
++    let use_stage_pipe = sh.kv_arena.host_mapped && max_q_len > 16 && sh.stage_kv.is_some();
++    let global_layer_ids: Vec<usize> = if use_stage_pipe {
++        sh.layers.iter().enumerate().filter(|(_, ly)| !ly.in_swa_ring).map(|(idx, _)| idx).collect()
++    } else {
++        Vec::new()
++    };
++    let (stage_db, stage_sb) = if use_stage_pipe && !global_layer_ids.is_empty() {
++        let l0 = sh.kv_arena.layer(sh.layers[global_layer_ids[0]].kv_layer);
++        let nblk = ptrs.stage_blocks.max(1).min(sh.kv_arena.total_blocks);
++        let db = nblk * (l0.k_cache.len() / sh.kv_arena.total_blocks);
++        let sb = nblk * l0.k_scales.as_ref().map_or(0, |b| b.len() / sh.kv_arena.total_blocks);
++        (db, sb)
++    } else {
++        (0, 0)
++    };
++    if use_stage_pipe && !global_layer_ids.is_empty() {
++        let pipe = sh.stage_kv.as_ref().unwrap();
++        let dma = pipe.dma_stream.raw();
++        // Ensure prior compute-stream writes to host_kv are visible before DMA H2D
++        onecat_ops::mem::event_record(&pipe.ev_d2h_all, stream)?;
++        onecat_ops::mem::stream_wait_event(dma, &pipe.ev_d2h_all)?;
++        let first_host = sh.kv_arena.layer(sh.layers[global_layer_ids[0]].kv_layer);
++        let st0 = &pipe.bufs[0];
++        onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st0.k_cache), onecat_ops::DevicePtr::from_raw(first_host.k_cache.host_ptr() as *const std::ffi::c_void), stage_db, dma)?;
++        onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st0.v_cache), onecat_ops::DevicePtr::from_raw(first_host.v_cache.host_ptr() as *const std::ffi::c_void), stage_db, dma)?;
++        if stage_sb > 0 {
++            if let (Some(hs), Some(ss)) = (&first_host.k_scales, &st0.k_scales) {
++                onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), stage_sb, dma)?;
++            }
++            if let (Some(hs), Some(ss)) = (&first_host.v_scales, &st0.v_scales) {
++                onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), stage_sb, dma)?;
++            }
++        }
++        onecat_ops::mem::event_record(&pipe.ev_h2d[0], dma)?;
++    }
++    let mut global_cursor: usize = 0;
+     let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
+     if pacer.before_layer(0)? {
+         return Ok(false);
+@@ -133,7 +169,56 @@ pub(super) fn forward_backbone(
          } else {
              (&sh.kv_arena, ptrs.slot_mapping, ptrs.block_table)
          };
 -        let kv = arena.layer(l.kv_layer);
 +        let host_kv = arena.layer(l.kv_layer);
-+        let use_stage = !l.in_swa_ring && arena.host_mapped && max_q_len > 1 && sh.stage_kv.is_some();
-+        let (stage_data_bytes, stage_scale_bytes) = if use_stage {
++        let use_stage = !l.in_swa_ring && use_stage_pipe;
++        let use_stage_sync = !l.in_swa_ring && !use_stage_pipe && arena.host_mapped && max_q_len > 1 && sh.stage_kv.is_some();
++        let (sync_db, sync_sb) = if use_stage_sync {
 +            let nblk = ptrs.stage_blocks.max(1).min(arena.total_blocks);
-+            let db_per = host_kv.k_cache.len() / arena.total_blocks;
-+            let sb_per = host_kv.k_scales.as_ref().map_or(0, |b| b.len() / arena.total_blocks);
-+            let db = nblk * db_per;
-+            let sb = nblk * sb_per;
-+            let st = sh.stage_kv.as_ref().unwrap();
-+            onecat_ops::mem::memcpy_h2d_ptr_async(
-+                onecat_ops::DeviceMutPtr::from_buf(&st.k_cache),
-+                onecat_ops::DevicePtr::from_raw(host_kv.k_cache.host_ptr() as *const std::ffi::c_void),
-+                db,
-+                stream,
-+            )?;
-+            onecat_ops::mem::memcpy_h2d_ptr_async(
-+                onecat_ops::DeviceMutPtr::from_buf(&st.v_cache),
-+                onecat_ops::DevicePtr::from_raw(host_kv.v_cache.host_ptr() as *const std::ffi::c_void),
-+                db,
-+                stream,
-+            )?;
++            let db = nblk * (host_kv.k_cache.len() / arena.total_blocks);
++            let sb = nblk * host_kv.k_scales.as_ref().map_or(0, |b| b.len() / arena.total_blocks);
++            let st0 = &sh.stage_kv.as_ref().unwrap().bufs[0];
++            onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st0.k_cache), onecat_ops::DevicePtr::from_raw(host_kv.k_cache.host_ptr() as *const std::ffi::c_void), db, stream)?;
++            onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st0.v_cache), onecat_ops::DevicePtr::from_raw(host_kv.v_cache.host_ptr() as *const std::ffi::c_void), db, stream)?;
 +            if sb > 0 {
-+                if let (Some(hs), Some(ss)) = (&host_kv.k_scales, &st.k_scales) {
-+                    onecat_ops::mem::memcpy_h2d_ptr_async(
-+                        onecat_ops::DeviceMutPtr::from_buf(ss),
-+                        onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void),
-+                        sb,
-+                        stream,
-+                    )?;
++                if let (Some(hs), Some(ss)) = (&host_kv.k_scales, &st0.k_scales) {
++                    onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), sb, stream)?;
 +                }
-+                if let (Some(hs), Some(ss)) = (&host_kv.v_scales, &st.v_scales) {
-+                    onecat_ops::mem::memcpy_h2d_ptr_async(
-+                        onecat_ops::DeviceMutPtr::from_buf(ss),
-+                        onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void),
-+                        sb,
-+                        stream,
-+                    )?;
++                if let (Some(hs), Some(ss)) = (&host_kv.v_scales, &st0.v_scales) {
++                    onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), sb, stream)?;
 +                }
 +            }
 +            (db, sb)
 +        } else {
 +            (0, 0)
 +        };
-+        let kv = if use_stage { sh.stage_kv.as_ref().unwrap() } else { host_kv };
++        let stage_buf_idx = global_cursor & 1;
++        if use_stage {
++            let pipe = sh.stage_kv.as_ref().unwrap();
++            let dma = pipe.dma_stream.raw();
++            // Wait for this layer H2D (already overlapped with prior SWA/MLP layers)
++            onecat_ops::mem::stream_wait_event(stream, &pipe.ev_h2d[stage_buf_idx])?;
++            // Prefetch next global layer into alternate buffer on DMA stream
++            if global_cursor + 1 < global_layer_ids.len() {
++                let next_buf = stage_buf_idx ^ 1;
++                if global_cursor >= 1 {
++                    onecat_ops::mem::stream_wait_event(dma, &pipe.ev_attn_done[next_buf])?;
++                }
++                let next_host = sh.kv_arena.layer(sh.layers[global_layer_ids[global_cursor + 1]].kv_layer);
++                let st_next = &pipe.bufs[next_buf];
++                onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st_next.k_cache), onecat_ops::DevicePtr::from_raw(next_host.k_cache.host_ptr() as *const std::ffi::c_void), stage_db, dma)?;
++                onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(&st_next.v_cache), onecat_ops::DevicePtr::from_raw(next_host.v_cache.host_ptr() as *const std::ffi::c_void), stage_db, dma)?;
++                if stage_sb > 0 {
++                    if let (Some(hs), Some(ss)) = (&next_host.k_scales, &st_next.k_scales) {
++                        onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), stage_sb, dma)?;
++                    }
++                    if let (Some(hs), Some(ss)) = (&next_host.v_scales, &st_next.v_scales) {
++                        onecat_ops::mem::memcpy_h2d_ptr_async(onecat_ops::DeviceMutPtr::from_buf(ss), onecat_ops::DevicePtr::from_raw(hs.host_ptr() as *const std::ffi::c_void), stage_sb, dma)?;
++                    }
++                }
++                onecat_ops::mem::event_record(&pipe.ev_h2d[next_buf], dma)?;
++            }
++        }
++        let kv = if use_stage { &sh.stage_kv.as_ref().unwrap().bufs[stage_buf_idx] } else if use_stage_sync { &sh.stage_kv.as_ref().unwrap().bufs[0] } else { host_kv };
          ops_attention::qk_norm_rope_kv_write(
              &OnecatQkNormRopeKvDesc {
                  q: sc.d_q.as_mut_ptr(),
-@@ -161,6 +204,39 @@ pub(super) fn forward_backbone(
+@@ -161,6 +246,35 @@ pub(super) fn forward_backbone(
              },
              stream,
          )?;
 +        if use_stage {
-+            let st = sh.stage_kv.as_ref().unwrap();
-+            onecat_ops::mem::memcpy_d2h_ptr_async(
-+                onecat_ops::DeviceMutPtr::from_raw(host_kv.k_cache.host_ptr()),
-+                onecat_ops::DevicePtr::from_buf(&st.k_cache),
-+                stage_data_bytes,
-+                stream,
-+            )?;
-+            onecat_ops::mem::memcpy_d2h_ptr_async(
-+                onecat_ops::DeviceMutPtr::from_raw(host_kv.v_cache.host_ptr()),
-+                onecat_ops::DevicePtr::from_buf(&st.v_cache),
-+                stage_data_bytes,
-+                stream,
-+            )?;
-+            if stage_scale_bytes > 0 {
++            let pipe = sh.stage_kv.as_ref().unwrap();
++            let dma = pipe.dma_stream.raw();
++            let st = &pipe.bufs[stage_buf_idx];
++            onecat_ops::mem::event_record(&pipe.ev_kv_wr[stage_buf_idx], stream)?;
++            onecat_ops::mem::stream_wait_event(dma, &pipe.ev_kv_wr[stage_buf_idx])?;
++            onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(host_kv.k_cache.host_ptr()), onecat_ops::DevicePtr::from_buf(&st.k_cache), stage_db, dma)?;
++            onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(host_kv.v_cache.host_ptr()), onecat_ops::DevicePtr::from_buf(&st.v_cache), stage_db, dma)?;
++            if stage_sb > 0 {
 +                if let (Some(hs), Some(ss)) = (&host_kv.k_scales, &st.k_scales) {
-+                    onecat_ops::mem::memcpy_d2h_ptr_async(
-+                        onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()),
-+                        onecat_ops::DevicePtr::from_buf(ss),
-+                        stage_scale_bytes,
-+                        stream,
-+                    )?;
++                    onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()), onecat_ops::DevicePtr::from_buf(ss), stage_sb, dma)?;
 +                }
 +                if let (Some(hs), Some(ss)) = (&host_kv.v_scales, &st.v_scales) {
-+                    onecat_ops::mem::memcpy_d2h_ptr_async(
-+                        onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()),
-+                        onecat_ops::DevicePtr::from_buf(ss),
-+                        stage_scale_bytes,
-+                        stream,
-+                    )?;
++                    onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()), onecat_ops::DevicePtr::from_buf(ss), stage_sb, dma)?;
++                }
++            }
++        } else if use_stage_sync {
++            let st0 = &sh.stage_kv.as_ref().unwrap().bufs[0];
++            onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(host_kv.k_cache.host_ptr()), onecat_ops::DevicePtr::from_buf(&st0.k_cache), sync_db, stream)?;
++            onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(host_kv.v_cache.host_ptr()), onecat_ops::DevicePtr::from_buf(&st0.v_cache), sync_db, stream)?;
++            if sync_sb > 0 {
++                if let (Some(hs), Some(ss)) = (&host_kv.k_scales, &st0.k_scales) {
++                    onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()), onecat_ops::DevicePtr::from_buf(ss), sync_sb, stream)?;
++                }
++                if let (Some(hs), Some(ss)) = (&host_kv.v_scales, &st0.v_scales) {
++                    onecat_ops::mem::memcpy_d2h_ptr_async(onecat_ops::DeviceMutPtr::from_raw(hs.host_ptr()), onecat_ops::DevicePtr::from_buf(ss), sync_sb, stream)?;
 +                }
 +            }
 +        }
  
          // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
          let pa_desc = OnecatPagedAttnDesc {
-@@ -320,6 +396,22 @@ fn project_qkvg(
+@@ -195,6 +309,11 @@ pub(super) fn forward_backbone(
+             DevicePtr::from_buf(&sc.d_gate),
+             stream,
+         )?;
++        if use_stage {
++            let pipe = sh.stage_kv.as_ref().unwrap();
++            onecat_ops::mem::event_record(&pipe.ev_attn_done[stage_buf_idx], stream)?;
++            global_cursor += 1;
++        }
+ 
+         // 2d. `o_proj` (DirectPush when eligible) -> post-attn norm (1e-8) -> res add -> pre-FFN norm.
+         let did_attn_dp = forward_row_parallel_dp(
+@@ -297,6 +416,11 @@ pub(super) fn forward_backbone(
+         }
+         pacer.after_layer(i, stream)?;
+     }
++    if use_stage_pipe && !global_layer_ids.is_empty() {
++        let pipe = sh.stage_kv.as_ref().unwrap();
++        onecat_ops::mem::event_record(&pipe.ev_d2h_all, pipe.dma_stream.raw())?;
++        onecat_ops::mem::stream_wait_event(stream, &pipe.ev_d2h_all)?;
++    }
+     Ok(!pacer.check_before_head(num_layers))
+ }
+ 
+@@ -320,6 +444,22 @@ fn project_qkvg(
      } else {
          DevicePtr::null()
      };
@@ -2808,7 +2877,7 @@ index 58a8b20..077e96f 100644
      if num_tokens <= 512 {
          let ws = [&l.qkvg_proj];
          let outs = [
-@@ -458,6 +550,18 @@ fn forward_row_parallel_dp(
+@@ -458,6 +598,18 @@ fn forward_row_parallel_dp(
          && num_tokens <= 256
          && (num_tokens as i64) * (hidden_size as i64) <= mb.max_elems
      {
@@ -2828,7 +2897,7 @@ index 58a8b20..077e96f 100644
          let outs = [(out_fp16, hidden_size)];
          let (ran_dp, _) = try_forward_dense_linear_ex(
 diff --git a/crates/onecat-models/src/muse_glimmer/mod.rs b/crates/onecat-models/src/muse_glimmer/mod.rs
-index c79a594..2325b3c 100644
+index c79a594..8f2d0f7 100644
 --- a/crates/onecat-models/src/muse_glimmer/mod.rs
 +++ b/crates/onecat-models/src/muse_glimmer/mod.rs
 @@ -30,7 +30,7 @@ use crate::blocks::dflash2::{
@@ -3042,7 +3111,7 @@ index c79a594..2325b3c 100644
          ops_mem::stream_sync(stream)?;
          let use_direct_push =
              plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
-@@ -438,6 +505,20 @@ impl MuseGlimmerRank {
+@@ -438,6 +505,29 @@ impl MuseGlimmerRank {
              cos_sin_cache,
              d_ones_h,
              d_ones_d,
@@ -3052,18 +3121,27 @@ index c79a594..2325b3c 100644
 +                let scale_b = l0.k_scales.as_ref().map_or(0, |b| b.len());
 +                if rank == 0 {
 +                    info!(
-+                        stage_mib = (data_b * 2 + scale_b * 2) / (1024 * 1024),
-+                        "Muse allocated 1-layer GPU KV staging buffer for prefill H2D/D2H"
++                        stage_mib = (data_b * 2 + scale_b * 2) * 2 / (1024 * 1024),
++                        "Muse allocated 2-layer double-buffer GPU KV staging + DMA stream for 2-stream PCIe overlap"
 +                    );
 +                }
-+                Some(KvLayerStorage::alloc(sess, data_b, scale_b, stream)?)
++                let b0 = KvLayerStorage::alloc(sess, data_b, scale_b, stream)?;
++                let b1 = KvLayerStorage::alloc(sess, data_b, scale_b, stream)?;
++                Some(types::StageKvPipeline {
++                    bufs: [b0, b1],
++                    dma_stream: onecat_ops::Stream::new(sess, false)?,
++                    ev_h2d: [onecat_ops::Event::new(sess, false)?, onecat_ops::Event::new(sess, false)?],
++                    ev_kv_wr: [onecat_ops::Event::new(sess, false)?, onecat_ops::Event::new(sess, false)?],
++                    ev_attn_done: [onecat_ops::Event::new(sess, false)?, onecat_ops::Event::new(sess, false)?],
++                    ev_d2h_all: onecat_ops::Event::new(sess, false)?,
++                })
 +            } else {
 +                None
 +            },
              kv_arena,
              graph_max_kv_len,
              use_direct_push,
-@@ -447,6 +528,7 @@ impl MuseGlimmerRank {
+@@ -447,6 +537,7 @@ impl MuseGlimmerRank {
              scratch,
              accel: plan.accel.clone(),
              step_io,
@@ -3071,7 +3149,7 @@ index c79a594..2325b3c 100644
              lm_head,
              lm_head_scaled_in_weight,
              dflash2,
-@@ -549,6 +631,7 @@ impl MuseGlimmerRank {
+@@ -549,6 +640,7 @@ impl MuseGlimmerRank {
              query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
              swa_slot_mapping: self.swa_slot_mapping_ptr(),
              swa_block_table: self.swa_block_table_ptr(),
@@ -3079,7 +3157,7 @@ index c79a594..2325b3c 100644
          };
          let completed = forward_backbone(
              sess,
-@@ -609,7 +692,7 @@ fn budget_shared_kv_blocks(
+@@ -609,7 +701,7 @@ fn budget_shared_kv_blocks(
      let (df_per_blk, df_scratch) = match df_meta {
          Some(dm) => (
              dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
@@ -3088,7 +3166,7 @@ index c79a594..2325b3c 100644
          ),
          None => (0, 0),
      };
-@@ -617,24 +700,35 @@ fn budget_shared_kv_blocks(
+@@ -617,24 +709,35 @@ fn budget_shared_kv_blocks(
      let free_now = device_query(sess.device_id())
          .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
      let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
@@ -3135,7 +3213,7 @@ index c79a594..2325b3c 100644
      // The planner counts blocks of every layer; with the SWA ring a block holds the global
      // layers only, so its block count is not a limit here (as for Inkling-2).
      let blocks = if swa_fixed_bytes > 0 {
-@@ -642,7 +736,13 @@ fn budget_shared_kv_blocks(
+@@ -642,7 +745,13 @@ fn budget_shared_kv_blocks(
      } else {
          (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
      };
@@ -3168,7 +3246,7 @@ index 2af022c..b3a98ca 100644
      }
  
 diff --git a/crates/onecat-models/src/muse_glimmer/types.rs b/crates/onecat-models/src/muse_glimmer/types.rs
-index 3483ea0..b2e03b1 100644
+index 3483ea0..c8f2d9b 100644
 --- a/crates/onecat-models/src/muse_glimmer/types.rs
 +++ b/crates/onecat-models/src/muse_glimmer/types.rs
 @@ -8,7 +8,7 @@ use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
@@ -3180,15 +3258,33 @@ index 3483ea0..b2e03b1 100644
  
  /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
  /// descending) for a given decode batch bucket:
-@@ -78,6 +78,7 @@ pub(super) struct MuseGlimmerShared {
+@@ -59,6 +59,17 @@ pub(super) struct MuseGlimmerLayerWeights {
+ }
+ 
+ /// Immutable rank-owned weights, RoPE table, constant unit vectors, and paged KV arena.
++pub(super) struct StageKvPipeline {
++    pub(super) bufs: [KvLayerStorage; 2],
++    pub(super) dma_stream: onecat_ops::Stream,
++    pub(super) ev_h2d: [onecat_ops::Event; 2],
++    pub(super) ev_kv_wr: [onecat_ops::Event; 2],
++    pub(super) ev_attn_done: [onecat_ops::Event; 2],
++    pub(super) ev_d2h_all: onecat_ops::Event,
++}
++unsafe impl Send for StageKvPipeline {}
++unsafe impl Sync for StageKvPipeline {}
++
+ pub(super) struct MuseGlimmerShared {
+     pub(super) _arena: WeightArena,
+     pub(super) rank: usize,
+@@ -78,6 +89,7 @@ pub(super) struct MuseGlimmerShared {
      pub(super) d_ones_h: DeviceBuffer,
      pub(super) d_ones_d: DeviceBuffer,
      pub(super) kv_arena: PagedKvArena,
-+    pub(super) stage_kv: Option<KvLayerStorage>,
++    pub(super) stage_kv: Option<StageKvPipeline>,
      pub(super) graph_max_kv_len: i32,
      pub(super) use_direct_push: bool,
  }
-@@ -95,6 +96,7 @@ pub(super) struct StepPtrs {
+@@ -95,6 +107,7 @@ pub(super) struct StepPtrs {
      /// sliding layers when the ring is on; null otherwise.
      pub(super) swa_slot_mapping: DevicePtr,
      pub(super) swa_block_table: DevicePtr,
@@ -7331,6 +7427,138 @@ index 593e3bc..28f2dc2 100644
 +}
 +
  }  // namespace onecat::paged_attn_detail
+diff --git a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
+index cbffd7c..1bd79ba 100644
+--- a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
++++ b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
+@@ -830,6 +830,116 @@ struct TileBLoader<wload::Fp16Tag> : TileBRowMajor16Loader<false> {};
+ template <>
+ struct TileBLoader<wload::Bf16Tag> : TileBRowMajor16Loader<true> {};
+ 
++struct P12Tag {};
++
++// Row-major P12 lossless 12-bit BF16 loader (sm in codes, ex in scales, exp_lut in zeros).
++// Loads 128 rows x 64 halves via 4 passes x 8 rows/warp (4 lanes/row = 8 elems/lane -> STS.128).
++template <>
++struct TileBLoader<P12Tag> {
++  const uint2* sm_base;
++  const uint32_t* ex_base;
++  uint32_t lut0, lut1, lut2, lut3;
++  int32_t k_u2;
++  int32_t kh;
++  int32_t row0_smem;
++  int32_t off_even;
++  int32_t off_odd;
++  bool active;
++  uint2 sm0, sm1, sm2, sm3;
++  uint32_t ex0, ex1, ex2, ex3;
++
++  __device__ __forceinline__ void init(const ResolvedWeightTile& wt_info,
++                                       int32_t wt, int32_t kh_arg, int32_t lane,
++                                       int32_t k, int32_t k64_begin,
++                                       int32_t /*block_n*/,
++                                       int32_t /*block_k*/,
++                                       int32_t /*zp_mode*/) {
++    active = wt_info.valid;
++    kh = kh_arg;
++    const int32_t r_in_8 = lane >> 2;  // 0..7
++    const int32_t c8 = lane & 3;       // 0..3
++    row0_smem = wt * 32 + r_in_8;
++    const int32_t sw0 = swiz32(row0_smem);
++    off_even = (c8 ^ sw0) * 8;
++    off_odd = (c8 ^ (sw0 ^ 2)) * 8;
++    k_u2 = k >> 3;
++    if (active) {
++      const int32_t row0 = wt_info.local_row0 + r_in_8;
++      const size_t off = static_cast<size_t>(row0) * k_u2 + k64_begin * 8 + kh * 4 + c8;
++      sm_base = reinterpret_cast<const uint2*>(wt_info.codes) + off;
++      ex_base = reinterpret_cast<const uint32_t*>(wt_info.scales) + off;
++      const uint4 lv = __ldg(reinterpret_cast<const uint4*>(wt_info.zeros));
++      lut0 = lv.x; lut1 = lv.y; lut2 = lv.z; lut3 = lv.w;
++    } else {
++      sm_base = nullptr;
++      ex_base = nullptr;
++      lut0 = lut1 = lut2 = lut3 = 0u;
++    }
++    sm0 = sm1 = sm2 = sm3 = make_uint2(0u, 0u);
++    ex0 = ex1 = ex2 = ex3 = 0u;
++  }
++
++  __device__ __forceinline__ void prefetch(int32_t ks, int32_t /*k64_abs*/,
++                                           int32_t /*kh*/, int32_t /*bk*/) {
++    if (active) {
++      const uint2* ps = sm_base + static_cast<size_t>(ks) * 8u;
++      const uint32_t* pe = ex_base + static_cast<size_t>(ks) * 8u;
++      sm0 = __ldg(ps);
++      sm1 = __ldg(ps + static_cast<size_t>(k_u2) * 8u);
++      sm2 = __ldg(ps + static_cast<size_t>(k_u2) * 16u);
++      sm3 = __ldg(ps + static_cast<size_t>(k_u2) * 24u);
++      ex0 = __ldg(pe);
++      ex1 = __ldg(pe + static_cast<size_t>(k_u2) * 8u);
++      ex2 = __ldg(pe + static_cast<size_t>(k_u2) * 16u);
++      ex3 = __ldg(pe + static_cast<size_t>(k_u2) * 24u);
++    }
++  }
++
++  __device__ __forceinline__ uint4 decode8(uint2 sm2_v, uint32_t ex_v) const {
++    auto dec4 = [&](uint32_t sm4, uint32_t c4, half2& h01, half2& h23) {
++      const uint32_t sel = c4 & 0x7777u;
++      const uint32_t e_lo = __byte_perm(lut0, lut1, sel);
++      const uint32_t e_hi = __byte_perm(lut2, lut3, sel);
++      const uint32_t m = __byte_perm(0u, 0xFFFFFFFFu, (c4 >> 1) & 0x4444u);
++      const uint32_t exp4 = (e_lo & ~m) | (e_hi & m);
++      const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
++      const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
++      const uint32_t bf01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 7) | (sm01 & 0x007F007Fu);
++      const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
++      const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
++      const uint32_t bf23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 7) | (sm23 & 0x007F007Fu);
++      h01 = __floats2half2_rn(__uint_as_float(bf01 << 16), __uint_as_float(bf01 & 0xFFFF0000u));
++      h23 = __floats2half2_rn(__uint_as_float(bf23 << 16), __uint_as_float(bf23 & 0xFFFF0000u));
++    };
++    half2 h0, h1, h2, h3;
++    dec4(sm2_v.x, ex_v & 0xFFFFu, h0, h1);
++    dec4(sm2_v.y, ex_v >> 16, h2, h3);
++    return make_uint4(pack_h2_u32(h0), pack_h2_u32(h1), pack_h2_u32(h2), pack_h2_u32(h3));
++  }
++
++  __device__ __forceinline__ void store_smem(half (&sB)[2][128][32],
++                                             int32_t /*k64_abs*/,
++                                             int32_t /*tid*/,
++                                             int32_t /*bk*/) const {
++    if (active) {
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 0][off_even]) = decode8(sm0, ex0);
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 8][off_odd]) = decode8(sm1, ex1);
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 16][off_even]) = decode8(sm2, ex2);
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 24][off_odd]) = decode8(sm3, ex3);
++    } else {
++      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 0][off_even]) = z;
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 8][off_odd]) = z;
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 16][off_even]) = z;
++      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 24][off_odd]) = z;
++    }
++  }
++
++  static __device__ __forceinline__ float epilogue_scale(float global_scale) {
++    return global_scale;
++  }
++};
++
+ // ============================================================================
+ // Unified SMEM-Staged Volta HMMA884 Kernel (v2: BN = 128, BK = 64, 2x2 warps)
+ //   - BM in {64, 80}: 256/320 threads, 24/26 KiB SMEM -> 2 CTAs/SM!
+@@ -852,6 +962,10 @@ template <>
+ struct TiledBm80Support<W8a16QpnTag> {
+   static constexpr bool value = false;
+ };
++template <>
++struct TiledBm80Support<P12Tag> {
++  static constexpr bool value = false;
++};
+ 
+ template <typename QuantTag>
+ struct TiledBm80MinBlocks {
 diff --git a/csrc/sm70/kernels/norm_quant/hc_mix.cu b/csrc/sm70/kernels/norm_quant/hc_mix.cu
 index 29bebf3..65a999e 100644
 --- a/csrc/sm70/kernels/norm_quant/hc_mix.cu
