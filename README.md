@@ -2,7 +2,7 @@
 
 # LLM-Fold12
 
-LLM-Fold12 packs BF16 weights as vLLM or 1Cat-vLLM loads a Hugging Face `safetensors` checkpoint.
+LLM-Fold12 packs BF16 weights on the fly as [1CatRT](https://github.com/1CatAI/1CatRT) or vLLM loads a Hugging Face `safetensors` checkpoint.
 On a 16 GB RTX 5070 Ti, Qwen3.5-9B uses 13.51 GiB for weights that occupy 18.00 GiB in BF16.
 
 The packed data uses 12 bits per weight plus lookup and escape tables.
@@ -13,61 +13,37 @@ Packing preserves finite BF16 weight values and normalizes signed zero. [KV cach
 
 ## Results
 
-Decode rates are short-prompt medians in tokens/s after the first token.
+Throughput is in tokens/s. Decode rates are short-prompt throughput after the first token.
 Packed sizes cover weights only. Pool sizes count tokens and may exceed the configured context limit.
 
-### One RTX 5070 Ti (16 GB)
+### Four Tesla V100-SXM2 GPUs (16 GB each) — 1CatRT
+
+Apply [`1catrt_mod/apply.sh`](1catrt_mod/apply.sh) to [1CatRT](https://github.com/1CatAI/1CatRT) and launch with `BACKEND=1catrt MODEL=/path/to/model ./serve.sh` (auto-planned via [`tools/plan_1catrt.py`](tools/plan_1catrt.py), zero manual overrides; set `CPU_KV_TOKENS=1048576` for 1M host-mapped CPU KV overflow).
+All seven models below run 100% lossless BF16 -> p12 (native SM70 dense + MoE WMMA prefill, host-mapped PLE, SWA Ring KV + Q-only MTP4 on Gemma 4, and text-only vision skip).
+
+| Model | Packed (GiB/GPU) | KV pool | Speculative | Decode | Prefill | Long decode |
+|---|---:|---:|---|---:|---|---|
+| Qwen4-35B-A3B | 13.44 | 40.8K | MTP4 | 219.6–245.7 | 8,623 (4K) / 9,040 (16K) | — |
+| Qwen4-35B-A3B (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 224.0–263.3 | — | 81.4 (64K) / 61.7 (128K) |
+| Qwen3.5-35B-A3B | 12.93 | 286.9K | MTP | 432.8 | 8,479 (4K) / 7,689 (16K) | — |
+| Qwen3.8-27B | 10.67 | 312.6K | MTP4 | 150.0 | 3,805 (16K) / 3,190 (64K) | 137.6 (64K) |
+| Muse-Glimmer-1.5-30B | 10.88 | 143.6K | DFlash2-7 | 107.8 | 3,751 (4K) / 3,638 (16K) / 2,955 (64K) | 113.1 (64K) |
+| Muse-Glimmer-1.5-30B (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 79.2 (16K) | 2,508 (128K) | 66.6 (64K) / 75.8 (128K) |
+| Gemma 4 31B-it | 11.00 | 214.2K | Q-only MTP4 | 110.7–114.5 | — | — |
+| Gemma 4 26B-A4B-it | 9.68 | 873.9K | Q-only MTP4 | 231.6 | — | — |
+| NemoChonk-Nano-95B-A7B-Preview | 13.82 | 166.1K | MTP3 | 118.6–170.9 | — | — |
+| NemoChonk-Nano-95B-A7B-Preview (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 128.9–141.4 | 6,363 (16K) / 7,429 (64K) / 12,070 (128K) / 10,992 (256K) | 199.7 (16K) / 183.3 (64K) / 172.5 (128K) / 189.5 (256K) |
+
+### One RTX 5070 Ti (16 GB) — vLLM
 
 Upstream vLLM 0.34.0 ran in eager mode with BF16 activations.
 FA denotes FlashAttention. The last row uses Triton attention with packed KV.
 
-| Model | BF16 (GiB) | Packed (GiB) | KV pool | Decode |
-|---|---:|---:|---:|---:|
-| Qwen3.5-9B | 18.00 | 13.51 | 28.7K | 45.92 |
-| Gemma 4 E4B (FA) | 14.92 | 12.59 | 37.7K | 20.46 |
-| Gemma 4 E4B (p12-KV) | 14.92 | 12.59 | 44.0K | 22.44 |
-
-### Four Tesla V100-SXM2 GPUs (16 GB each)
-
-[1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM) `f3a1e1f5` ran with FP16 activations.
-MTP is the number of speculative tokens requested per step.
-
-| Model | Packed (GiB/GPU) | Total KV pool | MTP | Decode |
-|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B (48K) | 12.87 | 56.9K | 3 | 246.2 |
-| Qwen4-35B-A3B (512K) | 12.92 | 573.5K | 3 | 253.3 |
-| Qwen4-35B-A3B (1M) | 12.99 | 1,127K | 3 | 234.2 |
-| Qwen3.5-35B-A3B | 12.11 | 237.8K | Off | 165.3 |
-| Gemma 4 26B-A4B-it | 9.38 | 493.6K | Off | 165.7 |
-| Gemma 4 31B-it | 11.32 | 95.2K | Off | 50.5 |
-| Gemma 4 31B-it (MTP3) | 11.54 | 86.6K | 3 | 109.0 |
-| Qwen3.8-27B | 9.77 | 271.5K | 3 | 131.6 |
-| Muse-Glimmer-1.5-30B (1CatRT, DFlash2-7) | 10.88 | 156.0K | DFlash2-7 | 101.5 |
-
-Qwen4 stores 28.7 GiB of per-layer embeddings (PLE) in host RAM.
-The 512K and 1M configurations use another 8.5 and 18.2 GiB of host RAM for KV overflow, respectively.
-At 1M, these two allocations total 46.9 GiB before other runtime costs.
-The configured limit was 1,048,576 tokens. The longest reported prompt in that configuration was 211.2K tokens.
-
-Muse-Glimmer-1.5-30B ran on [1CatRT](https://github.com/1CatAI/1CatRT) with native SM70 HMMA884 p12 (fused NVLink DirectPush and QKVG 4-way split), 2.51 GiB zero-copy host-mapped embeddings shared across all 4 GPUs, int8 KV (, 40 MiB free/GPU after CUDA graph capture), and passed the 4-way batch 96-token exact determinism check.
-
-#### 1CatRT MOD (`1catrt_mod/`, native SM70 p12 dense + MoE + PLE + SWA Ring KV + Q-only MTP4 + 1M CPU KV)
-
-Apply [`1catrt_mod/apply.sh`](1catrt_mod/apply.sh) to [1CatRT](https://github.com/1CatAI/1CatRT) and launch with `BACKEND=1catrt MODEL=/path/to/model ./serve.sh` (auto-planned via [`tools/plan_1catrt.py`](tools/plan_1catrt.py), zero manual overrides; set `CPU_KV_TOKENS=524288` or `1048576` for host-mapped CPU KV overflow on Qwen4 and Muse-Glimmer (1-layer GPU staging on prefill)).
-All six models below run 100% lossless BF16 -> p12 (dense, routed MoE via zero-sync SM70 WMMA prefill, RAM-mapped PLE with zero lossy FP8 conversion, SWA Ring KV + sibling `-assistant` Q-only MTP4 on Gemma 4, and text-only vision skip):
-
-| Model | Packed (GiB/GPU) | KV pool | Speculative | Decode (tok/s) |
-|---|---:|---:|---|---:|
-| Qwen4-35B-A3B | 13.44 | 40.8K | MTP4 | 219.6–245.7 (`10.23 ms/rnd`) |
-| Qwen4-35B-A3B (`CPU_KV_TOKENS=1048576`) | 13.44 | 1,048.6K (VMM GPU+host) | MTP4 | 224.0–263.3 (`10.12 ms/rnd`) / 81.4 (64K) / 61.7 (128K) |
-| Qwen3.5-35B-A3B | 12.93 | 286.9K | MTP | 432.8 (peak 435.6) |
-| Qwen3.8-27B | 10.67 | 312.6K | MTP4 | 150.0 |
-| Muse-Glimmer-1.5-30B | 10.88 | 143.6K | DFlash2-7 | 107.8 (64K: 113.1, peak 117.1) |
-| Muse-Glimmer-1.5-30B (`CPU_KV_TOKENS=1048576`) | 10.88 | 1,048.6K (host+GPU stage) | DFlash2-7 | 79.2 (16K) / 66.6 (64K) / 75.8 (128K, prefill 2.5K/s) |
-| Gemma 4 31B-it (SWA Ring KV) | 11.00 | 214.2K | Q-only MTP4 | 110.7–114.5 (code) / 136.6 (repeat) |
-| Gemma 4 26B-A4B-it (SWA Ring KV) | 9.68 | 873.9K | Q-only MTP4 | 231.6 (`avg_accept=3.19`) |
-| NemoChonk-Nano-95B-A7B-Preview (Mistral 5) | 13.82 | 166.1K | MTP3 | 118.6–170.9 (`14.36 ms/rnd`) |
-| NemoChonk-Nano-95B-A7B-Preview (`CPU_KV_TOKENS=1048576`) | 13.82 | 1,048.6K (384K GPU VMM + 1M GPU idx) | MTP3 | 128.9–141.4 (short) / 199.7 (16K) / 183.3 (64K, 7.4K p/s) / 172.5 (128K) / 189.5 (256K, 24s TTFT) |
+| Model | BF16 (GiB) | Packed (GiB) | KV pool | Decode | Prefill (12K) |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.5-9B | 18.00 | 13.51 | 28.7K | 45.92 | 3,954 |
+| Gemma 4 E4B (FA) | 14.92 | 12.59 | 37.7K | 20.46 | 5,445 |
+| Gemma 4 E4B (p12-KV) | 14.92 | 12.59 | 44.0K | 22.44 | 3,662 |
 
 See [long prompts, baselines and kernel timings](docs/benchmarks.md) for the individual measurements.
 
