@@ -66,6 +66,8 @@ All six models below run 100% lossless BF16 -> p12 (dense, routed MoE via zero-s
 | Muse-Glimmer-1.5-30B (`CPU_KV_TOKENS=1048576`) | 10.88 | 1,048.6K (host+GPU stage) | DFlash2-7 | 79.2 (16K) / 66.6 (64K) / 75.8 (128K, prefill 2.5K/s) |
 | Gemma 4 31B-it (SWA Ring KV) | 11.00 | 214.2K | Q-only MTP4 | 110.7–114.5 (code) / 136.6 (repeat) |
 | Gemma 4 26B-A4B-it (SWA Ring KV) | 9.68 | 873.9K | Q-only MTP4 | 231.6 (`avg_accept=3.19`) |
+| NemoChonk-Nano-95B-A7B-Preview (Mistral 5) | 13.82 | 166.1K | MTP3 | 118.6–170.9 (`14.36 ms/rnd`) |
+| NemoChonk-Nano-95B-A7B-Preview (`CPU_KV_TOKENS=1048576`) | 13.82 | 1,048.6K (384K GPU VMM + 1M GPU idx) | MTP3 | 128.9–141.4 (short) / 199.7 (16K) / 183.3 (64K, 7.4K p/s) / 172.5 (128K) / 189.5 (256K, 24s TTFT) |
 
 See [long prompts, baselines and kernel timings](docs/benchmarks.md) for the individual measurements.
 

@@ -2327,6 +2327,342 @@ index 2dcd691..e09cd41 100644
              Self::Fp16 { weight, n, k } => ops_linear::gemm_fp16(
                  sess,
                  &OnecatGemmFp16Desc {
+diff --git a/crates/onecat-models/src/mistral5/buffers.rs b/crates/onecat-models/src/mistral5/buffers.rs
+index e1e07e4..aa7c95c 100644
+--- a/crates/onecat-models/src/mistral5/buffers.rs
++++ b/crates/onecat-models/src/mistral5/buffers.rs
+@@ -29,7 +29,7 @@ use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
+ pub(super) const MIB: usize = 1024 * 1024;
+ const GIB: usize = 1024 * 1024 * 1024;
+ const GIB_U64: u64 = 1024 * 1024 * 1024;
+-const KV_SAFETY_MARGIN_BYTES: usize = 512 * MIB;
++const KV_SAFETY_MARGIN_BYTES: usize = 128 * MIB;
+ pub(super) const IDX_SCORE_BUF_BASE_ROWS: usize = 64;
+ pub(super) const IDX_SCORE_CHUNK_ROWS: usize = 256;
+ 
+@@ -353,6 +353,7 @@ fn alloc_dsa_kv_layer(
+     sess: &Session,
+     l: &DsaKvBlockLayout,
+     is_mtp: bool,
++    gpu_vmm_prefix_bytes: usize,
+     stream: OnecatStream,
+ ) -> Result<Mistral5DsaKvLayer> {
+     let (kv_b, sc_b) = if is_mtp {
+@@ -360,19 +361,30 @@ fn alloc_dsa_kv_layer(
+     } else {
+         (l.blk.kv_bytes_per_block, l.blk.kv_scale_bytes_per_block)
+     };
+-    let z = |b: usize| sess.alloc_zeroed(l.phys_blocks * b, stream);
++    let z_gpu = |b: usize| -> Result<DeviceBuffer> { Ok(sess.alloc_zeroed(l.phys_blocks * b, stream)?) };
++    let z_kv = |b: usize| -> Result<DeviceBuffer> {
++        let nbytes = l.phys_blocks * b;
++        if gpu_vmm_prefix_bytes > 0 {
++            Ok(DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, nbytes, gpu_vmm_prefix_bytes)?)
++        } else {
++            Ok(sess.alloc_zeroed(nbytes, stream)?)
++        }
++    };
++    // Keep scales + entire Lightning Indexer (idx_k_cache_i8 + idx_k_scales_fp32) 100% in GPU HBM2
++    // so the O(N) DSA indexer never touches PCIe even at 1M context, while k_cache/v_cache
++    // use VMM hybrid GPU prefix + host overflow (only topk=2048 sparse tokens read per step).
+     let (k_scales, v_scales) = if sc_b > 0 {
+-        (Some(z(sc_b)?), Some(z(sc_b)?))
++        (Some(z_gpu(sc_b)?), Some(z_gpu(sc_b)?))
+     } else {
+         (None, None)
+     };
+     Ok(Mistral5DsaKvLayer {
+-        k_cache: z(kv_b)?,
+-        v_cache: z(kv_b)?,
++        k_cache: z_kv(kv_b)?,
++        v_cache: z_kv(kv_b)?,
+         k_scales,
+         v_scales,
+-        idx_k_cache_i8: z(l.blk.idx_k_bytes_per_block)?,
+-        idx_k_scales_fp32: z(l.blk.idx_s_bytes_per_block)?,
++        idx_k_cache_i8: z_gpu(l.blk.idx_k_bytes_per_block)?,
++        idx_k_scales_fp32: z_gpu(l.blk.idx_s_bytes_per_block)?,
+     })
+ }
+ 
+@@ -529,9 +541,18 @@ pub(super) fn alloc_mistral5_runtime(
+     };
+     let max_logit_rows = max_batch.saturating_mul(mtp_steps + 1).max(max_batch);
+     let max_step_tokens = plan.prefill_chunk.max(max_logit_rows).max(512);
++    let cpu_kv_tokens = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .unwrap_or(0);
+     let block_size = plan.block_size.max(1);
+-    let graph_max_kv_len = plan.max_context.max(block_size) as i32;
+-    let max_bt = plan.max_context.div_ceil(block_size) + 1;
++    let effective_kv_ctx = if cpu_kv_tokens > 0 {
++        cpu_kv_tokens.max(plan.max_context)
++    } else {
++        plan.max_context
++    };
++    let graph_max_kv_len = effective_kv_ctx.max(block_size) as i32;
++    let max_bt = effective_kv_ctx.div_ceil(block_size) + 1;
+     let idx_stride = compute_idx_score_stride(graph_max_kv_len as usize, dcp_size);
+     let lk = (model_cfg.linear_num_key_heads / tp_size).max(1);
+     let lv = (model_cfg.linear_num_value_heads / tp_size).max(1);
+@@ -682,25 +703,59 @@ pub(super) fn alloc_mistral5_runtime(
+     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
+ 
+     let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
+-    let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
+-        free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
+-        safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
+-            + step_io_res
+-            + mtp_res
+-            + warmup_res
+-            + prefill_lane_res
+-            + vision_res,
+-        kv_codec_kind: plan.kv_codec,
+-        num_dsa_layers,
+-        has_mtp,
+-        block_size,
+-        local_kv_heads: lkv,
+-        head_dim,
+-        dsa_head_dim: dsa_hd,
+-        dcp_size,
+-        max_context: plan.max_context,
+-        plan_kv_capacity_tokens: plan.vram.kv_capacity_tokens,
+-    })?;
++    let kv_layout = if cpu_kv_tokens > 0 {
++        let kv_codec_eff = resolve_dsa_kv_codec(plan.kv_codec);
++        let blk = dsa_kv_per_block_bytes(
++            kv_codec_eff,
++            num_dsa_layers,
++            has_mtp,
++            block_size,
++            lkv,
++            head_dim,
++            dsa_hd,
++        );
++        let usable_vb = effective_kv_ctx.div_ceil(block_size).next_multiple_of(dcp_size.max(1));
++        let phys_usable = usable_vb / dcp_size.max(1);
++        if rank == 0 {
++            info!(
++                cpu_kv_tokens = usable_vb * block_size,
++                usable_vb,
++                phys_blocks = phys_usable + 1,
++                dcp_size,
++                "Mistral5 CUDA VMM hybrid GPU+Host KV enabled (2 MiB/buf GPU HBM2 prefix + pinned host overflow)"
++            );
++        }
++        DsaKvBlockLayout {
++            kv_codec: kv_codec_eff,
++            block_size,
++            dcp_size,
++            blk,
++            usable_virtual_blocks: usable_vb,
++            phys_blocks: phys_usable + 1,
++            virtual_dummy_block: usable_vb as i32,
++            phys_dummy_block: phys_usable as i32,
++        }
++    } else {
++        compute_dsa_kv_block_layout(DsaKvLayoutArgs {
++            free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
++            safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
++                + step_io_res
++                + mtp_res
++                + warmup_res
++                + prefill_lane_res
++                + vision_res,
++            kv_codec_kind: plan.kv_codec,
++            num_dsa_layers,
++            has_mtp,
++            block_size,
++            local_kv_heads: lkv,
++            head_dim,
++            dsa_head_dim: dsa_hd,
++            dcp_size,
++            max_context: plan.max_context,
++            plan_kv_capacity_tokens: plan.vram.kv_capacity_tokens,
++        })?
++    };
+     if rank == 0 && kv_layout.usable_virtual_blocks.saturating_mul(block_size) < plan.max_context {
+         warn!(
+             kv_tokens = kv_layout.usable_virtual_blocks * block_size,
+@@ -738,12 +793,40 @@ pub(super) fn alloc_mistral5_runtime(
+         kv_scale_bytes_per_block: kv_layout.blk.kv_scale_bytes_per_block,
+         idx_k_bytes_per_block: kv_layout.blk.idx_k_bytes_per_block,
+         idx_s_bytes_per_block: kv_layout.blk.idx_s_bytes_per_block,
+-        layers: (0..num_dsa_layers)
+-            .map(|_| alloc_dsa_kv_layer(sess, &kv_layout, false, stream))
+-            .collect::<Result<Vec<_>>>()?,
++        layers: {
++            let vmm_prefix_b = if cpu_kv_tokens > 0 {
++                let free_now = device_query(sess.device_id())?.free_vram_bytes as usize;
++                let total_layers = num_dsa_layers + usize::from(has_mtp);
++                let idx_and_sc = total_layers
++                    * kv_layout.phys_blocks
++                    * (kv_layout.blk.idx_k_bytes_per_block + kv_layout.blk.idx_s_bytes_per_block)
++                    + num_dsa_layers * kv_layout.phys_blocks * 2 * kv_layout.blk.kv_scale_bytes_per_block;
++                // Leave 128 MiB headroom for step_io, mtp, and 32 MiB CUDA graph growth;
++                // put all remaining VRAM into DSA k_cache/v_cache VMM prefixes (~256K+ tokens in HBM2!).
++                let mtp_kv_vmm = if has_mtp { 8 * MIB } else { 0 };
++                let reserve = 128 * MIB + step_io_res + mtp_res + mtp_kv_vmm;
++                let avail_for_kv = free_now.saturating_sub(idx_and_sc + reserve);
++                let per_buf = avail_for_kv / (num_dsa_layers * 2).max(1);
++                let aligned = (per_buf / (2 * MIB)).max(1) * (2 * MIB);
++                if rank == 0 {
++                    info!(
++                        free_now_mb = free_now / MIB,
++                        idx_and_sc_mb = idx_and_sc / MIB,
++                        vmm_prefix_mb_per_buf = aligned / MIB,
++                        "Mistral5 1M VMM hybrid: 100% GPU Lightning Indexer + auto-sized GPU KV prefix"
++                    );
++                }
++                aligned
++            } else {
++                0
++            };
++            (0..num_dsa_layers)
++                .map(|_| alloc_dsa_kv_layer(sess, &kv_layout, false, vmm_prefix_b, stream))
++                .collect::<Result<Vec<_>>>()?
++        },
+     };
+     let mtp_kv_layer = has_mtp
+-        .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, stream))
++        .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, if cpu_kv_tokens > 0 { 4 * MIB } else { 0 }, stream))
+         .transpose()?;
+     let mtp_dims = [
+         hidden,
+diff --git a/crates/onecat-models/src/mistral5/layers.rs b/crates/onecat-models/src/mistral5/layers.rs
+index 3173980..84f00a0 100644
+--- a/crates/onecat-models/src/mistral5/layers.rs
++++ b/crates/onecat-models/src/mistral5/layers.rs
+@@ -506,7 +506,7 @@ impl Mistral5ExecView<'_> {
+             gemm_fp16(
+                 sess,
+                 norm1,
+-                DevicePtr::from_buf(&gdp.wqkv_gate),
++                gdp.wqkv_gate.device_ptr(),
+                 DeviceMutPtr::from_buf(&sc.d_qkv_gate),
+                 num_tokens,
+                 fused_stride,
+diff --git a/crates/onecat-models/src/mistral5/m8_pack.rs b/crates/onecat-models/src/mistral5/m8_pack.rs
+index a3c5302..dfda2e4 100644
+--- a/crates/onecat-models/src/mistral5/m8_pack.rs
++++ b/crates/onecat-models/src/mistral5/m8_pack.rs
+@@ -730,7 +730,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
+         match &mut b.mixer {
+             Mistral5MixerWeights::Gdp(g) => {
+                 let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
+-                let wptr = DevicePtr::from_buf(&g.wqkv_gate);
++                let wptr = g.wqkv_gate.device_ptr();
+                 g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
+                 g.o_proj_m8 = pack_m8_linear(sess, &g.o_proj, stream)?;
+                 for p in [&g.wqkv_gate_m8, &g.o_proj_m8] {
+diff --git a/crates/onecat-models/src/mistral5/types.rs b/crates/onecat-models/src/mistral5/types.rs
+index b9bdafa..b96aeb1 100644
+--- a/crates/onecat-models/src/mistral5/types.rs
++++ b/crates/onecat-models/src/mistral5/types.rs
+@@ -94,10 +94,35 @@ pub(super) struct WideResLogits {
+     pub(super) retention: DevicePtr,
+ }
+ 
++
++/// Zero-copy borrowed `.1cw` arena slice or owned GPU buffer (eliminates duplicate VRAM on pre-fused tensors).
++pub(super) enum ArenaOrOwnedBuf {
++    Borrowed { ptr: DevicePtr, len: usize },
++    Owned(DeviceBuffer),
++}
++
++impl ArenaOrOwnedBuf {
++    #[inline]
++    pub(super) fn device_ptr(&self) -> DevicePtr {
++        match self {
++            Self::Borrowed { ptr, .. } => *ptr,
++            Self::Owned(b) => DevicePtr::from_buf(b),
++        }
++    }
++
++    #[inline]
++    pub(super) fn len(&self) -> usize {
++        match self {
++            Self::Borrowed { len, .. } => *len,
++            Self::Owned(b) => b.len(),
++        }
++    }
++}
++
+ /// GPU-resident weights for one Gated DeltaProduct (GDP) linear-attention mixer.
+ pub(super) struct Mistral5GdpWeights {
+     /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
+-    pub(super) wqkv_gate: DeviceBuffer,
++    pub(super) wqkv_gate: ArenaOrOwnedBuf,
+     /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 32` decode/verify.
+     pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
+     /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.
+diff --git a/crates/onecat-models/src/mistral5/weights.rs b/crates/onecat-models/src/mistral5/weights.rs
+index 325926c..0940a4f 100644
+--- a/crates/onecat-models/src/mistral5/weights.rs
++++ b/crates/onecat-models/src/mistral5/weights.rs
+@@ -21,7 +21,7 @@ use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
+ use super::m8_pack::pack_mistral5_static_m8;
+ use super::types::{
+     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,
+-    Mistral5DsaWeights, Mistral5FfnWeights, Mistral5GdpWeights, Mistral5LatentMoEWeights,
++    Mistral5DsaWeights, Mistral5FfnWeights, ArenaOrOwnedBuf, Mistral5GdpWeights, Mistral5LatentMoEWeights,
+     Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WideResLogits,
+ };
+ 
+@@ -289,21 +289,28 @@ fn load_gdp_weights(
+     stream: OnecatStream,
+ ) -> Result<Mistral5GdpWeights> {
+     let ap = format!("{mp}.attention");
+-    let wqkv_gate = gpu_concat_fp16_rows_padded(
+-        sess,
+-        arena,
+-        &[
+-            format!("{ap}.wq.weight"),
+-            format!("{ap}.wk.weight"),
+-            format!("{ap}.wv.weight"),
+-            format!("{ap}.wo_gate.weight"),
+-            format!("{ap}.w_decay.weight"),
+-            format!("{ap}.w_beta.weight"),
+-        ],
+-        32,
+-        "GDP wqkv_gate_db",
+-        stream,
+-    )?;
++    let wqkv_gate = if let Some((meta, ptr)) = arena.get_opt(&format!("{ap}.wqkv_gate.weight")) {
++        ArenaOrOwnedBuf::Borrowed {
++            ptr: DevicePtr::from_raw(ptr),
++            len: meta.nbytes as usize,
++        }
++    } else {
++        ArenaOrOwnedBuf::Owned(gpu_concat_fp16_rows_padded(
++            sess,
++            arena,
++            &[
++                format!("{ap}.wq.weight"),
++                format!("{ap}.wk.weight"),
++                format!("{ap}.wv.weight"),
++                format!("{ap}.wo_gate.weight"),
++                format!("{ap}.w_decay.weight"),
++                format!("{ap}.w_beta.weight"),
++            ],
++            32,
++            "GDP wqkv_gate_db",
++            stream,
++        )?)
++    };
+     let (conv1d_weight, conv1d_bias) = load_gdp_conv1d(sess, arena, &ap, stream)?;
+     Ok(Mistral5GdpWeights {
+         wqkv_gate,
+@@ -575,7 +582,7 @@ fn load_mtp_weights(
+ ) -> Result<Option<Mistral5MtpWeights>> {
+     let enabled = plan.mtp_steps > 0 && plan.accel.spec.policy != SpecAccelPolicy::DFlash2Parallel;
+     if !enabled
+-        || !arena.has("mtp.eh_proj.weight")
++        || (!arena.has("mtp.eh_proj.weight") && !arena.has("mtp.eh_proj.p12_sm"))
+         || !arena.has("mtp.layers.0.attention.wq.weight")
+     {
+         return Ok(None);
 diff --git a/crates/onecat-models/src/muse_glimmer/dflash2.rs b/crates/onecat-models/src/muse_glimmer/dflash2.rs
 index a399dd1..54e6ac0 100644
 --- a/crates/onecat-models/src/muse_glimmer/dflash2.rs
@@ -5473,6 +5809,272 @@ index 9741524..e405344 100644
      }
      Ok(())
  }
+diff --git a/crates/onecat-weights/src/pack_mistral5.rs b/crates/onecat-weights/src/pack_mistral5.rs
+index eef22cb..20f93aa 100644
+--- a/crates/onecat-weights/src/pack_mistral5.rs
++++ b/crates/onecat-weights/src/pack_mistral5.rs
+@@ -198,7 +198,14 @@ pub fn pack_mistral5_to_onecw(
+         || mtp_layers > 0;
+     let pack_embedded_mtp = !opts.skip_embedded_mtp && has_embedded_mtp;
+ 
+-    let vision_plan = detect_mistral5_vision(&store);
++    let skip_vision = std::env::var("LLM_FOLD12_SKIP_VISION").ok().as_deref() == Some("1")
++        || std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
++        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1");
++    let mut vision_plan = detect_mistral5_vision(&store);
++    if skip_vision && vision_plan.has_vision() {
++        info!(vision_layers = vision_plan.num_layers, "skipping Mistral 5 vision encoder (text-only P12 mode)");
++        vision_plan.num_layers = 0;
++    }
+     let skipped_vision = if vision_plan.has_vision() {
+         0
+     } else {
+@@ -231,7 +238,9 @@ pub fn pack_mistral5_to_onecw(
+         ],
+         "tok_embeddings.weight",
+     )?;
+-    let shard_embed = opts.shard_embed_tokens && tp > 1;
++    let p12_on = std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
++        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1");
++    let shard_embed = (opts.shard_embed_tokens || p12_on) && tp > 1;
+     let bad_emb = store
+         .meta(&embed_key)
+         .and_then(|m| m.shape.first().copied())
+diff --git a/crates/onecat-weights/src/pack_mistral5_layers.rs b/crates/onecat-weights/src/pack_mistral5_layers.rs
+index 252f8e4..c39b3a9 100644
+--- a/crates/onecat-weights/src/pack_mistral5_layers.rs
++++ b/crates/onecat-weights/src/pack_mistral5_layers.rs
+@@ -187,11 +187,101 @@ fn read_linear_as_fp16(
+     Ok((f16, wm.shape.clone()))
+ }
+ 
++
++fn p12_mistral5_enabled() -> bool {
++    std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
++        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1")
++}
++
++fn is_p12_mistral5_dst(dst_prefix: &str) -> bool {
++    dst_prefix.ends_with(".wo")
++        || dst_prefix.ends_with(".wq_b")
++        || dst_prefix.ends_with(".routed_expert_down_proj")
++        || dst_prefix.ends_with(".routed_expert_up_proj")
++        || dst_prefix.ends_with(".shared_experts.w1")
++        || dst_prefix.ends_with(".shared_experts.w2")
++        || dst_prefix.ends_with(".eh_proj")
++        || dst_prefix.ends_with(".w1")
++        || dst_prefix.ends_with(".w2")
++        || dst_prefix == "lm_head"
++}
++
++fn p12_i32_to_bytes(v: &[i32]) -> Vec<u8> {
++    let mut b = Vec::with_capacity(v.len() * 4);
++    for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
++    b
++}
++
++fn p12_f32_to_bytes(v: &[f32]) -> Vec<u8> {
++    let mut b = Vec::with_capacity(v.len() * 4);
++    for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
++    b
++}
++
+ pub(crate) fn prepare_rep_linear_fp16(
+     store: &RawSafetensorsStore,
+     src_prefix: &str,
+     dst_prefix: &str,
+ ) -> Result<Vec<PreparedRepEntry>> {
++    let wk = format!("{src_prefix}.weight");
++    if p12_mistral5_enabled() && is_p12_mistral5_dst(dst_prefix)
++        && let Some(wm) = store.meta(&wk)
++        && wm.dtype == RawStDtype::Bf16
++        && wm.shape.len() == 2
++        && wm.shape[1] % 16 == 0
++    {
++        let raw = store.read_tensor(&wk)?;
++        let (rows, cols) = (wm.shape[0], wm.shape[1]);
++        let packed = crate::p12_pack::pack_bf16_to_p12(&raw, rows, cols)?;
++        let mut out = vec![
++            PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_sm"),
++                bytes: packed.sm,
++                dtype: "uint8",
++                layout: "row_major",
++                shape: vec![rows as i64, cols as i64],
++            },
++            PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_ex"),
++                bytes: packed.ex,
++                dtype: "uint8",
++                layout: "row_major",
++                shape: vec![rows as i64, (cols / 2) as i64],
++            },
++            PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_lut"),
++                bytes: packed.exp_lut.to_vec(),
++                dtype: "uint8",
++                layout: "row_major",
++                shape: vec![16],
++            },
++        ];
++        if !packed.ecol.is_empty() {
++            let ne = packed.ecol.len() as i64;
++            out.push(PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_rowptr"),
++                bytes: p12_i32_to_bytes(&packed.rowptr),
++                dtype: "int32",
++                layout: "row_major",
++                shape: vec![(rows + 1) as i64],
++            });
++            out.push(PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_ecol"),
++                bytes: p12_i32_to_bytes(&packed.ecol),
++                dtype: "int32",
++                layout: "row_major",
++                shape: vec![ne],
++            });
++            out.push(PreparedRepEntry {
++                name: format!("{dst_prefix}.p12_eval"),
++                bytes: p12_f32_to_bytes(&packed.eval),
++                dtype: "fp32",
++                layout: "row_major",
++                shape: vec![ne],
++            });
++        }
++        return Ok(out);
++    }
+     let (f16, shape) = read_linear_as_fp16(store, src_prefix, packer_threads())?;
+     let mut out = vec![PreparedRepEntry {
+         name: format!("{dst_prefix}.weight"),
+@@ -240,6 +330,52 @@ pub(crate) fn prepare_sharded_linear_fp16(
+     tp: usize,
+     max_threads: usize,
+ ) -> Result<Vec<PreparedShardedEntry>> {
++    let wk = format!("{src_prefix}.weight");
++    if p12_mistral5_enabled() && is_p12_mistral5_dst(dst_prefix)
++        && let Some(wm) = store.meta(&wk)
++        && wm.dtype == RawStDtype::Bf16
++        && wm.shape.len() == 2
++        && wm.shape[axis].is_multiple_of(tp)
++    {
++        let local_cols = if axis == 1 { wm.shape[1] / tp } else { wm.shape[1] };
++        let local_rows = if axis == 0 { wm.shape[0] / tp } else { wm.shape[0] };
++        if local_cols % 16 == 0 {
++            let raw = store.read_tensor(&wk)?;
++            let (per_rank_bf16, _) = shard_2d(&raw, &wm.shape, 2, axis, tp)?;
++            let mut sm_r = Vec::with_capacity(tp);
++            let mut ex_r = Vec::with_capacity(tp);
++            let mut lut_r = Vec::with_capacity(tp);
++            let mut rp_r = Vec::with_capacity(tp);
++            let mut ec_r = Vec::with_capacity(tp);
++            let mut ev_r = Vec::with_capacity(tp);
++            let mut any_esc = false;
++            for rank_buf in &per_rank_bf16 {
++                let packed = crate::p12_pack::pack_bf16_to_p12(rank_buf, local_rows, local_cols)?;
++                if !packed.ecol.is_empty() { any_esc = true; }
++                sm_r.push(packed.sm);
++                ex_r.push(packed.ex);
++                lut_r.push(packed.exp_lut.to_vec());
++                rp_r.push(packed.rowptr);
++                ec_r.push(packed.ecol);
++                ev_r.push(packed.eval);
++            }
++            let mut out = vec![
++                sharded(format!("{dst_prefix}.p12_sm"), "uint8", vec![local_rows as i64, local_cols as i64], sm_r),
++                sharded(format!("{dst_prefix}.p12_ex"), "uint8", vec![local_rows as i64, (local_cols / 2) as i64], ex_r),
++                sharded(format!("{dst_prefix}.p12_lut"), "uint8", vec![16], lut_r),
++            ];
++            if any_esc {
++                let max_e = ec_r.iter().map(|v| v.len()).max().unwrap_or(0).max(1);
++                let rp_b: Vec<Vec<u8>> = rp_r.iter().map(|v| p12_i32_to_bytes(v)).collect();
++                let ec_b: Vec<Vec<u8>> = ec_r.into_iter().map(|mut v| { v.resize(max_e, 0); p12_i32_to_bytes(&v) }).collect();
++                let ev_b: Vec<Vec<u8>> = ev_r.into_iter().map(|mut v| { v.resize(max_e, 0.0); p12_f32_to_bytes(&v) }).collect();
++                out.push(sharded(format!("{dst_prefix}.p12_rowptr"), "int32", vec![(local_rows + 1) as i64], rp_b));
++                out.push(sharded(format!("{dst_prefix}.p12_ecol"), "int32", vec![max_e as i64], ec_b));
++                out.push(sharded(format!("{dst_prefix}.p12_eval"), "fp32", vec![max_e as i64], ev_b));
++            }
++            return Ok(out);
++        }
++    }
+     let (f16, sh) = read_linear_as_fp16(store, src_prefix, max_threads)?;
+     if sh.len() != 2 || !sh[axis].is_multiple_of(tp) {
+         bail!("'{src_prefix}.weight' shape {sh:?} invalid for axis={axis} tp={tp}");
+@@ -524,22 +660,59 @@ fn prepare_gdp_entries(
+     let b_g = (spec.linear_num_value_heads, r, 1);
+     let (sa, da) = (format!("{src_lp}.attention"), format!("{dst_lp}.attention"));
+     let mut out = Vec::with_capacity(20);
+-    let projs = [("wq", 0), ("wo_gate", 0), ("w_decay", 0), ("wo", 1)];
+-    ctx.push_projs(&mut out, &sa, &da, &projs, false)?;
+-    for (name, g, is_conv) in [
+-        ("wk", k_g, false),
+-        ("wv", v_g, false),
+-        ("w_beta", b_g, false),
+-        ("k_conv1d", k_g, true),
+-        ("v_conv1d", v_g, true),
+-    ] {
+-        ctx.push_hh(
+-            &mut out,
+-            &format!("{sa}.{name}"),
+-            &format!("{da}.{name}"),
+-            g,
+-            is_conv,
+-        )?;
++    if p12_mistral5_enabled() {
++        // Pre-concatenate [wq, wk, wv, wo_gate, w_decay, w_beta] padded to 32 rows per rank
++        // so runtime borrows zero-copy from the .1cw arena (~0.9 GiB/GPU VRAM saved!).
++        let mut parts: Vec<PreparedShardedEntry> = Vec::with_capacity(6);
++        for &(p, ax) in &[("wq", 0usize)] {
++            parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
++        }
++        ctx.push_hh(&mut parts, &format!("{sa}.wk"), &format!("{da}.wk"), k_g, false)?;
++        ctx.push_hh(&mut parts, &format!("{sa}.wv"), &format!("{da}.wv"), v_g, false)?;
++        for &(p, ax) in &[("wo_gate", 0usize), ("w_decay", 0usize)] {
++            parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
++        }
++        ctx.push_hh(&mut parts, &format!("{sa}.w_beta"), &format!("{da}.w_beta"), b_g, false)?;
++        let cols = parts[0].shape[1];
++        let total_rows: i64 = parts.iter().map(|e| e.shape[0]).sum();
++        let padded_rows = ((total_rows + 31) / 32) * 32;
++        let pad_bytes = ((padded_rows - total_rows) * cols * 2) as usize;
++        let mut per_rank: Vec<Vec<u8>> = (0..ctx.tp)
++            .map(|_| Vec::with_capacity((padded_rows * cols * 2) as usize))
++            .collect();
++        for e in parts {
++            for (rk, bytes) in e.per_rank.into_iter().enumerate() {
++                per_rank[rk].extend_from_slice(&bytes);
++            }
++        }
++        if pad_bytes > 0 {
++            for buf in &mut per_rank {
++                buf.resize(buf.len() + pad_bytes, 0u8);
++            }
++        }
++        out.push(sharded(format!("{da}.wqkv_gate.weight"), "fp16", vec![padded_rows, cols], per_rank));
++        ctx.push_projs(&mut out, &sa, &da, &[("wo", 1)], false)?;
++        for (name, g) in [("k_conv1d", k_g), ("v_conv1d", v_g)] {
++            ctx.push_hh(&mut out, &format!("{sa}.{name}"), &format!("{da}.{name}"), g, true)?;
++        }
++    } else {
++        let projs = [("wq", 0), ("wo_gate", 0), ("w_decay", 0), ("wo", 1)];
++        ctx.push_projs(&mut out, &sa, &da, &projs, false)?;
++        for (name, g, is_conv) in [
++            ("wk", k_g, false),
++            ("wv", v_g, false),
++            ("w_beta", b_g, false),
++            ("k_conv1d", k_g, true),
++            ("v_conv1d", v_g, true),
++        ] {
++            ctx.push_hh(
++                &mut out,
++                &format!("{sa}.{name}"),
++                &format!("{da}.{name}"),
++                g,
++                is_conv,
++            )?;
++        }
+     }
+     let req_v = [
+         ("q_conv1d", "q_conv1d.weight", true),
 diff --git a/crates/onecat-weights/src/pack_muse_glimmer.rs b/crates/onecat-weights/src/pack_muse_glimmer.rs
 index c85b6d3..985fe9f 100644
 --- a/crates/onecat-weights/src/pack_muse_glimmer.rs

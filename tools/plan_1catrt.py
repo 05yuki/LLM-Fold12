@@ -34,6 +34,8 @@ def inspect_safetensors_dtypes(model_dir: Path) -> dict[str, set[str]]:
     """Sample tensor dtypes grouped by structural role from safetensors headers (metadata-only, fast)."""
     roles: dict[str, set[str]] = {"dense": set(), "moe": set(), "ple": set(), "embed": set()}
     idx_path = model_dir / "model.safetensors.index.json"
+    if not idx_path.exists():
+        idx_path = model_dir / "consolidated.safetensors.index.json"
     if idx_path.exists():
         idx = json.loads(idx_path.read_text())
         files = sorted(set(idx["weight_map"].values()))
@@ -76,7 +78,10 @@ def detect_assistant(model_dir: Path, explicit: str | None) -> tuple[str | None,
 
 
 def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max_conc: int, chunk: int | None) -> dict:
-    cfg = json.loads((model_dir / "config.json").read_text())
+    cfg_file = model_dir / "config.json"
+    if not cfg_file.exists() and (model_dir / "params.json").exists():
+        cfg_file = model_dir / "params.json"
+    cfg = json.loads(cfg_file.read_text())
     tc = cfg.get("text_config", cfg)
     gpus = query_gpus()
     cc = gpus[0][2] if gpus else 70
@@ -140,8 +145,19 @@ def plan(model_dir: Path, tp: int, assistant_arg: str | None, kv_codec: str, max
          f"{assist_kind} ({Path(assist_path).name})" if assist_path else "no sibling assistant checkpoint"),
     ]
 
+    sf_bytes = sum(f.stat().st_size for f in model_dir.glob("*.safetensors"))
+    est_gib_per_gpu = (sf_bytes / (1024**3)) / max(tp, 1)
+    tight_vram = est_gib_per_gpu > (min_free_gib * 0.78)
+    gpu_memory_util = 0.98 if tight_vram else 0.95
+    if tight_vram:
+        if chunk is None:
+            chunk = 512
+        if max_conc > 1:
+            max_conc = 1
+
     return {
         "model": str(model_dir),
+        "gpu_memory_util": gpu_memory_util,
         "pack_dir": str(pack_dir),
         "tp": tp,
         "cc": cc,
