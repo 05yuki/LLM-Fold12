@@ -3231,7 +3231,7 @@ index 43d2057..92a51a6 100644
      let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
          resolve_linear_lm_head(
 diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
-index 82fffb0..195402f 100644
+index 82fffb0..652c8a9 100644
 --- a/crates/onecat-models/src/qwen4_moe/buffers.rs
 +++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
 @@ -322,15 +322,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
@@ -3328,7 +3328,7 @@ index 82fffb0..195402f 100644
      if rank == 0 {
          info!(
              kv_codec = plan.kv_codec.as_str(),
-@@ -625,18 +654,44 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -625,18 +654,72 @@ pub(super) fn alloc_kv_and_gdn_caches(
          );
      }
  
@@ -3344,17 +3344,44 @@ index 82fffb0..195402f 100644
 -        dcp_rank,
 -        stream,
 -    )?;
++    let mut idx_gpu_prefix_bytes: usize = 2 * 1024 * 1024;
 +    let (total_kv_blocks, kv_arena) = if cpu_kv_tokens > total_kv_blocks * (block_size as usize) {
 +        let cpu_blocks = cpu_kv_tokens.div_ceil(block_size as usize) + 1;
++        // Auto-size GPU VMM prefix for Lightning Indexer (priority 1: 100% GPU up to 512K-1M)
++        // and KV cache (priority 2: remaining free VRAM) from live cudaMemGetInfo.
++        let free_now = onecat_ops::device_query(sess.device_id())
++            .map_or(0usize, |q| q.free_vram_bytes as usize);
++        let reserve_bytes = budget.runtime_and_scratch_bytes + budget.gdn_phys_vram_bytes + 64 * 1024 * 1024;
++        let avail_for_vmm = free_now.saturating_sub(reserve_bytes);
++        let full_idx_per_layer = if has_qsa_indexer {
++            cpu_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2
++        } else {
++            0
++        };
++        let full_idx_aligned = (full_idx_per_layer.div_ceil(2 * 1024 * 1024)) * (2 * 1024 * 1024);
++        let idx_share = if has_qsa_indexer && num_kv_layers > 0 {
++            // Allocate up to 70% of avail_for_vmm (or 100% of full_idx) to Lightning Indexer on GPU.
++            let target = ((avail_for_vmm * 7 / 10) / num_kv_layers) & !((2 * 1024 * 1024) - 1);
++            target.min(full_idx_aligned).max(2 * 1024 * 1024)
++        } else {
++            0
++        };
++        idx_gpu_prefix_bytes = idx_share;
++        let rem_for_kv = avail_for_vmm.saturating_sub(idx_share * num_kv_layers);
++        let kv_bufs = (num_kv_layers * 2).max(1);
++        let kv_gpu_prefix_bytes = ((rem_for_kv / kv_bufs) & !((2 * 1024 * 1024) - 1)).max(2 * 1024 * 1024);
 +        if rank == 0 {
 +            info!(
 +                cpu_kv_tokens,
 +                cpu_blocks,
 +                gpu_blocks = total_kv_blocks,
-+                "Qwen4 zero-copy host-mapped CPU KV overflow enabled"
++                free_now_mb = free_now >> 20,
++                idx_gpu_prefix_mb_per_layer = idx_gpu_prefix_bytes >> 20,
++                kv_gpu_prefix_mb_per_buf = kv_gpu_prefix_bytes >> 20,
++                "Qwen4 VMM hybrid CPU KV enabled (auto-sized GPU Indexer + GPU KV prefix)"
 +            );
 +        }
-+        let arena = PagedKvArena::alloc_dcp_host_mapped(
++        let arena = PagedKvArena::alloc_dcp_hybrid_vmm(
 +            sess,
 +            num_kv_layers,
 +            cpu_blocks,
@@ -3364,6 +3391,7 @@ index 82fffb0..195402f 100644
 +            plan.kv_codec,
 +            dcp_size,
 +            dcp_rank,
++            kv_gpu_prefix_bytes,
 +            stream,
 +        )?;
 +        (cpu_blocks, arena)
@@ -3385,7 +3413,7 @@ index 82fffb0..195402f 100644
  
      let mut gdn_pool = HybridGdnPool::alloc(
          sess,
-@@ -668,7 +723,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -668,7 +751,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
      let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
      if has_qsa_indexer {
          for _ in 0..num_kv_layers {
@@ -3394,7 +3422,7 @@ index 82fffb0..195402f 100644
 +                k_idx_caches.push(onecat_ops::DeviceBuffer::alloc_hybrid_vmm_zeroed(
 +                    sess,
 +                    idx_cache_bytes,
-+                    2 * 1024 * 1024,
++                    idx_gpu_prefix_bytes.min(idx_cache_bytes),
 +                )?);
 +            } else {
 +                k_idx_caches.push(sess.alloc_zeroed(idx_cache_bytes, stream)?);
