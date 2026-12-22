@@ -1,0 +1,311 @@
+"""Engine-agnostic transparent BF16 -> lossless 12-bit p12 MOD for PyTorch models.
+
+Callers keep standard BF16 PyTorch / Hugging Face models unchanged while eligible
+``torch.nn.Linear`` weights are stored in lossless 12-bit p12 (~25% smaller):
+
+    import llm_fold12
+    llm_fold12.fold_model(model)
+
+When ``libp12_v2.so`` is built (via ``./setup.sh``) and the tensor is on CUDA,
+``P12Linear`` automatically uses the native CUDA ``gemv_p12_bf16`` / ``unpack_bf16_u16``
+kernels. On CPU, MPS, or CUDA without the compiled shared library, it falls back
+transparently to a bit-exact PyTorch implementation of ``FORMAT.md``.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass(frozen=True)
+class FoldSummary:
+    folded: int
+    skipped: int
+    bf16_bytes: int
+    p12_bytes: int
+
+    @property
+    def saved_bytes(self) -> int:
+        return self.bf16_bytes - self.p12_bytes
+
+    @property
+    def compression_ratio(self) -> float:
+        return (self.p12_bytes / self.bf16_bytes) if self.bf16_bytes else 1.0
+
+
+def _try_cuda_lib():
+    try:
+        from yuzuri_1cat.hooks import p12_linear as _hook
+
+        return _hook._lib()
+    except Exception:
+        return None
+
+
+def pack_bf16(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack a 2D BF16 tensor ``[N, K]`` (``K % 16 == 0``) into lossless p12.
+
+    Normalizes ``-0.0`` to ``+0.0`` and preserves every finite BF16 value bit-exactly.
+    Returns ``(sm, ex, exp_lut, rowptr, ecol, eval_fp32)`` on ``weight.device``.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"pack_bf16 expects a 2D tensor, got shape {tuple(weight.shape)}")
+    n, k = weight.shape
+    if k % 16 != 0:
+        raise ValueError(f"pack_bf16 requires K % 16 == 0, got K={k}")
+    if weight.dtype != torch.bfloat16:
+        raise TypeError(f"pack_bf16 requires torch.bfloat16, got {weight.dtype}")
+
+    dev = weight.device
+    w_u16 = weight.contiguous().view(torch.uint16).to(torch.int32)
+    # Normalize -0.0 (0x8000) to +0.0 (0x0000)
+    w_u16 = torch.where(w_u16 == 0x8000, torch.zeros_like(w_u16), w_u16)
+
+    exp = (w_u16 >> 7) & 0xFF
+    sign_mant = ((w_u16 >> 8) & 0x80) | (w_u16 & 0x7F)
+
+    # Top-15 most frequent non-zero exponents -> codes 0..14; code 15 marks zero or escape.
+    nz_exp = exp[w_u16 != 0]
+    if nz_exp.numel() > 0:
+        counts = torch.bincount(nz_exp.reshape(-1), minlength=256)
+        counts[0] = 0
+        top_exps = torch.argsort(counts, descending=True)[:15]
+        # Keep only exponents that actually appear; fill unused LUT slots with 0.
+        top_exps = torch.where(counts[top_exps] > 0, top_exps, torch.zeros_like(top_exps))
+    else:
+        top_exps = torch.zeros(15, dtype=torch.int64, device=dev)
+
+    exp_lut = torch.zeros(16, dtype=torch.uint8, device=dev)
+    exp_lut[:15] = top_exps.to(torch.uint8)
+
+    # Map each 8-bit exponent to 4-bit code (0..14) or 15 (escape / zero).
+    inv_lut = torch.full((256,), 15, dtype=torch.uint8, device=dev)
+    valid_codes = torch.arange(15, dtype=torch.uint8, device=dev)
+    valid_mask = top_exps > 0
+    if valid_mask.any():
+        inv_lut[top_exps[valid_mask]] = valid_codes[valid_mask]
+
+    codes = inv_lut[exp]
+    # Zero values always use code 15 with sm = 0 (not stored in escape table).
+    is_zero = w_u16 == 0
+    codes = torch.where(is_zero, torch.full_like(codes, 15), codes)
+    is_escape = (codes == 15) & (~is_zero)
+
+    sm = torch.where(is_zero | is_escape, torch.zeros_like(sign_mant), sign_mant).to(torch.uint8)
+    codes_pairs = codes.view(n, k // 2, 2)
+    ex = (codes_pairs[:, :, 0] | (codes_pairs[:, :, 1] << 4)).contiguous()
+
+    # Build sparse CSR escape table (rowptr [N+1], ecol [E], eval [E] float32).
+    if is_escape.any():
+        esc_rows, esc_cols = torch.where(is_escape)
+        row_counts = torch.bincount(esc_rows, minlength=n)
+        rowptr = torch.zeros(n + 1, dtype=torch.int32, device=dev)
+        rowptr[1:] = torch.cumsum(row_counts, dim=0).to(torch.int32)
+        ecol = esc_cols.to(torch.int32).contiguous()
+        eval_fp32 = weight.contiguous()[esc_rows, esc_cols].to(torch.float32).contiguous()
+    else:
+        rowptr = torch.zeros(n + 1, dtype=torch.int32, device=dev)
+        ecol = torch.empty(0, dtype=torch.int32, device=dev)
+        eval_fp32 = torch.empty(0, dtype=torch.float32, device=dev)
+
+    return sm.contiguous(), ex.contiguous(), exp_lut.contiguous(), rowptr, ecol, eval_fp32
+
+
+def unpack_bf16(
+    sm: torch.Tensor,
+    ex: torch.Tensor,
+    exp_lut: torch.Tensor,
+    rowptr: torch.Tensor,
+    ecol: torch.Tensor,
+    eval_fp32: torch.Tensor,
+) -> torch.Tensor:
+    """Reconstruct the bit-exact BF16 weight ``[N, K]`` from p12 buffers."""
+    n, k = sm.shape
+    dev = sm.device
+
+    ex_i = ex.to(torch.int32)
+    lo = ex_i & 0x0F
+    hi = (ex_i >> 4) & 0x0F
+    codes = torch.stack((lo, hi), dim=-1).view(n, k)
+
+    lut_i = exp_lut.to(torch.int32)
+    exp = lut_i[codes]
+    sm_i = sm.to(torch.int32)
+    sign = (sm_i & 0x80) << 8
+    mant = sm_i & 0x7F
+    bf16_u16 = torch.where(codes == 15, torch.zeros_like(sm_i), sign | (exp << 7) | mant).to(torch.uint16)
+    out = bf16_u16.view(torch.bfloat16)
+
+    if ecol.numel() > 0:
+        counts = (rowptr[1:] - rowptr[:-1]).to(torch.int64)
+        rows = torch.repeat_interleave(torch.arange(n, device=dev, dtype=torch.int64), counts)
+        out[rows, ecol.to(torch.int64)] = eval_fp32.to(torch.bfloat16)
+    return out
+
+
+class P12Linear(nn.Module):
+    """Drop-in lossless 12-bit BF16 replacement for ``torch.nn.Linear``."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        sm: torch.Tensor,
+        ex: torch.Tensor,
+        exp_lut: torch.Tensor,
+        rowptr: torch.Tensor,
+        ecol: torch.Tensor,
+        eval_fp32: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.register_buffer("p12_sm", sm)
+        self.register_buffer("p12_ex", ex)
+        self.register_buffer("p12_lut", exp_lut)
+        self.register_buffer("p12_rowptr", rowptr)
+        self.register_buffer("p12_ecol", ecol)
+        self.register_buffer("p12_eval", eval_fp32)
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear) -> "P12Linear":
+        w = linear.weight.detach()
+        if w.dtype != torch.bfloat16:
+            w = w.to(torch.bfloat16)
+        sm, ex, lut, rowptr, ecol, eval_fp32 = pack_bf16(w)
+        return cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            sm=sm,
+            ex=ex,
+            exp_lut=lut,
+            rowptr=rowptr,
+            ecol=ecol,
+            eval_fp32=eval_fp32,
+            bias=linear.bias,
+        )
+
+    def bf16_bytes(self) -> int:
+        return self.out_features * self.in_features * 2
+
+    def p12_bytes(self) -> int:
+        total = self.p12_sm.numel() + self.p12_ex.numel() + self.p12_lut.numel()
+        if self.p12_ecol.numel() > 0:
+            total += (self.p12_rowptr.numel() + self.p12_ecol.numel() + self.p12_eval.numel()) * 4
+        return total
+
+    def dequantize(self) -> torch.Tensor:
+        return unpack_bf16(
+            self.p12_sm,
+            self.p12_ex,
+            self.p12_lut,
+            self.p12_rowptr,
+            self.p12_ecol,
+            self.p12_eval,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.in_features)
+        m = x2d.shape[0]
+
+        # Fast path: native CUDA libp12_v2.so GEMV on decode (M <= 12) when available.
+        if (
+            x2d.is_cuda
+            and orig_dtype == torch.bfloat16
+            and 1 <= m <= 12
+            and self.p12_ecol.numel() == 0
+        ):
+            lib = _try_cuda_lib()
+            if lib is not None and hasattr(lib, "gemv_p12_bf16"):
+                out = torch.empty((m, self.out_features), dtype=torch.bfloat16, device=x2d.device)
+                stream_ptr = torch.cuda.current_stream(x2d.device).cuda_stream
+                lib.gemv_p12_bf16(
+                    x2d.contiguous().data_ptr(),
+                    self.p12_sm.data_ptr(),
+                    self.p12_ex.data_ptr(),
+                    self.p12_lut.data_ptr(),
+                    self.p12_rowptr.data_ptr(),
+                    self.p12_ecol.data_ptr(),
+                    self.p12_eval.data_ptr(),
+                    out.data_ptr(),
+                    m,
+                    self.out_features,
+                    self.in_features,
+                    0,
+                    stream_ptr,
+                )
+                if self.bias is not None:
+                    out = out + self.bias.to(out.dtype)
+                return out.view(*orig_shape[:-1], self.out_features)
+
+        w = self.dequantize()
+        if w.dtype != orig_dtype:
+            w = w.to(orig_dtype)
+        bias = self.bias.to(orig_dtype) if self.bias is not None else None
+        out = F.linear(x2d, w, bias)
+        return out.view(*orig_shape[:-1], self.out_features)
+
+    def extra_repr(self) -> str:
+        ratio = self.p12_bytes() / max(1, self.bf16_bytes())
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, escapes={self.p12_ecol.numel()}, "
+            f"p12_ratio={ratio:.3f}"
+        )
+
+
+def fold_model(
+    model: nn.Module,
+    *,
+    min_in_features: int = 16,
+    min_elements: int = 0,
+    exclude: Iterable[str] = (),
+) -> FoldSummary:
+    """Transparently replace eligible BF16 ``nn.Linear`` modules in-place with ``P12Linear``."""
+    exclude_set = tuple(exclude)
+    folded = 0
+    skipped = 0
+    bf16_bytes = 0
+    p12_bytes = 0
+
+    def _walk(parent: nn.Module, prefix: str) -> None:
+        nonlocal folded, skipped, bf16_bytes, p12_bytes
+        for name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{name}" if prefix else name
+            if isinstance(child, nn.Linear):
+                eligible = (
+                    child.weight.dtype == torch.bfloat16
+                    and child.in_features >= min_in_features
+                    and child.in_features % 16 == 0
+                    and child.weight.numel() >= min_elements
+                    and not any(ex in full_name for ex in exclude_set)
+                )
+                if eligible:
+                    p12 = P12Linear.from_linear(child)
+                    setattr(parent, name, p12)
+                    folded += 1
+                    bf16_bytes += p12.bf16_bytes()
+                    p12_bytes += p12.p12_bytes()
+                else:
+                    skipped += 1
+            else:
+                _walk(child, full_name)
+
+    _walk(model, "")
+    return FoldSummary(
+        folded=folded,
+        skipped=skipped,
+        bf16_bytes=bf16_bytes,
+        p12_bytes=p12_bytes,
+    )
