@@ -495,6 +495,132 @@ pub fn pack_bf16_to_p12(bf16_bytes: &[u8], rows: usize, cols: usize) -> Result<P
 }
 
 /// Emits a raw BF16 `[rows, cols]` matrix into `OnecwWriter` as P12 tensors.
+/// Returns true when P12 BF16 packing is requested via env.
+pub fn p12_pack_enabled() -> bool {
+    std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
+        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1")
+}
+
+pub struct P12TensorBlob {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub dtype: &'static str,
+    pub shape: Vec<i64>,
+}
+
+pub struct P12ShardedBlob {
+    pub name: String,
+    pub dtype: &'static str,
+    pub shape: Vec<i64>,
+    pub per_rank: Vec<Vec<u8>>,
+}
+
+fn i32_le_bytes(v: &[i32], pad_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len().max(pad_len) * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    if pad_len > v.len() {
+        out.resize(pad_len * 4, 0);
+    }
+    out
+}
+
+fn f32_le_bytes(v: &[f32], pad_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len().max(pad_len) * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    if pad_len > v.len() {
+        out.resize(pad_len * 4, 0);
+    }
+    out
+}
+
+impl P12Packed {
+    pub fn into_blobs(self, dst_prefix: &str, rows: usize, cols: usize) -> Vec<P12TensorBlob> {
+        let mut out = vec![
+            P12TensorBlob {
+                name: format!("{dst_prefix}.p12_sm"),
+                bytes: self.sm,
+                dtype: "uint8",
+                shape: vec![rows as i64, cols as i64],
+            },
+            P12TensorBlob {
+                name: format!("{dst_prefix}.p12_ex"),
+                bytes: self.ex,
+                dtype: "uint8",
+                shape: vec![rows as i64, (cols / 2) as i64],
+            },
+            P12TensorBlob {
+                name: format!("{dst_prefix}.p12_lut"),
+                bytes: self.exp_lut.to_vec(),
+                dtype: "uint8",
+                shape: vec![16],
+            },
+        ];
+        if !self.ecol.is_empty() {
+            let ne = self.ecol.len() as i64;
+            out.push(P12TensorBlob {
+                name: format!("{dst_prefix}.p12_rowptr"),
+                bytes: i32_le_bytes(&self.rowptr, 0),
+                dtype: "int32",
+                shape: vec![self.rowptr.len() as i64],
+            });
+            out.push(P12TensorBlob {
+                name: format!("{dst_prefix}.p12_ecol"),
+                bytes: i32_le_bytes(&self.ecol, 0),
+                dtype: "int32",
+                shape: vec![ne],
+            });
+            out.push(P12TensorBlob {
+                name: format!("{dst_prefix}.p12_eval"),
+                bytes: f32_le_bytes(&self.eval, 0),
+                dtype: "fp32",
+                shape: vec![ne],
+            });
+        }
+        out
+    }
+}
+
+pub fn pack_bf16_sharded_blobs(
+    dst_prefix: &str,
+    rows: usize,
+    cols: usize,
+    bf16_per_rank: &[Vec<u8>],
+) -> Result<Vec<P12ShardedBlob>> {
+    let tp = bf16_per_rank.len();
+    let mut packed = Vec::with_capacity(tp);
+    for buf in bf16_per_rank {
+        packed.push(pack_bf16_to_p12(buf, rows, cols)?);
+    }
+    let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
+    let (mut sm_r, mut ex_r, mut lut_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
+    let (mut rp_r, mut ec_r, mut ev_r) = (Vec::with_capacity(tp), Vec::with_capacity(tp), Vec::with_capacity(tp));
+    for x in packed {
+        sm_r.push(x.sm);
+        ex_r.push(x.ex);
+        lut_r.push(x.exp_lut.to_vec());
+        if max_esc > 0 {
+            rp_r.push(i32_le_bytes(&x.rowptr, 0));
+            ec_r.push(i32_le_bytes(&x.ecol, max_esc));
+            ev_r.push(f32_le_bytes(&x.eval, max_esc));
+        }
+    }
+    let mut out = vec![
+        P12ShardedBlob { name: format!("{dst_prefix}.p12_sm"), dtype: "uint8", shape: vec![rows as i64, cols as i64], per_rank: sm_r },
+        P12ShardedBlob { name: format!("{dst_prefix}.p12_ex"), dtype: "uint8", shape: vec![rows as i64, (cols / 2) as i64], per_rank: ex_r },
+        P12ShardedBlob { name: format!("{dst_prefix}.p12_lut"), dtype: "uint8", shape: vec![16], per_rank: lut_r },
+    ];
+    if max_esc > 0 {
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_rowptr"), dtype: "int32", shape: vec![(rows + 1) as i64], per_rank: rp_r });
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_ecol"), dtype: "int32", shape: vec![max_esc as i64], per_rank: ec_r });
+        out.push(P12ShardedBlob { name: format!("{dst_prefix}.p12_eval"), dtype: "fp32", shape: vec![max_esc as i64], per_rank: ev_r });
+    }
+    Ok(out)
+}
+
 pub fn emit_p12_bf16_tensor(
     writer: &mut OnecwWriter,
     dst_prefix: &str,
@@ -502,82 +628,13 @@ pub fn emit_p12_bf16_tensor(
     rows: usize,
     cols: usize,
 ) -> Result<()> {
-    let p = pack_bf16_to_p12(bf16_bytes, rows, cols)?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_sm"),
-        Some(&p.sm),
-        "uint8",
-        "row_major",
-        vec![rows as i64, cols as i64],
-        p.sm.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_ex"),
-        Some(&p.ex),
-        "uint8",
-        "row_major",
-        vec![rows as i64, (cols / 2) as i64],
-        p.ex.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_lut"),
-        Some(&p.exp_lut),
-        "uint8",
-        "row_major",
-        vec![16],
-        16,
-        false,
-        1.0,
-        false,
-    )?;
-    if !p.ecol.is_empty() {
-        let rp_bytes: Vec<u8> = p.rowptr.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ec_bytes: Vec<u8> = p.ecol.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ev_bytes: Vec<u8> = p.eval.iter().flat_map(|v| v.to_le_bytes()).collect();
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_rowptr"),
-            Some(&rp_bytes),
-            "int32",
-            "row_major",
-            vec![p.rowptr.len() as i64],
-            rp_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_ecol"),
-            Some(&ec_bytes),
-            "int32",
-            "row_major",
-            vec![p.ecol.len() as i64],
-            ec_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_eval"),
-            Some(&ev_bytes),
-            "fp32",
-            "row_major",
-            vec![p.eval.len() as i64],
-            ev_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
+    for b in pack_bf16_to_p12(bf16_bytes, rows, cols)?.into_blobs(dst_prefix, rows, cols) {
+        let len = b.bytes.len() as u64;
+        writer.add_tensor(b.name, Some(&b.bytes), b.dtype, "row_major", b.shape, len, false, 1.0, false)?;
     }
     Ok(())
 }
 
-/// P12 lossless compressed MoE experts `[E, rows_per_expert, cols]` matching `libp12_moe.so`.
 pub struct P12MoePacked {
     pub num_experts: usize,
     pub rows_per_expert: usize,
@@ -694,162 +751,43 @@ pub fn pack_bf16_moe_to_p12(
     })
 }
 
+impl P12MoePacked {
+    fn to_blobs(&self, dst_prefix: &str) -> Vec<P12TensorBlob> {
+        let total_rows = (self.num_experts * self.rows_per_expert) as i64;
+        let mut out = vec![
+            P12TensorBlob { name: format!("{dst_prefix}.p12_sm"), bytes: self.sm.clone(), dtype: "uint8", shape: vec![total_rows, self.cols as i64] },
+            P12TensorBlob { name: format!("{dst_prefix}.p12_ex"), bytes: self.ex.clone(), dtype: "uint8", shape: vec![total_rows, (self.cols / 2) as i64] },
+            P12TensorBlob { name: format!("{dst_prefix}.p12_lut"), bytes: self.luts.clone(), dtype: "uint8", shape: vec![self.num_experts as i64, 16] },
+        ];
+        if !self.ecol.is_empty() {
+            out.push(P12TensorBlob { name: format!("{dst_prefix}.p12_rowptr"), bytes: i32_le_bytes(&self.rowptr, 0), dtype: "int32", shape: vec![self.rowptr.len() as i64] });
+            out.push(P12TensorBlob { name: format!("{dst_prefix}.p12_ecol"), bytes: i32_le_bytes(&self.ecol, 0), dtype: "int32", shape: vec![self.ecol.len() as i64] });
+            out.push(P12TensorBlob { name: format!("{dst_prefix}.p12_eval"), bytes: f32_le_bytes(&self.eval, 0), dtype: "fp32", shape: vec![self.eval.len() as i64] });
+        }
+        out
+    }
+}
+
 pub fn emit_p12_moe_onecw(
     writer: &mut OnecwWriter,
     dst_prefix: &str,
     p: &P12MoePacked,
 ) -> Result<()> {
-    let total_rows = (p.num_experts * p.rows_per_expert) as i64;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_sm"),
-        Some(&p.sm),
-        "uint8",
-        "row_major",
-        vec![total_rows, p.cols as i64],
-        p.sm.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_ex"),
-        Some(&p.ex),
-        "uint8",
-        "row_major",
-        vec![total_rows, (p.cols / 2) as i64],
-        p.ex.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_lut"),
-        Some(&p.luts),
-        "uint8",
-        "row_major",
-        vec![p.num_experts as i64, 16],
-        p.luts.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    if !p.ecol.is_empty() {
-        let rp_bytes: Vec<u8> = p.rowptr.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ec_bytes: Vec<u8> = p.ecol.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ev_bytes: Vec<u8> = p.eval.iter().flat_map(|v| v.to_le_bytes()).collect();
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_rowptr"),
-            Some(&rp_bytes),
-            "int32",
-            "row_major",
-            vec![p.rowptr.len() as i64],
-            rp_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_ecol"),
-            Some(&ec_bytes),
-            "int32",
-            "row_major",
-            vec![p.ecol.len() as i64],
-            ec_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_eval"),
-            Some(&ev_bytes),
-            "fp32",
-            "row_major",
-            vec![p.eval.len() as i64],
-            ev_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
+    for b in p.to_blobs(dst_prefix) {
+        let len = b.bytes.len() as u64;
+        writer.add_tensor(b.name, Some(&b.bytes), b.dtype, "row_major", b.shape, len, false, 1.0, false)?;
     }
     Ok(())
 }
 
-pub fn emit_p12_moe_streamed(
+pub(crate) fn emit_p12_moe_streamed(
     writer: &mut crate::stream_writer::StreamingOnecwWriter,
     dst_prefix: &str,
     p: &P12MoePacked,
 ) -> Result<()> {
-    let total_rows = (p.num_experts * p.rows_per_expert) as i64;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_sm"),
-        Some(&p.sm),
-        "uint8",
-        "row_major",
-        vec![total_rows, p.cols as i64],
-        p.sm.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_ex"),
-        Some(&p.ex),
-        "uint8",
-        "row_major",
-        vec![total_rows, (p.cols / 2) as i64],
-        p.ex.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    writer.add_tensor(
-        format!("{dst_prefix}.p12_lut"),
-        Some(&p.luts),
-        "uint8",
-        "row_major",
-        vec![p.num_experts as i64, 16],
-        p.luts.len() as u64,
-        false,
-        1.0,
-        false,
-    )?;
-    if !p.ecol.is_empty() {
-        let rp_bytes: Vec<u8> = p.rowptr.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ec_bytes: Vec<u8> = p.ecol.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ev_bytes: Vec<u8> = p.eval.iter().flat_map(|v| v.to_le_bytes()).collect();
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_rowptr"),
-            Some(&rp_bytes),
-            "int32",
-            "row_major",
-            vec![p.rowptr.len() as i64],
-            rp_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_ecol"),
-            Some(&ec_bytes),
-            "int32",
-            "row_major",
-            vec![p.ecol.len() as i64],
-            ec_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.add_tensor(
-            format!("{dst_prefix}.p12_eval"),
-            Some(&ev_bytes),
-            "fp32",
-            "row_major",
-            vec![p.eval.len() as i64],
-            ev_bytes.len() as u64,
-            false,
-            1.0,
-            false,
-        )?;
+    for b in p.to_blobs(dst_prefix) {
+        let len = b.bytes.len() as u64;
+        writer.add_tensor(b.name, Some(&b.bytes), b.dtype, "row_major", b.shape, len, false, 1.0, false)?;
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+#include <type_traits>
 // SPDX-License-Identifier: Apache-2.0
 // LLM-Fold12 (P12) Lossless 12-bit BF16 Linear for SM70 (Tesla V100).
 // - Decode (M <= 12): warp-per-row 128-bit coalesced GEMV, 4-wide __byte_perm PRMT LUT decode,
@@ -477,33 +478,20 @@ k_p12_hmma_bk128_n32_m8(
 // SM70 Volta HMMA884 TensorCore decode/verify kernel for small/medium-N P12
 // (2 <= M <= 8, N <= 8192, N%8==0, K%128==0): TileN=8, BK=128, 4 warps = 128 threads,
 // 8 KiB XOR-swizzled SMEM -> 8-12 CTAs/SM (32-48 warps/SM), lmem == 0.
-// Templated on kHasEscapes and kPushWorld (0 = standard, 4 = fused 1-hop NVLink TP4 DirectPush).
-template <bool kHasEscapes, int kPushWorld>
-__global__ void __launch_bounds__(128, 8)
-k_p12_hmma_bk128_n8_m8(
+// Shared BK=128 double-buffered HMMA884 tile accumulator for N=8, M<=8 (128 threads).
+__device__ __forceinline__ void p12_hmma_bk128_n8_accum(
+    uint4* smem_u4,
     const uint8_t* __restrict__ sm,
     const uint8_t* __restrict__ ex,
     const uint8_t* __restrict__ exp_lut,
-    const int32_t* __restrict__ rowptr,
-    const int32_t* __restrict__ ecol,
-    const float* __restrict__ eval,
-    const __half* __restrict__ bias,
     const __half* __restrict__ a,
-    __half* __restrict__ c,
-    uint4* s0_0, uint4* s0_1, uint4* s0_2,
-    uint4* s1_0, uint4* s1_1, uint4* s1_2,
-    const uint32_t* push_gen,
+    int tile,
     int m,
-    int n,
     int k) {
-  __shared__ __align__(16) uint4 smem_u4[512];
-
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int tile = static_cast<int>(blockIdx.x);
   const int n_steps = k >> 7;
-
   const P12Lut4 lut = p12_load_lut4(exp_lut);
 
   const int b_r = tid >> 4;
@@ -539,8 +527,7 @@ k_p12_hmma_bk128_n8_m8(
 
   float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
   float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
-  int sb_cur = 0;
-  int sa_cur = 256;
+  int sb_cur = 0, sa_cur = 256;
 
   for (int st = 1; st < n_steps; ++st) {
     k_off += 128u;
@@ -555,14 +542,11 @@ k_p12_hmma_bk128_n8_m8(
     const int sb_nxt = sb_cur ^ 128;
     const int sa_nxt = sa_cur ^ 128;
     smem_u4[sb_nxt + wr_idx] = nb;
-    if (a_ptr != nullptr) {
-      smem_u4[sa_nxt + wr_idx] = na;
-    }
+    if (a_ptr != nullptr) smem_u4[sa_nxt + wr_idx] = na;
     __syncthreads();
     sb_cur = sb_nxt;
     sa_cur = sa_nxt;
   }
-
   if (n_steps > 0) {
     onecat::sm70::fp16_detail::hmma_k8_smem_step(
         smem_u4, sb_cur, sa_cur, rd_idx, rd_idx, c0, c1, c2, c3, c4, c5, c6, c7);
@@ -582,16 +566,61 @@ k_p12_hmma_bk128_n8_m8(
     const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
     const int r_o = r_e | 2;
     const int col0 = lane & 2;
-    sred[warp][r_e][col0 + 0] = c0;
-    sred[warp][r_e][col0 + 1] = c1;
-    sred[warp][r_o][col0 + 0] = c2;
-    sred[warp][r_o][col0 + 1] = c3;
-    sred[warp][r_e][col0 + 4] = c4;
-    sred[warp][r_e][col0 + 5] = c5;
-    sred[warp][r_o][col0 + 4] = c6;
-    sred[warp][r_o][col0 + 5] = c7;
+    sred[warp][r_e][col0 + 0] = c0; sred[warp][r_e][col0 + 1] = c1;
+    sred[warp][r_o][col0 + 0] = c2; sred[warp][r_o][col0 + 1] = c3;
+    sred[warp][r_e][col0 + 4] = c4; sred[warp][r_e][col0 + 5] = c5;
+    sred[warp][r_o][col0 + 4] = c6; sred[warp][r_o][col0 + 5] = c7;
   }
   __syncthreads();
+}
+
+template <bool kHasEscapes>
+__device__ __forceinline__ float p12_apply_esc_bias(
+    float sum, int out_col, int rr, int k,
+    const int32_t* __restrict__ rowptr,
+    const int32_t* __restrict__ ecol,
+    const float* __restrict__ eval,
+    const __half* __restrict__ bias,
+    const __half* __restrict__ a) {
+  if constexpr (kHasEscapes) {
+    const int p0 = __ldg(rowptr + out_col);
+    const int p1 = __ldg(rowptr + out_col + 1);
+    const __half* a_row = a + static_cast<size_t>(rr) * k;
+    for (int p = p0; p < p1; ++p) {
+      sum = fmaf(__ldg(eval + p), __half2float(__ldg(a_row + __ldg(ecol + p))), sum);
+    }
+  }
+  if (bias != nullptr) {
+    sum += __half2float(__ldg(bias + out_col));
+  }
+  return sum;
+}
+
+// Templated on kHasEscapes and kPushWorld (0 = standard, 4 = fused 1-hop NVLink TP4 DirectPush).
+template <bool kHasEscapes, int kPushWorld>
+__global__ void __launch_bounds__(128, 8)
+k_p12_hmma_bk128_n8_m8(
+    const uint8_t* __restrict__ sm,
+    const uint8_t* __restrict__ ex,
+    const uint8_t* __restrict__ exp_lut,
+    const int32_t* __restrict__ rowptr,
+    const int32_t* __restrict__ ecol,
+    const float* __restrict__ eval,
+    const __half* __restrict__ bias,
+    const __half* __restrict__ a,
+    __half* __restrict__ c,
+    uint4* s0_0, uint4* s0_1, uint4* s0_2,
+    uint4* s1_0, uint4* s1_1, uint4* s1_2,
+    const uint32_t* push_gen,
+    int m,
+    int n,
+    int k) {
+  __shared__ __align__(16) uint4 smem_u4[512];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tile = static_cast<int>(blockIdx.x);
+  p12_hmma_bk128_n8_accum(smem_u4, sm, ex, exp_lut, a, tile, m, k);
+  auto sred = reinterpret_cast<float (*)[8][8]>(smem_u4);
 
   if constexpr (kPushWorld == 4) {
     // Pack 8 halfs per row into smem_h[8][8] at smem_u4[256..263] and push 128-bit NVLink directly.
@@ -671,39 +700,28 @@ bool launch_gemv_batch(
     auto* s1_1 = static_cast<uint4*>(d->dp_slot1[1]);
     auto* s1_2 = static_cast<uint4*>(d->dp_slot1[2]);
     const auto* pg = static_cast<const uint32_t*>(d->dp_push_gen);
+    auto run_n8 = [&](auto esc_tag, auto pw_tag) {
+      constexpr bool kEsc = decltype(esc_tag)::value;
+      constexpr int kPw = decltype(pw_tag)::value;
+      k_p12_hmma_bk128_n8_m8<kEsc, kPw><<<d->n / 8, 128, 0, cu_stream>>>(
+          static_cast<const uint8_t*>(d->sm), static_cast<const uint8_t*>(d->ex),
+          static_cast<const uint8_t*>(d->exp_lut),
+          kEsc ? static_cast<const int32_t*>(d->rowptr) : nullptr,
+          kEsc ? static_cast<const int32_t*>(d->ecol) : nullptr,
+          kEsc ? static_cast<const float*>(d->eval) : nullptr,
+          static_cast<const __half*>(d->bias), x, y,
+          kPw ? s0_0 : nullptr, kPw ? s0_1 : nullptr, kPw ? s0_2 : nullptr,
+          kPw ? s1_0 : nullptr, kPw ? s1_1 : nullptr, kPw ? s1_2 : nullptr,
+          kPw ? pg : nullptr, m_batch, d->n, d->k);
+    };
     if (fuse_dp4) {
-      if (has_esc_hmma) {
-        k_p12_hmma_bk128_n8_m8<true, 4><<<d->n / 8, 128, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(d->sm), static_cast<const uint8_t*>(d->ex),
-            static_cast<const uint8_t*>(d->exp_lut), static_cast<const int32_t*>(d->rowptr),
-            static_cast<const int32_t*>(d->ecol), static_cast<const float*>(d->eval),
-            static_cast<const __half*>(d->bias), x, y,
-            s0_0, s0_1, s0_2, s1_0, s1_1, s1_2, pg, m_batch, d->n, d->k);
-      } else {
-        k_p12_hmma_bk128_n8_m8<false, 4><<<d->n / 8, 128, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(d->sm), static_cast<const uint8_t*>(d->ex),
-            static_cast<const uint8_t*>(d->exp_lut), nullptr, nullptr, nullptr,
-            static_cast<const __half*>(d->bias), x, y,
-            s0_0, s0_1, s0_2, s1_0, s1_1, s1_2, pg, m_batch, d->n, d->k);
-      }
+      if (has_esc_hmma) run_n8(std::true_type{}, std::integral_constant<int, 4>{});
+      else run_n8(std::false_type{}, std::integral_constant<int, 4>{});
       return true;
-    } else {
-      if (has_esc_hmma) {
-        k_p12_hmma_bk128_n8_m8<true, 0><<<d->n / 8, 128, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(d->sm), static_cast<const uint8_t*>(d->ex),
-            static_cast<const uint8_t*>(d->exp_lut), static_cast<const int32_t*>(d->rowptr),
-            static_cast<const int32_t*>(d->ecol), static_cast<const float*>(d->eval),
-            static_cast<const __half*>(d->bias), x, y,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m_batch, d->n, d->k);
-      } else {
-        k_p12_hmma_bk128_n8_m8<false, 0><<<d->n / 8, 128, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(d->sm), static_cast<const uint8_t*>(d->ex),
-            static_cast<const uint8_t*>(d->exp_lut), nullptr, nullptr, nullptr,
-            static_cast<const __half*>(d->bias), x, y,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m_batch, d->n, d->k);
-      }
-      return false;
     }
+    if (has_esc_hmma) run_n8(std::true_type{}, std::integral_constant<int, 0>{});
+    else run_n8(std::false_type{}, std::integral_constant<int, 0>{});
+    return false;
   }
   if (!prefer_vec16 && m_batch >= 2 && m_batch <= 8 && (d->n & 31) == 0 && (d->k & 63) == 0) {
     k_p12_hmma_bk128_n32_m8<<<d->n / 32, 256, 0, cu_stream>>>(
@@ -817,90 +835,9 @@ k_p12_hmma_bk128_n8_m8_split4(
   __shared__ __align__(16) uint4 smem_u4[512];
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
   const int tile = static_cast<int>(blockIdx.x);
-  const int n_steps = k >> 7;
-  const P12Lut4 lut = p12_load_lut4(exp_lut);
-
-  const int b_r = tid >> 4;
-  const int b_u4 = tid & 15;
-  const int b_c8 = b_u4 << 3;
-  const int b_swz = ((b_r & 3) << 1) | (b_r >> 2);
-  const int wr_idx = (b_r << 4) | (b_u4 ^ b_swz);
-
-  const int q_split = (lane >> 2) & 3;
-  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int r_swz = ((r & 3) << 1) | (r >> 2);
-  const int kw_u4 = (warp << 2) | q_split;
-  const int rd_idx = (r << 4) | (kw_u4 ^ r_swz);
-
-  const int row = tile * 8 + b_r;
-  const uint8_t* sm_r = sm + static_cast<size_t>(row) * k;
-  const uint8_t* ex_r = ex + static_cast<size_t>(row) * (k >> 1);
-  const __half* a_ptr =
-      (b_r < m) ? (a + static_cast<size_t>(b_r) * k + b_c8) : nullptr;
-
-  if (a_ptr == nullptr) {
-    smem_u4[256 + wr_idx] = make_uint4(0u, 0u, 0u, 0u);
-    smem_u4[384 + wr_idx] = make_uint4(0u, 0u, 0u, 0u);
-  }
-  size_t k_off = static_cast<size_t>(b_c8);
-  if (n_steps > 0) {
-    smem_u4[wr_idx] = p12_load8_h16(sm_r, ex_r, k_off, lut);
-    if (a_ptr != nullptr) {
-      smem_u4[256 + wr_idx] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    }
-  }
-  __syncthreads();
-
-  float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-  float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
-  int sb_cur = 0, sa_cur = 256;
-
-  for (int st = 1; st < n_steps; ++st) {
-    k_off += 128u;
-    const uint4 nb = p12_load8_h16(sm_r, ex_r, k_off, lut);
-    uint4 na = make_uint4(0u, 0u, 0u, 0u);
-    if (a_ptr != nullptr) {
-      a_ptr += 128;
-      na = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    }
-    onecat::sm70::fp16_detail::hmma_k8_smem_step(
-        smem_u4, sb_cur, sa_cur, rd_idx, rd_idx, c0, c1, c2, c3, c4, c5, c6, c7);
-    const int sb_nxt = sb_cur ^ 128;
-    const int sa_nxt = sa_cur ^ 128;
-    smem_u4[sb_nxt + wr_idx] = nb;
-    if (a_ptr != nullptr) smem_u4[sa_nxt + wr_idx] = na;
-    __syncthreads();
-    sb_cur = sb_nxt;
-    sa_cur = sa_nxt;
-  }
-  if (n_steps > 0) {
-    onecat::sm70::fp16_detail::hmma_k8_smem_step(
-        smem_u4, sb_cur, sa_cur, rd_idx, rd_idx, c0, c1, c2, c3, c4, c5, c6, c7);
-  }
-
-  auto red4 = [](float v) -> float {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    return v;
-  };
-  c0 = red4(c0); c1 = red4(c1); c2 = red4(c2); c3 = red4(c3);
-  c4 = red4(c4); c5 = red4(c5); c6 = red4(c6); c7 = red4(c7);
-
-  __syncthreads();
+  p12_hmma_bk128_n8_accum(smem_u4, sm, ex, exp_lut, a, tile, m, k);
   auto sred = reinterpret_cast<float (*)[8][8]>(smem_u4);
-  if (q_split == 0) {
-    const int r_e = ((lane & 16) ? 4 : 0) | (lane & 1);
-    const int r_o = r_e | 2;
-    const int col0 = lane & 2;
-    sred[warp][r_e][col0 + 0] = c0; sred[warp][r_e][col0 + 1] = c1;
-    sred[warp][r_o][col0 + 0] = c2; sred[warp][r_o][col0 + 1] = c3;
-    sred[warp][r_e][col0 + 4] = c4; sred[warp][r_e][col0 + 5] = c5;
-    sred[warp][r_o][col0 + 4] = c6; sred[warp][r_o][col0 + 5] = c7;
-  }
-  __syncthreads();
 
   // Uniform per-CTA destination selection (all d0..d3 are multiples of 8).
   const int tile_col = tile * 8;
@@ -1355,12 +1292,14 @@ extern "C" OnecatStatus onecat_gemm_p12_split4(
   return check_kernel_launch("onecat_gemm_p12_split4");
 }
 
-extern "C" OnecatStatus onecat_gemm_p12_swiglu(
+template <bool kGeGlu>
+static OnecatStatus launch_gemm_p12_glu(
     OnecatSession sess,
     const OnecatGemmP12Desc* desc,
     void* out_mid,
     int32_t inter_local,
-    OnecatStream stream) {
+    OnecatStream stream,
+    const char* tag) {
   if (sess == nullptr || desc == nullptr || desc->input == nullptr ||
       desc->sm == nullptr || desc->ex == nullptr || desc->exp_lut == nullptr ||
       out_mid == nullptr) {
@@ -1372,65 +1311,37 @@ extern "C" OnecatStatus onecat_gemm_p12_swiglu(
   }
   onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_p12_swiglu");
+    return onecat::detail::check_cuda(dev_guard.err, tag);
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const bool has_esc = (desc->num_escapes > 0 && desc->rowptr != nullptr);
-  if (has_esc) {
-    k_p12_hmma_bk128_n8_m8_swiglu<true><<<inter_local / 8, 128, 0, cu_stream>>>(
+  auto launch = [&](auto esc_tag) {
+    constexpr bool kEsc = decltype(esc_tag)::value;
+    k_p12_hmma_bk128_n8_m8_swiglu<kEsc, kGeGlu><<<inter_local / 8, 128, 0, cu_stream>>>(
         static_cast<const uint8_t*>(desc->sm), static_cast<const uint8_t*>(desc->ex),
-        static_cast<const uint8_t*>(desc->exp_lut), static_cast<const int32_t*>(desc->rowptr),
-        static_cast<const int32_t*>(desc->ecol), static_cast<const float*>(desc->eval),
+        static_cast<const uint8_t*>(desc->exp_lut),
+        kEsc ? static_cast<const int32_t*>(desc->rowptr) : nullptr,
+        kEsc ? static_cast<const int32_t*>(desc->ecol) : nullptr,
+        kEsc ? static_cast<const float*>(desc->eval) : nullptr,
         static_cast<const __half*>(desc->bias), static_cast<const __half*>(desc->input),
         static_cast<__half*>(out_mid), desc->m, inter_local, desc->k);
-  } else {
-    k_p12_hmma_bk128_n8_m8_swiglu<false><<<inter_local / 8, 128, 0, cu_stream>>>(
-        static_cast<const uint8_t*>(desc->sm), static_cast<const uint8_t*>(desc->ex),
-        static_cast<const uint8_t*>(desc->exp_lut), nullptr, nullptr, nullptr,
-        static_cast<const __half*>(desc->bias), static_cast<const __half*>(desc->input),
-        static_cast<__half*>(out_mid), desc->m, inter_local, desc->k);
-  }
-  return check_kernel_launch("onecat_gemm_p12_swiglu");
+  };
+  if (has_esc) launch(std::true_type{});
+  else launch(std::false_type{});
+  return check_kernel_launch(tag);
+}
+
+extern "C" OnecatStatus onecat_gemm_p12_swiglu(
+    OnecatSession sess, const OnecatGemmP12Desc* desc,
+    void* out_mid, int32_t inter_local, OnecatStream stream) {
+  return launch_gemm_p12_glu<false>(sess, desc, out_mid, inter_local, stream, "onecat_gemm_p12_swiglu");
 }
 
 extern "C" OnecatStatus onecat_gemm_p12_geglu(
-    OnecatSession sess,
-    const OnecatGemmP12Desc* desc,
-    void* out_mid,
-    int32_t inter_local,
-    OnecatStream stream) {
-  if (sess == nullptr || desc == nullptr || desc->input == nullptr ||
-      desc->sm == nullptr || desc->ex == nullptr || desc->exp_lut == nullptr ||
-      out_mid == nullptr) {
-    return ONECAT_ERR_INVALID_ARG;
-  }
-  if (desc->m < 2 || desc->m > 8 || (desc->k & 127) != 0 ||
-      inter_local <= 0 || (inter_local & 7) != 0 || desc->n != 2 * inter_local) {
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_p12_geglu");
-  }
-  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const bool has_esc = (desc->num_escapes > 0 && desc->rowptr != nullptr);
-  if (has_esc) {
-    k_p12_hmma_bk128_n8_m8_swiglu<true, true><<<inter_local / 8, 128, 0, cu_stream>>>(
-        static_cast<const uint8_t*>(desc->sm), static_cast<const uint8_t*>(desc->ex),
-        static_cast<const uint8_t*>(desc->exp_lut), static_cast<const int32_t*>(desc->rowptr),
-        static_cast<const int32_t*>(desc->ecol), static_cast<const float*>(desc->eval),
-        static_cast<const __half*>(desc->bias), static_cast<const __half*>(desc->input),
-        static_cast<__half*>(out_mid), desc->m, inter_local, desc->k);
-  } else {
-    k_p12_hmma_bk128_n8_m8_swiglu<false, true><<<inter_local / 8, 128, 0, cu_stream>>>(
-        static_cast<const uint8_t*>(desc->sm), static_cast<const uint8_t*>(desc->ex),
-        static_cast<const uint8_t*>(desc->exp_lut), nullptr, nullptr, nullptr,
-        static_cast<const __half*>(desc->bias), static_cast<const __half*>(desc->input),
-        static_cast<__half*>(out_mid), desc->m, inter_local, desc->k);
-  }
-  return check_kernel_launch("onecat_gemm_p12_geglu");
+    OnecatSession sess, const OnecatGemmP12Desc* desc,
+    void* out_mid, int32_t inter_local, OnecatStream stream) {
+  return launch_gemm_p12_glu<true>(sess, desc, out_mid, inter_local, stream, "onecat_gemm_p12_geglu");
 }
-
 
 __global__ void k_p12_scale_expert_weights(
     const int32_t* __restrict__ expert_ids,

@@ -155,7 +155,7 @@ index dc1efe1..244bb44 100644
          }
      }
 diff --git a/crates/onecat-models/src/blocks/dflash2/weights.rs b/crates/onecat-models/src/blocks/dflash2/weights.rs
-index 67c8900..2470d03 100644
+index 67c8900..dae1d59 100644
 --- a/crates/onecat-models/src/blocks/dflash2/weights.rs
 +++ b/crates/onecat-models/src/blocks/dflash2/weights.rs
 @@ -30,7 +30,8 @@ pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
@@ -168,14 +168,11 @@ index 67c8900..2470d03 100644
  }
  
  /// Reads and parses `dflash2.meta` (or legacy `dflash2.config_meta`) from `WeightArena`.
-@@ -298,21 +299,31 @@ impl SharedDFlash2Engine {
+@@ -298,21 +299,28 @@ impl SharedDFlash2Engine {
              df_head_dim as usize,
              host.kv_codec,
          );
-+        let df_cpu_kv = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+            .ok()
-+            .and_then(|v| v.parse::<usize>().ok())
-+            .unwrap_or(0) > 0;
++        let df_cpu_kv = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env() > 0;
          let mut df_k_caches = Vec::with_capacity(df_num_layers);
          let mut df_v_caches = Vec::with_capacity(df_num_layers);
          for _ in 0..df_num_layers {
@@ -205,67 +202,19 @@ index 67c8900..2470d03 100644
          let k1 = df_steps + 1;
          let max_df_toks = df_max_batch * k1;
 diff --git a/crates/onecat-models/src/blocks/kv_arena.rs b/crates/onecat-models/src/blocks/kv_arena.rs
-index faa0084..5f0534d 100644
+index faa0084..2c714be 100644
 --- a/crates/onecat-models/src/blocks/kv_arena.rs
 +++ b/crates/onecat-models/src/blocks/kv_arena.rs
-@@ -45,6 +45,56 @@ impl KvLayerStorage {
+@@ -45,6 +45,8 @@ impl KvLayerStorage {
          })
      }
  
 +    /// Allocates zero-initialized K/V data and optional scale buffers using CUDA VMM hybrid
 +    /// GPU+Host mapping (`gpu_prefix_bytes` in GPU HBM, remainder in pinned host RAM).
-+    pub fn alloc_hybrid_vmm(
-+        sess: &Session,
-+        kv_data_bytes: usize,
-+        kv_scale_bytes: usize,
-+        gpu_prefix_bytes: usize,
-+    ) -> Result<Self> {
-+        let k_cache = DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_data_bytes, gpu_prefix_bytes)?;
-+        let v_cache = DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_data_bytes, gpu_prefix_bytes)?;
-+        let (k_scales, v_scales) = if kv_scale_bytes > 0 {
-+            (
-+                Some(DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes)?),
-+                Some(DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes)?),
-+            )
-+        } else {
-+            (None, None)
-+        };
-+        Ok(Self {
-+            k_cache,
-+            v_cache,
-+            k_scales,
-+            v_scales,
-+        })
-+    }
-+
-+    /// Allocates zero-initialized K/V data and optional scale buffers in pinned zero-copy host RAM.
-+    pub fn alloc_host_mapped(
-+        sess: &Session,
-+        kv_data_bytes: usize,
-+        kv_scale_bytes: usize,
-+    ) -> Result<Self> {
-+        let k_cache = DeviceBuffer::alloc_host_mapped_zeroed(sess, kv_data_bytes)?;
-+        let v_cache = DeviceBuffer::alloc_host_mapped_zeroed(sess, kv_data_bytes)?;
-+        let (k_scales, v_scales) = if kv_scale_bytes > 0 {
-+            (
-+                Some(DeviceBuffer::alloc_host_mapped_zeroed(sess, kv_scale_bytes)?),
-+                Some(DeviceBuffer::alloc_host_mapped_zeroed(sess, kv_scale_bytes)?),
-+            )
-+        } else {
-+            (None, None)
-+        };
-+        Ok(Self {
-+            k_cache,
-+            v_cache,
-+            k_scales,
-+            v_scales,
-+        })
-+    }
-+
      #[inline]
      pub fn k_scales_ptr(&self) -> *const std::ffi::c_void {
          self.k_scales
-@@ -106,6 +156,7 @@ pub struct PagedKvArena {
+@@ -106,6 +108,7 @@ pub struct PagedKvArena {
      pub scale_bytes_per_block: usize,
      pub layer_data_bytes: usize,
      pub layer_scale_bytes: usize,
@@ -273,102 +222,128 @@ index faa0084..5f0534d 100644
      pub layers: Vec<KvLayerStorage>,
  }
  
-@@ -152,6 +203,57 @@ impl PagedKvArena {
-         dcp_size: usize,
+@@ -153,107 +156,10 @@ impl PagedKvArena {
          dcp_rank: usize,
          stream: OnecatStream,
-+    ) -> Result<Self> {
-+        Self::alloc_dcp_ex(sess, num_layers, total_blocks, block_size, local_kv_heads, head_dim, kv_codec_kind, dcp_size, dcp_rank, false, 0, stream)
-+    }
-+
-+    #[allow(clippy::too_many_arguments)]
-+    pub fn alloc_dcp_host_mapped(
-+        sess: &Session,
-+        num_layers: usize,
-+        total_blocks: usize,
-+        block_size: usize,
-+        local_kv_heads: usize,
-+        head_dim: usize,
-+        kv_codec_kind: KvCodecKind,
-+        dcp_size: usize,
-+        dcp_rank: usize,
-+        stream: OnecatStream,
-+    ) -> Result<Self> {
-+        Self::alloc_dcp_ex(sess, num_layers, total_blocks, block_size, local_kv_heads, head_dim, kv_codec_kind, dcp_size, dcp_rank, true, 0, stream)
-+    }
-+
-+    #[allow(clippy::too_many_arguments)]
-+    pub fn alloc_dcp_hybrid_vmm(
-+        sess: &Session,
-+        num_layers: usize,
-+        total_blocks: usize,
-+        block_size: usize,
-+        local_kv_heads: usize,
-+        head_dim: usize,
-+        kv_codec_kind: KvCodecKind,
-+        dcp_size: usize,
-+        dcp_rank: usize,
-+        gpu_prefix_bytes: usize,
-+        stream: OnecatStream,
-+    ) -> Result<Self> {
-+        Self::alloc_dcp_ex(sess, num_layers, total_blocks, block_size, local_kv_heads, head_dim, kv_codec_kind, dcp_size, dcp_rank, true, gpu_prefix_bytes, stream)
-+    }
-+
-+    #[allow(clippy::too_many_arguments)]
-+    fn alloc_dcp_ex(
-+        sess: &Session,
-+        num_layers: usize,
-+        total_blocks: usize,
-+        block_size: usize,
-+        local_kv_heads: usize,
-+        head_dim: usize,
-+        kv_codec_kind: KvCodecKind,
-+        dcp_size: usize,
-+        dcp_rank: usize,
-+        host_mapped: bool,
-+        gpu_prefix_bytes: usize,
-+        stream: OnecatStream,
      ) -> Result<Self> {
-         if dcp_size == 0 || !dcp_size.is_power_of_two() || dcp_rank >= dcp_size {
-             bail!(
-@@ -186,15 +288,31 @@ impl PagedKvArena {
- 
-         let mut layers = Vec::with_capacity(num_layers);
-         for _ in 0..num_layers {
+-        if dcp_size == 0 || !dcp_size.is_power_of_two() || dcp_rank >= dcp_size {
+-            bail!(
+-                "PagedKvArena::alloc_dcp: invalid dcp_size={dcp_size} dcp_rank={dcp_rank} \
+-                 (dcp_size must be power-of-2 >= 1 and dcp_rank < dcp_size)"
+-            );
+-        }
+-        onecat_plan::VramBudget::require_blocks(total_blocks, 2)?;
+-        let usable_blocks = total_blocks - 1;
+-        let dummy_block = usable_blocks as i32;
+-
+-        let (phys_total_blocks, phys_dummy_block) = if dcp_size == 1 {
+-            (total_blocks, dummy_block)
+-        } else {
+-            let phys_usable = if usable_blocks > dcp_rank {
+-                (usable_blocks - 1 - dcp_rank) / dcp_size + 1
+-            } else {
+-                0
+-            };
+-            (phys_usable + 1, phys_usable as i32)
+-        };
+-
+-        let data_bytes_per_block =
+-            (block_size * local_kv_heads * head_dim * kv_codec_kind.bytes_per_elem_x2()) / 2;
+-        let scale_bytes_per_block = if kv_codec_kind.has_scales() {
+-            block_size * local_kv_heads * std::mem::size_of::<f32>()
+-        } else {
+-            0
+-        };
+-        let layer_data_bytes = phys_total_blocks * data_bytes_per_block;
+-        let layer_scale_bytes = phys_total_blocks * scale_bytes_per_block;
+-
+-        let mut layers = Vec::with_capacity(num_layers);
+-        for _ in 0..num_layers {
 -            layers.push(KvLayerStorage::alloc(
 -                sess,
 -                layer_data_bytes,
 -                layer_scale_bytes,
 -                stream,
 -            )?);
-+            if host_mapped && gpu_prefix_bytes > 0 {
-+                layers.push(KvLayerStorage::alloc_hybrid_vmm(
-+                    sess,
-+                    layer_data_bytes,
-+                    layer_scale_bytes,
-+                    gpu_prefix_bytes,
-+                )?);
-+            } else if host_mapped {
-+                layers.push(KvLayerStorage::alloc_host_mapped(
-+                    sess,
-+                    layer_data_bytes,
-+                    layer_scale_bytes,
-+                )?);
-+            } else {
-+                layers.push(KvLayerStorage::alloc(
-+                    sess,
-+                    layer_data_bytes,
-+                    layer_scale_bytes,
-+                    stream,
-+                )?);
-+            }
-         }
+-        }
+-
+-        Ok(Self {
+-            kv_codec_kind,
+-            kv_codec: kv_codec_kind.to_ffi(),
+-            block_size: block_size as i32,
+-            local_kv_heads: local_kv_heads as i32,
+-            head_dim: head_dim as i32,
+-            total_blocks,
+-            usable_blocks,
+-            dummy_block,
+-            dcp_size,
+-            dcp_rank,
+-            phys_total_blocks,
+-            phys_dummy_block,
+-            data_bytes_per_block,
+-            scale_bytes_per_block,
+-            layer_data_bytes,
+-            layer_scale_bytes,
+-            layers,
+-        })
+-    }
+-
+-    #[inline]
+-    pub fn is_dcp(&self) -> bool {
+-        self.dcp_size > 1
+-    }
+-
+-    #[inline]
+-    pub fn owns_virtual_block(&self, block_id: usize) -> bool {
+-        block_id < self.usable_blocks
+-            && (self.dcp_size <= 1 || (block_id % self.dcp_size) == self.dcp_rank)
+-    }
+-
+-    #[inline]
+-    pub fn virtual_to_phys_block(&self, block_id: usize) -> Option<usize> {
+-        if self.owns_virtual_block(block_id) {
+-            Some(block_id / self.dcp_size.max(1))
+-        } else {
+-            None
+-        }
+-    }
+-
+-    #[inline]
+-    pub fn physical_vram_bytes(&self) -> usize {
+-        self.layers.len() * 2 * (self.layer_data_bytes + self.layer_scale_bytes)
+-    }
+-
+-    /// Allocates one additional standalone KV layer matching this arena's geometry (e.g. MTP KV).
+-    pub fn alloc_extra_layer(
+-        &self,
+-        sess: &Session,
+-        stream: OnecatStream,
+-    ) -> Result<KvLayerStorage> {
+-        KvLayerStorage::alloc(sess, self.layer_data_bytes, self.layer_scale_bytes, stream)
+-    }
+-
+-    #[inline]
+-    pub fn num_layers(&self) -> usize {
+-        self.layers.len()
++        Self::alloc_dcp_ex(sess, num_layers, total_blocks, block_size, local_kv_heads, head_dim, kv_codec_kind, dcp_size, dcp_rank, false, 0, stream)
+     }
  
-         Ok(Self {
-+            host_mapped,
-             kv_codec_kind,
-             kv_codec: kv_codec_kind.to_ffi(),
-             block_size: block_size as i32,
++    #[allow(clippy::too_many_arguments)]
+     #[inline]
+     pub fn layer(&self, idx: usize) -> &KvLayerStorage {
+         &self.layers[idx]
+diff --git a/crates/onecat-models/src/blocks/mod.rs b/crates/onecat-models/src/blocks/mod.rs
+index f73cb54..3e7a7f6 100644
+--- a/crates/onecat-models/src/blocks/mod.rs
++++ b/crates/onecat-models/src/blocks/mod.rs
+@@ -8,6 +8,7 @@ pub mod dflash2;
+ pub mod embed_pool;
+ pub mod gdn_pool;
+ pub mod graph_runner;
++pub mod cpu_kv_fold12;
+ pub mod kv_arena;
+ pub mod lm_head;
+ mod lm_head_fast;
 diff --git a/crates/onecat-models/src/deepseek_v41/mla_proj.rs b/crates/onecat-models/src/deepseek_v41/mla_proj.rs
 index 951fa7b..c80d03e 100644
 --- a/crates/onecat-models/src/deepseek_v41/mla_proj.rs
@@ -383,10 +358,15 @@ index 951fa7b..c80d03e 100644
          };
  
 diff --git a/crates/onecat-models/src/gemma4/buffers.rs b/crates/onecat-models/src/gemma4/buffers.rs
-index 7608490..311724f 100644
+index 7608490..12ee7ee 100644
 --- a/crates/onecat-models/src/gemma4/buffers.rs
 +++ b/crates/onecat-models/src/gemma4/buffers.rs
-@@ -24,6 +24,12 @@ pub(super) struct Gemma4Buffers {
+@@ -1,3 +1,4 @@
++use super::swa_ring_fold12::compute_swa_ring_kv_blocks;
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.2.1 — Gemma 4 Dual Heterogeneous PagedKvArenas (Sliding + Full, YOCO-Aware),
+ // Dual Proportional RoPE Tables, Constant Utility Buffers, and Fixed Activation Scratch.
+@@ -24,6 +25,12 @@ pub(super) struct Gemma4Buffers {
      pub(super) usable_kv_blocks: usize,
      pub(super) dummy_kv_block: i32,
      pub(super) block_size: i32,
@@ -399,7 +379,7 @@ index 7608490..311724f 100644
  
      /// Dual FP32 `(cos | sin)` RoPE tables (`[max_pos, head_dim]`).
      pub(super) cos_sin_sliding: DeviceBuffer,
-@@ -83,7 +89,9 @@ impl Gemma4Buffers {
+@@ -83,7 +90,9 @@ impl Gemma4Buffers {
          schedule: &Gemma4Schedule,
          plan: &SM70ExecutionPlan,
          arena_bytes: usize,
@@ -409,7 +389,7 @@ index 7608490..311724f 100644
          max_mlp_inter_local: i32,
          moe_inter_local: i32,
          stream: OnecatStream,
-@@ -98,7 +106,9 @@ impl Gemma4Buffers {
+@@ -98,7 +107,9 @@ impl Gemma4Buffers {
          // 1. Compute shared block count across BOTH heterogeneous KV arenas (respecting YOCO
          //    AND actual loaded `.1cw` arena size including PLE/vision weights so default
          //    `--gpu-memory-util 0.90` never over-allocates KV and OOMs).
@@ -420,7 +400,7 @@ index 7608490..311724f 100644
          let max_head_dim = meta.head_dim.max(meta.global_head_dim);
          let max_q_dim = (local_q_heads * max_head_dim).max(1);
          let max_kv_dim = (sliding_kv_local * meta.head_dim)
-@@ -134,28 +144,47 @@ impl Gemma4Buffers {
+@@ -134,28 +145,47 @@ impl Gemma4Buffers {
          } else {
              0
          };
@@ -474,7 +454,7 @@ index 7608490..311724f 100644
                  block_size,
                  sliding_kv_local,
                  meta.head_dim,
-@@ -169,7 +198,7 @@ impl Gemma4Buffers {
+@@ -169,7 +199,7 @@ impl Gemma4Buffers {
              Some(PagedKvArena::alloc(
                  sess,
                  schedule.num_full_kv_layers,
@@ -483,7 +463,7 @@ index 7608490..311724f 100644
                  block_size,
                  full_kv_local,
                  meta.global_head_dim,
-@@ -179,16 +208,40 @@ impl Gemma4Buffers {
+@@ -179,16 +209,40 @@ impl Gemma4Buffers {
          } else {
              None
          };
@@ -528,7 +508,7 @@ index 7608490..311724f 100644
              meta.head_dim,
              meta.rope_theta_sliding,
              meta.partial_rotary_factor_sliding,
-@@ -196,7 +249,7 @@ impl Gemma4Buffers {
+@@ -196,7 +250,7 @@ impl Gemma4Buffers {
          )?;
          let cos_sin_full = alloc_rope_cache(
              sess,
@@ -537,7 +517,7 @@ index 7608490..311724f 100644
              meta.global_head_dim,
              meta.rope_theta_full,
              meta.partial_rotary_factor_full,
-@@ -292,6 +345,11 @@ impl Gemma4Buffers {
+@@ -292,6 +346,11 @@ impl Gemma4Buffers {
              usable_kv_blocks,
              dummy_kv_block,
              block_size: block_size as i32,
@@ -549,271 +529,12 @@ index 7608490..311724f 100644
              cos_sin_sliding,
              cos_sin_full,
              d_ones_f16,
-@@ -454,3 +512,264 @@ pub(super) fn compute_shared_kv_blocks(
+@@ -454,3 +513,5 @@ pub(super) fn compute_shared_kv_blocks(
      };
      kv_budget.checked_div(combined_per_blk).unwrap_or(0)
  }
 +
 +
-+impl Gemma4Buffers {
-+    #[inline]
-+    pub(super) fn swa_ring_active(&self) -> bool {
-+        self.swa_ring_blocks_per_seq > 0
-+    }
-+
-+    pub(super) fn upload_swa_ring_step(
-+        &self,
-+        input: &crate::StepInput,
-+        stream: OnecatStream,
-+    ) -> Result<()> {
-+        let (Some(d_bt), Some(d_sm)) = (
-+            self.d_sliding_block_table.as_ref(),
-+            self.d_sliding_slot_mapping.as_ref(),
-+        ) else {
-+            return Ok(());
-+        };
-+        let ring = self.swa_ring_blocks_per_seq;
-+        let bs = self.block_size as usize;
-+        let n_seqs = input.num_seqs as usize;
-+        let stride = input.max_blocks_per_seq as usize;
-+        let mut bt = vec![self.sliding_dummy_kv_block; n_seqs * stride];
-+        let mut sm = vec![self.sliding_dummy_kv_block * self.block_size; input.num_tokens as usize];
-+        for s in 0..n_seqs {
-+            let raw_slot = input
-+                .mtp_seq_slots
-+                .get(s)
-+                .copied()
-+                .filter(|&v| v >= 0)
-+                .or_else(|| input.state_slots.get(s).copied())
-+                .unwrap_or(s as i32);
-+            let slot = raw_slot.max(0) as usize % self.swa_ring_slots.max(1);
-+            let base = slot * ring;
-+            for lb in 0..stride {
-+                bt[s * stride + lb] = (base + (lb % ring)) as i32;
-+            }
-+            let q0 = input.query_start_loc[s] as usize;
-+            let q1 = input.query_start_loc[s + 1] as usize;
-+            for t in q0..q1 {
-+                let pos = input.positions[t].max(0) as usize;
-+                let phys_blk = base + ((pos / bs) % ring);
-+                sm[t] = (phys_blk * bs + (pos % bs)) as i32;
-+            }
-+        }
-+        if !bt.is_empty() {
-+            d_bt.copy_from_host_slice(&bt, stream)?;
-+        }
-+        if !sm.is_empty() {
-+            d_sm.copy_from_host_slice(&sm, stream)?;
-+        }
-+        Ok(())
-+    }
-+
-+    pub(super) fn upload_swa_ring_dummy_capture(
-+        &self,
-+        bucket_size: usize,
-+        tokens_per_seq: usize,
-+        max_blocks_per_seq: usize,
-+        stream: OnecatStream,
-+    ) -> Result<()> {
-+        let (Some(d_bt), Some(d_sm)) = (
-+            self.d_sliding_block_table.as_ref(),
-+            self.d_sliding_slot_mapping.as_ref(),
-+        ) else {
-+            return Ok(());
-+        };
-+        let bt = vec![self.sliding_dummy_kv_block; bucket_size * max_blocks_per_seq];
-+        let sm = vec![self.sliding_dummy_kv_block * self.block_size; bucket_size * tokens_per_seq];
-+        if !bt.is_empty() {
-+            d_bt.copy_from_host_slice(&bt, stream)?;
-+        }
-+        if !sm.is_empty() {
-+            d_sm.copy_from_host_slice(&sm, stream)?;
-+        }
-+        Ok(())
-+    }
-+
-+    pub(super) fn upload_swa_ring_decode_replay(
-+        &self,
-+        input: &crate::StepInput,
-+        bucket_size: usize,
-+        dst_stride: usize,
-+        stream: OnecatStream,
-+    ) -> Result<()> {
-+        let (Some(d_bt), Some(d_sm)) = (
-+            self.d_sliding_block_table.as_ref(),
-+            self.d_sliding_slot_mapping.as_ref(),
-+        ) else {
-+            return Ok(());
-+        };
-+        let ring = self.swa_ring_blocks_per_seq;
-+        let bs = self.block_size as usize;
-+        let n_seqs = input.num_seqs as usize;
-+        let src_stride = (input.max_blocks_per_seq as usize).min(dst_stride);
-+        let mut bt = vec![self.sliding_dummy_kv_block; bucket_size * dst_stride];
-+        let mut sm = vec![self.sliding_dummy_kv_block * self.block_size; bucket_size];
-+        for s in 0..n_seqs {
-+            let raw_slot = input
-+                .mtp_seq_slots
-+                .get(s)
-+                .copied()
-+                .filter(|&v| v >= 0)
-+                .or_else(|| input.state_slots.get(s).copied())
-+                .unwrap_or(s as i32);
-+            let slot = raw_slot.max(0) as usize % self.swa_ring_slots.max(1);
-+            let base = slot * ring;
-+            for lb in 0..src_stride {
-+                bt[s * dst_stride + lb] = (base + (lb % ring)) as i32;
-+            }
-+            let pos = input.positions[s].max(0) as usize;
-+            let phys_blk = base + ((pos / bs) % ring);
-+            sm[s] = (phys_blk * bs + (pos % bs)) as i32;
-+        }
-+        if !bt.is_empty() {
-+            d_bt.copy_from_host_slice(&bt, stream)?;
-+        }
-+        if !sm.is_empty() {
-+            d_sm.copy_from_host_slice(&sm, stream)?;
-+        }
-+        Ok(())
-+    }
-+
-+    pub(super) fn upload_swa_ring_mtp_draft(
-+        &self,
-+        round: &crate::MtpRoundInput,
-+        stream: OnecatStream,
-+    ) -> Result<()> {
-+        let Some(d_bt) = self.d_sliding_block_table.as_ref() else {
-+            return Ok(());
-+        };
-+        let ring = self.swa_ring_blocks_per_seq;
-+        let n_seqs = round.num_seqs as usize;
-+        let stride = round.max_blocks_per_seq as usize;
-+        let mut bt = vec![self.sliding_dummy_kv_block; n_seqs * stride];
-+        for s in 0..n_seqs {
-+            let raw_slot = round
-+                .mtp_seq_slots
-+                .get(s)
-+                .copied()
-+                .filter(|&v| v >= 0)
-+                .or_else(|| round.state_slots.get(s).copied())
-+                .unwrap_or(s as i32);
-+            let slot = raw_slot.max(0) as usize % self.swa_ring_slots.max(1);
-+            let base = slot * ring;
-+            for lb in 0..stride {
-+                bt[s * stride + lb] = (base + (lb % ring)) as i32;
-+            }
-+        }
-+        if !bt.is_empty() {
-+            d_bt.copy_from_host_slice(&bt, stream)?;
-+        }
-+        Ok(())
-+    }
-+
-+    pub(super) fn upload_swa_ring_mtp_verify(
-+        &self,
-+        round: &crate::MtpRoundInput,
-+        eff_b: usize,
-+        dst_stride: usize,
-+        stream: OnecatStream,
-+    ) -> Result<()> {
-+        let (Some(d_bt), Some(d_sm)) = (
-+            self.d_sliding_block_table.as_ref(),
-+            self.d_sliding_slot_mapping.as_ref(),
-+        ) else {
-+            return Ok(());
-+        };
-+        let ring = self.swa_ring_blocks_per_seq;
-+        let bs = self.block_size as usize;
-+        let n_seqs = round.num_seqs as usize;
-+        let k1 = (round.mtp_steps as usize) + 1;
-+        let src_stride = (round.max_blocks_per_seq as usize).min(dst_stride);
-+        let mut bt = vec![self.sliding_dummy_kv_block; eff_b * dst_stride];
-+        let mut sm = vec![self.sliding_dummy_kv_block * self.block_size; eff_b * k1];
-+        for s in 0..n_seqs {
-+            let raw_slot = round
-+                .mtp_seq_slots
-+                .get(s)
-+                .copied()
-+                .filter(|&v| v >= 0)
-+                .or_else(|| round.state_slots.get(s).copied())
-+                .unwrap_or(s as i32);
-+            let slot = raw_slot.max(0) as usize % self.swa_ring_slots.max(1);
-+            let base = slot * ring;
-+            for lb in 0..src_stride {
-+                bt[s * dst_stride + lb] = (base + (lb % ring)) as i32;
-+            }
-+            let base_pos = round.base_kv_lens[s].max(0) as usize;
-+            for j in 0..k1 {
-+                let pos = base_pos + j;
-+                let phys_blk = base + ((pos / bs) % ring);
-+                sm[s * k1 + j] = (phys_blk * bs + (pos % bs)) as i32;
-+            }
-+        }
-+        if !bt.is_empty() {
-+            d_bt.copy_from_host_slice(&bt, stream)?;
-+        }
-+        if !sm.is_empty() {
-+            d_sm.copy_from_host_slice(&sm, stream)?;
-+        }
-+        Ok(())
-+    }
-+}
-+
-+#[allow(clippy::too_many_arguments)]
-+fn compute_swa_ring_kv_blocks(
-+    plan: &SM70ExecutionPlan,
-+    meta: &Gemma4Meta,
-+    schedule: &Gemma4Schedule,
-+    sliding_kv_local: usize,
-+    full_kv_local: usize,
-+    block_size: usize,
-+    max_batch: usize,
-+    max_step_tokens: usize,
-+    reserved_non_kv_bytes: usize,
-+    shared_total_blocks: usize,
-+) -> (usize, usize, usize, usize) {
-+    if schedule.num_sliding_kv_layers == 0
-+        || schedule.num_full_kv_layers == 0
-+        || meta.sliding_window == 0
-+    {
-+        return (shared_total_blocks, shared_total_blocks, 0, 0);
-+    }
-+    let elem_x2 = plan.kv_codec.bytes_per_elem_x2();
-+    let scale_b = if plan.kv_codec.has_scales() { 4usize } else { 0usize };
-+    let sliding_per_blk = 2
-+        * ((block_size * sliding_kv_local * meta.head_dim * elem_x2) / 2
-+            + block_size * sliding_kv_local * scale_b)
-+        * schedule.num_sliding_kv_layers;
-+    let full_per_blk = 2
-+        * ((block_size * full_kv_local * meta.global_head_dim * elem_x2) / 2
-+            + block_size * full_kv_local * scale_b)
-+        * schedule.num_full_kv_layers;
-+    let avail_from_usable =
-+        (plan.vram.usable_vram_bytes as usize).saturating_sub(reserved_non_kv_bytes);
-+    let kv_budget = if plan.vram.usable_vram_bytes > 0 && reserved_non_kv_bytes > 0 {
-+        (plan.vram.kv_cache_bytes as usize).min(avail_from_usable)
-+    } else {
-+        plan.vram.kv_cache_bytes as usize
-+    };
-+    let ring_blocks = (meta.sliding_window + max_step_tokens).div_ceil(block_size) + 2;
-+    let mut slots = max_batch.clamp(1, 8);
-+    while slots > 1
-+        && (slots * ring_blocks + 1).saturating_mul(sliding_per_blk) > kv_budget / 3
-+    {
-+        slots -= 1;
-+    }
-+    let sliding_total = slots * ring_blocks + 1;
-+    let sliding_bytes = sliding_total.saturating_mul(sliding_per_blk);
-+    if sliding_bytes >= kv_budget {
-+        return (shared_total_blocks, shared_total_blocks, 0, 0);
-+    }
-+    let full_total = (kv_budget - sliding_bytes) / full_per_blk.max(1);
-+    if full_total > shared_total_blocks && full_total >= 16 {
-+        (sliding_total, full_total, ring_blocks, slots)
-+    } else {
-+        (shared_total_blocks, shared_total_blocks, 0, 0)
-+    }
-+}
 diff --git a/crates/onecat-models/src/gemma4/forward.rs b/crates/onecat-models/src/gemma4/forward.rs
 index ece2f33..ac1d789 100644
 --- a/crates/onecat-models/src/gemma4/forward.rs
@@ -1207,10 +928,18 @@ index 3ad04fd..2636d8b 100644
  
      pub(super) fn tp_all_reduce_fp16(
 diff --git a/crates/onecat-models/src/gemma4/mod.rs b/crates/onecat-models/src/gemma4/mod.rs
-index 379ff7d..7ffdc76 100644
+index 379ff7d..ae74b4d 100644
 --- a/crates/onecat-models/src/gemma4/mod.rs
 +++ b/crates/onecat-models/src/gemma4/mod.rs
-@@ -42,6 +42,7 @@ use self::weights::resolve_gemma4_weights;
+@@ -13,6 +13,7 @@
+ // Zero unsafe. Zero production `.unwrap()/.expect()`. Zero `getenv()` in hot paths.
+ 
+ mod buffers;
++mod swa_ring_fold12;
+ mod forward;
+ mod layers;
+ mod moe;
+@@ -42,6 +43,7 @@ use self::weights::resolve_gemma4_weights;
  pub struct Gemma4Rank {
      // Keep WeightArena alive for the full lifetime of bound DevicePtr handles.
      _arena: WeightArena,
@@ -1218,7 +947,7 @@ index 379ff7d..7ffdc76 100644
      pub(super) rank: usize,
      pub(super) tp_size: usize,
      pub(super) accel: AccelerationProfile,
-@@ -138,11 +139,23 @@ impl Gemma4Rank {
+@@ -138,11 +140,23 @@ impl Gemma4Rank {
              &resolved.schedule,
              plan,
              arena.arena_bytes(),
@@ -1242,7 +971,7 @@ index 379ff7d..7ffdc76 100644
  
          let step_io = StepDeviceStaging::alloc(
              sess,
-@@ -187,6 +200,11 @@ impl Gemma4Rank {
+@@ -187,6 +201,11 @@ impl Gemma4Rank {
              Some(mtp_w) if spec_k > 0 => Some(Gemma4MtpState::alloc(
                  sess,
                  mtp_w,
@@ -1254,7 +983,7 @@ index 379ff7d..7ffdc76 100644
                  meta.hidden_size,
                  spec_k,
                  spec_max_batch,
-@@ -244,6 +262,7 @@ impl Gemma4Rank {
+@@ -244,6 +263,7 @@ impl Gemma4Rank {
  
          Ok(Self {
              _arena: arena,
@@ -1342,7 +1071,7 @@ index c27973f..96650e3 100644
                  if w13.is_null() || w2.is_null() {
                      bail!("Gemma 4 layer {layer_idx} FP16 MoE has null expert weight pointer");
 diff --git a/crates/onecat-models/src/gemma4/mtp.rs b/crates/onecat-models/src/gemma4/mtp.rs
-index b43332f..f4d0f83 100644
+index b43332f..e961f27 100644
 --- a/crates/onecat-models/src/gemma4/mtp.rs
 +++ b/crates/onecat-models/src/gemma4/mtp.rs
 @@ -22,7 +22,7 @@ use onecat_ops::{
@@ -1354,7 +1083,7 @@ index b43332f..f4d0f83 100644
  use crate::{MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, StepInput};
  
  use super::Gemma4Rank;
-@@ -31,6 +31,7 @@ use super::types::Gemma4MtpWeights;
+@@ -31,12 +31,14 @@ use super::types::Gemma4MtpWeights;
  /// Runtime buffers and state for Gemma 4 Q-only MTP speculative decoding.
  pub(super) struct Gemma4MtpState {
      pub(super) weights: Gemma4MtpWeights,
@@ -1362,7 +1091,14 @@ index b43332f..f4d0f83 100644
      pub(super) steps: usize,
      pub(super) max_batch: usize,
      /// Per-sequence saved backbone hidden state `[max_batch, backbone_hidden_size]` FP16.
-@@ -46,21 +47,59 @@ pub(super) struct Gemma4MtpState {
+     pub(super) d_seq_hidden: DeviceBuffer,
+     /// Step scratch buffers for Q-only MTP drafting.
+     pub(super) d_token_ids: DeviceBuffer,
++    #[allow(dead_code)]
+     pub(super) d_positions: DeviceBuffer,
+     pub(super) d_seq_lens: DeviceBuffer,
+     pub(super) d_q_start: DeviceBuffer,
+@@ -46,21 +48,59 @@ pub(super) struct Gemma4MtpState {
      pub(super) d_draft_h: DeviceBuffer,
      pub(super) d_draft_out: DeviceBuffer,
      pub(super) d_draft_tok_out: DeviceBuffer,
@@ -1423,7 +1159,7 @@ index b43332f..f4d0f83 100644
              steps: steps.clamp(1, 7),
              max_batch: mb,
              d_seq_hidden: sess.alloc_zeroed(mb * backbone_hidden * 2, stream)?,
-@@ -74,6 +113,8 @@ impl Gemma4MtpState {
+@@ -74,6 +114,8 @@ impl Gemma4MtpState {
              d_draft_h: sess.alloc_buffer(mb * draft_h * 2)?,
              d_draft_out: sess.alloc_buffer(mb * backbone_hidden * 2)?,
              d_draft_tok_out: sess.alloc_zeroed(mb * 4, stream)?,
@@ -1432,7 +1168,7 @@ index b43332f..f4d0f83 100644
          })
      }
  }
-@@ -142,6 +183,7 @@ impl Gemma4Rank {
+@@ -142,6 +184,7 @@ impl Gemma4Rank {
          self.step_io
              .d_block_table
              .copy_from_host_slice(&round.block_table[..actual_b * bt_stride], stream)?;
@@ -1440,7 +1176,7 @@ index b43332f..f4d0f83 100644
  
          // Gather each active sequence's committed hidden state into contiguous `d_draft_out`.
          let row_bytes = (self.hidden_size as usize) * 2;
-@@ -162,34 +204,47 @@ impl Gemma4Rank {
+@@ -162,34 +205,47 @@ impl Gemma4Rank {
              }
          }
  
@@ -1507,7 +1243,7 @@ index b43332f..f4d0f83 100644
              }
          }
  
-@@ -219,6 +274,7 @@ impl Gemma4Rank {
+@@ -219,6 +275,7 @@ impl Gemma4Rank {
              self.graph_max_kv_len,
              stream,
          )?;
@@ -1515,7 +1251,7 @@ index b43332f..f4d0f83 100644
          if use_graph {
              graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
          } else {
-@@ -281,32 +337,25 @@ impl Gemma4Rank {
+@@ -281,32 +338,25 @@ impl Gemma4Rank {
      }
  
      #[allow(clippy::too_many_arguments)]
@@ -1553,7 +1289,7 @@ index b43332f..f4d0f83 100644
  
          // 1. `embed = embed_tokens(tokens) * sqrt(H_backbone)`
          ops_tensor::embedding_lookup_fp16(
-@@ -384,7 +433,7 @@ impl Gemma4Rank {
+@@ -384,7 +434,7 @@ impl Gemma4Rank {
                      q_norm_w: layer.q_norm.as_ptr(),
                      k_norm_w: ptr::null(),
                      cos_sin_cache: cos_sin.as_ptr(),
@@ -1562,7 +1298,7 @@ index b43332f..f4d0f83 100644
                      slot_mapping: ptr::null(),
                      k_cache: ptr::null_mut(),
                      v_cache: ptr::null_mut(),
-@@ -411,7 +460,15 @@ impl Gemma4Rank {
+@@ -411,7 +461,15 @@ impl Gemma4Rank {
                      v_cache: kv.v_cache.as_ptr(),
                      k_scales: kv.k_scales_ptr(),
                      v_scales: kv.v_scales_ptr(),
@@ -1579,7 +1315,7 @@ index b43332f..f4d0f83 100644
                      seq_lens: mtp.d_seq_lens.as_ptr() as *const i32,
                      query_start_loc: mtp.d_q_start.as_ptr() as *const i32,
                      output: self.bufs.d_attn_out.as_mut_ptr(),
-@@ -524,43 +581,81 @@ impl Gemma4Rank {
+@@ -524,43 +582,81 @@ impl Gemma4Rank {
              h_dr,
              stream,
          )?;
@@ -1962,8 +1698,20 @@ index 76ccfdb..ebb8736 100644
          layers,
      }))
  }
+diff --git a/crates/onecat-models/src/lib.rs b/crates/onecat-models/src/lib.rs
+index 808f708..2cc5b6f 100644
+--- a/crates/onecat-models/src/lib.rs
++++ b/crates/onecat-models/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod deepseek_v41;
+ pub mod gemma4;
+ pub mod inkling2;
+ mod linear_weight;
++mod p12_linear;
+ pub mod llama_qwen;
+ pub mod mistral5;
+ pub mod muse_glimmer;
 diff --git a/crates/onecat-models/src/linear_weight.rs b/crates/onecat-models/src/linear_weight.rs
-index 2dcd691..e09cd41 100644
+index 2dcd691..e65fd86 100644
 --- a/crates/onecat-models/src/linear_weight.rs
 +++ b/crates/onecat-models/src/linear_weight.rs
 @@ -7,7 +7,7 @@ use std::ptr;
@@ -2076,216 +1824,15 @@ index 2dcd691..e09cd41 100644
          };
          if can_fuse {
              self.forward_impl(
-@@ -324,6 +375,208 @@ impl LinearWeight {
+@@ -324,6 +375,7 @@ impl LinearWeight {
          Ok(false)
      }
  
 +
-+    #[allow(clippy::too_many_arguments)]
-+    #[allow(clippy::too_many_arguments)]
-+    pub fn forward_p12_split4(
-+        &self,
-+        sess: &Session,
-+        input: *const c_void,
-+        out0: *mut c_void,
-+        out1: *mut c_void,
-+        out2: *mut c_void,
-+        out3: *mut c_void,
-+        d0: i32,
-+        d1: i32,
-+        d2: i32,
-+        d3: i32,
-+        m: i32,
-+        stream: OnecatStream,
-+    ) -> Result<bool> {
-+        let Self::P12 {
-+            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
-+        } = *self else {
-+            return Ok(false);
-+        };
-+        if !(2..=8).contains(&m)
-+            || (k & 127) != 0
-+            || (d0 & 7) != 0
-+            || (d1 & 7) != 0
-+            || (d2 & 7) != 0
-+            || (d3 & 7) != 0
-+            || (d0 + d1 + d2 + d3) != n
-+        {
-+            return Ok(false);
-+        }
-+        ops_linear::gemm_p12_split4(
-+            sess,
-+            &OnecatGemmP12Desc {
-+                input,
-+                sm: sm.as_ptr(),
-+                ex: ex.as_ptr(),
-+                exp_lut: exp_lut.as_ptr(),
-+                rowptr: rowptr.as_ptr(),
-+                ecol: ecol.as_ptr(),
-+                eval: eval.as_ptr(),
-+                bias: std::ptr::null(),
-+                output: std::ptr::null_mut(),
-+                workspace: std::ptr::null_mut(),
-+                workspace_bytes: 0,
-+                m,
-+                n,
-+                k,
-+                num_escapes,
-+                dp_slot0: [std::ptr::null_mut(); 3],
-+                dp_slot1: [std::ptr::null_mut(); 3],
-+                dp_push_gen: std::ptr::null(),
-+                dp_world_size: 0,
-+            },
-+            out0, out1, out2, out3, d0, d1, d2, d3, stream,
-+        )?;
-+        Ok(true)
-+    }
-+
-+    pub fn forward_p12_swiglu(
-+        &self,
-+        sess: &Session,
-+        input: *const c_void,
-+        out_mid: *mut c_void,
-+        inter_local: i32,
-+        m: i32,
-+        stream: OnecatStream,
-+    ) -> Result<bool> {
-+        let Self::P12 {
-+            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
-+        } = *self else {
-+            return Ok(false);
-+        };
-+        if !(2..=8).contains(&m) || (k & 127) != 0 || (inter_local & 7) != 0 || n != 2 * inter_local {
-+            return Ok(false);
-+        }
-+        ops_linear::gemm_p12_swiglu(
-+            sess,
-+            &OnecatGemmP12Desc {
-+                input,
-+                sm: sm.as_ptr(),
-+                ex: ex.as_ptr(),
-+                exp_lut: exp_lut.as_ptr(),
-+                rowptr: rowptr.as_ptr(),
-+                ecol: ecol.as_ptr(),
-+                eval: eval.as_ptr(),
-+                bias: std::ptr::null(),
-+                output: std::ptr::null_mut(),
-+                workspace: std::ptr::null_mut(),
-+                workspace_bytes: 0,
-+                m,
-+                n,
-+                k,
-+                num_escapes,
-+                dp_slot0: [std::ptr::null_mut(); 3],
-+                dp_slot1: [std::ptr::null_mut(); 3],
-+                dp_push_gen: std::ptr::null(),
-+                dp_world_size: 0,
-+            },
-+            out_mid,
-+            inter_local,
-+            stream,
-+        )?;
-+        Ok(true)
-+    }
-+
-+    pub fn forward_p12_geglu(
-+        &self,
-+        sess: &Session,
-+        input: *const c_void,
-+        out_mid: *mut c_void,
-+        inter_local: i32,
-+        m: i32,
-+        stream: OnecatStream,
-+    ) -> Result<bool> {
-+        let Self::P12 {
-+            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
-+        } = *self else {
-+            return Ok(false);
-+        };
-+        if !(6..=8).contains(&m) || (k & 127) != 0 || (inter_local & 7) != 0 || n != 2 * inter_local {
-+            return Ok(false);
-+        }
-+        ops_linear::gemm_p12_geglu(
-+            sess,
-+            &OnecatGemmP12Desc {
-+                input,
-+                sm: sm.as_ptr(),
-+                ex: ex.as_ptr(),
-+                exp_lut: exp_lut.as_ptr(),
-+                rowptr: rowptr.as_ptr(),
-+                ecol: ecol.as_ptr(),
-+                eval: eval.as_ptr(),
-+                bias: std::ptr::null(),
-+                output: std::ptr::null_mut(),
-+                workspace: std::ptr::null_mut(),
-+                workspace_bytes: 0,
-+                m,
-+                n,
-+                k,
-+                num_escapes,
-+                dp_slot0: [std::ptr::null_mut(); 3],
-+                dp_slot1: [std::ptr::null_mut(); 3],
-+                dp_push_gen: std::ptr::null(),
-+                dp_world_size: 0,
-+            },
-+            out_mid,
-+            inter_local,
-+            stream,
-+        )?;
-+        Ok(true)
-+    }
-+
-+    pub fn forward_p12_direct_push(
-+        &self,
-+        sess: &Session,
-+        input: *const c_void,
-+        output: *mut c_void,
-+        m: i32,
-+        workspace: *mut c_void,
-+        workspace_bytes: usize,
-+        mb: &onecat_ops::DirectPushMailbox,
-+        stream: OnecatStream,
-+    ) -> Result<bool> {
-+        let Self::P12 {
-+            sm, ex, exp_lut, rowptr, ecol, eval, num_escapes, n, k,
-+        } = *self else {
-+            return Ok(false);
-+        };
-+        if (n & 7) != 0 || (mb.world_size != 2 && mb.world_size != 4) {
-+            return Ok(false);
-+        }
-+        ops_linear::gemm_p12(
-+            sess,
-+            &OnecatGemmP12Desc {
-+                input,
-+                sm: sm.as_ptr(),
-+                ex: ex.as_ptr(),
-+                exp_lut: exp_lut.as_ptr(),
-+                rowptr: rowptr.as_ptr(),
-+                ecol: ecol.as_ptr(),
-+                eval: eval.as_ptr(),
-+                bias: std::ptr::null(),
-+                output,
-+                workspace,
-+                workspace_bytes,
-+                m,
-+                n,
-+                k,
-+                num_escapes,
-+                dp_slot0: [mb.slot0[0].as_mut_ptr(), mb.slot0[1].as_mut_ptr(), mb.slot0[2].as_mut_ptr()],
-+                dp_slot1: [mb.slot1[0].as_mut_ptr(), mb.slot1[1].as_mut_ptr(), mb.slot1[2].as_mut_ptr()],
-+                dp_push_gen: mb.push_gen.as_ptr(),
-+                dp_world_size: mb.world_size,
-+            },
-+            stream,
-+        )?;
-+        Ok(true)
-+    }
-+
      #[allow(clippy::too_many_arguments)]
      #[inline]
      fn forward_impl(
-@@ -339,6 +592,41 @@ impl LinearWeight {
+@@ -339,6 +391,41 @@ impl LinearWeight {
          stream: OnecatStream,
      ) -> Result<()> {
          match *self {
@@ -2328,7 +1875,7 @@ index 2dcd691..e09cd41 100644
                  sess,
                  &OnecatGemmFp16Desc {
 diff --git a/crates/onecat-models/src/mistral5/buffers.rs b/crates/onecat-models/src/mistral5/buffers.rs
-index e1e07e4..aa7c95c 100644
+index e1e07e4..ddfb9c2 100644
 --- a/crates/onecat-models/src/mistral5/buffers.rs
 +++ b/crates/onecat-models/src/mistral5/buffers.rs
 @@ -29,7 +29,7 @@ use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
@@ -2385,14 +1932,11 @@ index e1e07e4..aa7c95c 100644
      })
  }
  
-@@ -529,9 +541,18 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -529,9 +541,15 @@ pub(super) fn alloc_mistral5_runtime(
      };
      let max_logit_rows = max_batch.saturating_mul(mtp_steps + 1).max(max_batch);
      let max_step_tokens = plan.prefill_chunk.max(max_logit_rows).max(512);
-+    let cpu_kv_tokens = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+        .ok()
-+        .and_then(|v| v.parse::<usize>().ok())
-+        .unwrap_or(0);
++    let cpu_kv_tokens = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
      let block_size = plan.block_size.max(1);
 -    let graph_max_kv_len = plan.max_context.max(block_size) as i32;
 -    let max_bt = plan.max_context.div_ceil(block_size) + 1;
@@ -2406,7 +1950,7 @@ index e1e07e4..aa7c95c 100644
      let idx_stride = compute_idx_score_stride(graph_max_kv_len as usize, dcp_size);
      let lk = (model_cfg.linear_num_key_heads / tp_size).max(1);
      let lv = (model_cfg.linear_num_value_heads / tp_size).max(1);
-@@ -682,25 +703,59 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -682,25 +700,59 @@ pub(super) fn alloc_mistral5_runtime(
      let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
  
      let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
@@ -2485,7 +2029,7 @@ index e1e07e4..aa7c95c 100644
      if rank == 0 && kv_layout.usable_virtual_blocks.saturating_mul(block_size) < plan.max_context {
          warn!(
              kv_tokens = kv_layout.usable_virtual_blocks * block_size,
-@@ -738,12 +793,40 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -738,12 +790,40 @@ pub(super) fn alloc_mistral5_runtime(
          kv_scale_bytes_per_block: kv_layout.blk.kv_scale_bytes_per_block,
          idx_k_bytes_per_block: kv_layout.blk.idx_k_bytes_per_block,
          idx_s_bytes_per_block: kv_layout.blk.idx_s_bytes_per_block,
@@ -2897,7 +2441,7 @@ index 58a8b20..e711bed 100644
          let outs = [(out_fp16, hidden_size)];
          let (ran_dp, _) = try_forward_dense_linear_ex(
 diff --git a/crates/onecat-models/src/muse_glimmer/mod.rs b/crates/onecat-models/src/muse_glimmer/mod.rs
-index c79a594..8f2d0f7 100644
+index c79a594..23bd164 100644
 --- a/crates/onecat-models/src/muse_glimmer/mod.rs
 +++ b/crates/onecat-models/src/muse_glimmer/mod.rs
 @@ -30,7 +30,7 @@ use crate::blocks::dflash2::{
@@ -2964,21 +2508,18 @@ index c79a594..8f2d0f7 100644
  
          let mut lm_head = UnifiedLmHead::new(
              sess,
-@@ -219,8 +249,13 @@ impl MuseGlimmerRank {
+@@ -219,8 +249,10 @@ impl MuseGlimmerRank {
          let d_ones_d = sess.alloc_buffer((head_dim as usize) * 2)?;
          d_ones_d.copy_from_host_slice(&vec![FP16_ONE_BITS; head_dim as usize], stream)?;
  
-+        let cpu_kv_tokens: usize = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+            .ok()
-+            .and_then(|v| v.parse::<usize>().ok())
-+            .unwrap_or(0);
++        let cpu_kv_tokens: usize = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
          let max_pos = plan
              .max_context
 +            .max(cpu_kv_tokens)
              .max(4096)
              .min(model_cfg.max_position_embeddings.max(4096));
          let cos_sin_cache = sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?;
-@@ -279,7 +314,40 @@ impl MuseGlimmerRank {
+@@ -279,7 +311,40 @@ impl MuseGlimmerRank {
                  }
              }
          }
@@ -3019,7 +2560,7 @@ index c79a594..8f2d0f7 100644
          let total_kv_blocks = budget_shared_kv_blocks(
              sess,
              &arena,
-@@ -292,18 +360,45 @@ impl MuseGlimmerRank {
+@@ -292,18 +357,45 @@ impl MuseGlimmerRank {
              df_meta.as_ref(),
              df_max_batch,
              max_step_tokens,
@@ -3076,7 +2617,7 @@ index c79a594..8f2d0f7 100644
  
          let max_kv_tokens = kv_arena.usable_blocks * block_size;
          let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
-@@ -361,34 +456,6 @@ impl MuseGlimmerRank {
+@@ -361,34 +453,6 @@ impl MuseGlimmerRank {
              None
          };
  
@@ -3111,7 +2652,7 @@ index c79a594..8f2d0f7 100644
          ops_mem::stream_sync(stream)?;
          let use_direct_push =
              plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
-@@ -438,6 +505,29 @@ impl MuseGlimmerRank {
+@@ -438,6 +502,29 @@ impl MuseGlimmerRank {
              cos_sin_cache,
              d_ones_h,
              d_ones_d,
@@ -3141,7 +2682,7 @@ index c79a594..8f2d0f7 100644
              kv_arena,
              graph_max_kv_len,
              use_direct_push,
-@@ -447,6 +537,7 @@ impl MuseGlimmerRank {
+@@ -447,6 +534,7 @@ impl MuseGlimmerRank {
              scratch,
              accel: plan.accel.clone(),
              step_io,
@@ -3149,7 +2690,7 @@ index c79a594..8f2d0f7 100644
              lm_head,
              lm_head_scaled_in_weight,
              dflash2,
-@@ -549,6 +640,7 @@ impl MuseGlimmerRank {
+@@ -549,6 +637,7 @@ impl MuseGlimmerRank {
              query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
              swa_slot_mapping: self.swa_slot_mapping_ptr(),
              swa_block_table: self.swa_block_table_ptr(),
@@ -3157,7 +2698,7 @@ index c79a594..8f2d0f7 100644
          };
          let completed = forward_backbone(
              sess,
-@@ -609,7 +701,7 @@ fn budget_shared_kv_blocks(
+@@ -609,7 +698,7 @@ fn budget_shared_kv_blocks(
      let (df_per_blk, df_scratch) = match df_meta {
          Some(dm) => (
              dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
@@ -3166,7 +2707,7 @@ index c79a594..8f2d0f7 100644
          ),
          None => (0, 0),
      };
-@@ -617,24 +709,35 @@ fn budget_shared_kv_blocks(
+@@ -617,24 +706,35 @@ fn budget_shared_kv_blocks(
      let free_now = device_query(sess.device_id())
          .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
      let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
@@ -3213,15 +2754,12 @@ index c79a594..8f2d0f7 100644
      // The planner counts blocks of every layer; with the SWA ring a block holds the global
      // layers only, so its block count is not a limit here (as for Inkling-2).
      let blocks = if swa_fixed_bytes > 0 {
-@@ -642,7 +745,13 @@ fn budget_shared_kv_blocks(
+@@ -642,7 +742,10 @@ fn budget_shared_kv_blocks(
      } else {
          (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
      };
 -    VramBudget::require_blocks(blocks, 2)?;
-+    let cpu_kv_on = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+        .ok()
-+        .and_then(|v| v.parse::<usize>().ok())
-+        .unwrap_or(0) > 0;
++    let cpu_kv_on = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env() > 0;
 +    if !cpu_kv_on {
 +        VramBudget::require_blocks(blocks, 2)?;
 +    }
@@ -3327,7 +2865,7 @@ index 43d2057..92a51a6 100644
      let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
          resolve_linear_lm_head(
 diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
-index 82fffb0..652c8a9 100644
+index 82fffb0..dd13086 100644
 --- a/crates/onecat-models/src/qwen4_moe/buffers.rs
 +++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
 @@ -322,15 +322,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
@@ -3407,15 +2945,12 @@ index 82fffb0..652c8a9 100644
      }
      let mut budget = compute_qwen4_kv_budget(&budget_args);
      // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
-@@ -605,7 +626,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -605,7 +626,12 @@ pub(super) fn alloc_kv_and_gdn_caches(
          }
      }
      let workspace_bytes = budget.workspace_bytes;
 -    let total_kv_blocks = onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
-+    let cpu_kv_tokens: usize = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+        .ok()
-+        .and_then(|v| v.parse::<usize>().ok())
-+        .unwrap_or(0);
++    let cpu_kv_tokens: usize = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
 +    let total_kv_blocks = if cpu_kv_tokens > 0 {
 +        budget.total_kv_blocks
 +    } else {
@@ -3424,7 +2959,7 @@ index 82fffb0..652c8a9 100644
      if rank == 0 {
          info!(
              kv_codec = plan.kv_codec.as_str(),
-@@ -625,18 +654,72 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -625,18 +651,72 @@ pub(super) fn alloc_kv_and_gdn_caches(
          );
      }
  
@@ -3509,7 +3044,7 @@ index 82fffb0..652c8a9 100644
  
      let mut gdn_pool = HybridGdnPool::alloc(
          sess,
-@@ -668,7 +751,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -668,7 +748,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
      let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
      if has_qsa_indexer {
          for _ in 0..num_kv_layers {
@@ -3527,24 +3062,29 @@ index 82fffb0..652c8a9 100644
                  .push(sess.alloc_zeroed(gdn_pool.total_slots * qsa_ring_slot_bytes, stream)?);
          }
 diff --git a/crates/onecat-models/src/qwen4_moe/mod.rs b/crates/onecat-models/src/qwen4_moe/mod.rs
-index 2030168..fc0f44b 100644
+index 2030168..e8455dc 100644
 --- a/crates/onecat-models/src/qwen4_moe/mod.rs
 +++ b/crates/onecat-models/src/qwen4_moe/mod.rs
-@@ -213,7 +213,12 @@ impl Qwen4MoeRank {
+@@ -28,6 +28,7 @@ mod mtp_sync;
+ mod mtp_weights;
+ mod pack;
+ mod ple;
++mod ple_p12;
+ mod ple_prefetch;
+ mod prefill_lane;
+ mod qsa;
+@@ -213,7 +214,9 @@ impl Qwen4MoeRank {
          let has_qsa_indexer = resolved_layers.has_qsa_indexer;
  
          let stream = sess.compute_stream();
 -        let max_pos = plan.max_context.max(1024);
-+        let cpu_kv_tokens: usize = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+            .ok()
-+            .and_then(|v| v.parse::<usize>().ok())
-+            .unwrap_or(0);
++        let cpu_kv_tokens: usize = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
 +        let eff_ctx = plan.max_context.max(cpu_kv_tokens).min(1_048_576);
 +        let max_pos = eff_ctx.max(1024);
          let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
          ops_attn::rope_init_fp64_cache_ex(
              DeviceMutPtr::from_buf(&cos_sin_cache),
-@@ -288,8 +293,8 @@ impl Qwen4MoeRank {
+@@ -288,8 +291,8 @@ impl Qwen4MoeRank {
              .max(max_batch)
              .max(spec_max_batch * (spec_steps + 1))
              .max(256);
@@ -3556,11 +3096,14 @@ index 2030168..fc0f44b 100644
          let gdn_replay_eligible = spec_steps > 0
              && verify_replay_dims_eligible(
 diff --git a/crates/onecat-models/src/qwen4_moe/moe.rs b/crates/onecat-models/src/qwen4_moe/moe.rs
-index 2f01b56..7892ec3 100644
+index 2f01b56..1c445ca 100644
 --- a/crates/onecat-models/src/qwen4_moe/moe.rs
 +++ b/crates/onecat-models/src/qwen4_moe/moe.rs
-@@ -12,7 +12,7 @@ use onecat_ops::norm_hc as ops_hc;
- use onecat_ops::spec as ops_spec;
+@@ -9,10 +9,9 @@ use onecat_ops::linear as ops_linear;
+ use onecat_ops::mem as ops_mem;
+ use onecat_ops::moe as ops_moe;
+ use onecat_ops::norm_hc as ops_hc;
+-use onecat_ops::spec as ops_spec;
  use onecat_ops::{
      Comm, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp16Desc,
 -    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatMoeRouterDesc, OnecatStream, P2pLlHandle, Session,
@@ -3568,7 +3111,7 @@ index 2f01b56..7892ec3 100644
  };
  
  use crate::LinearWeight;
-@@ -88,23 +88,32 @@ impl Qwen4ExecView<'_> {
+@@ -88,23 +87,32 @@ impl Qwen4ExecView<'_> {
              return Ok((DevicePtr::null(), DevicePtr::null()));
          };
          let sc = self.scratch;
@@ -3614,7 +3157,7 @@ index 2f01b56..7892ec3 100644
          sh_down.forward(
              sess,
              sc.d_mlp_mid.as_ptr(),
-@@ -149,23 +158,32 @@ impl Qwen4ExecView<'_> {
+@@ -149,23 +157,32 @@ impl Qwen4ExecView<'_> {
          };
          let sh = self.shared;
          let sc = self.scratch;
@@ -3660,7 +3203,7 @@ index 2f01b56..7892ec3 100644
          if let Some(ref sh_gate) = moe.shared_gate {
              sh_gate.forward(
                  sess,
-@@ -221,18 +239,12 @@ impl Qwen4ExecView<'_> {
+@@ -221,18 +238,12 @@ impl Qwen4ExecView<'_> {
                          ws_bytes,
                          stream,
                      )?;
@@ -3683,7 +3226,7 @@ index 2f01b56..7892ec3 100644
              ops_hc::hc_combine_fp16(
                  &OnecatHcCombineDesc {
                      x_residual: sc.d_moe_out.as_ptr(),
-@@ -242,6 +254,7 @@ impl Qwen4ExecView<'_> {
+@@ -242,6 +253,7 @@ impl Qwen4ExecView<'_> {
                      num_tokens,
                      hc_count: 1,
                      hidden_size: sh.hidden_size,
@@ -3691,7 +3234,7 @@ index 2f01b56..7892ec3 100644
                      ..Default::default()
                  },
                  stream,
-@@ -439,6 +452,60 @@ impl Qwen4ExecView<'_> {
+@@ -439,6 +451,60 @@ impl Qwen4ExecView<'_> {
                  ws_bytes,
                  stream,
              ),
@@ -3753,10 +3296,10 @@ index 2f01b56..7892ec3 100644
                  w13_weight,
                  w2_weight,
 diff --git a/crates/onecat-models/src/qwen4_moe/mtp_weights.rs b/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
-index 69fd944..0920f27 100644
+index 69fd944..dcdb364 100644
 --- a/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
 +++ b/crates/onecat-models/src/qwen4_moe/mtp_weights.rs
-@@ -471,18 +471,37 @@ pub(super) fn init_mtp_state(
+@@ -471,18 +471,34 @@ pub(super) fn init_mtp_state(
      };
  
      // Dedicated MTP PagedKvArena matching target's block_table, DCP sharding & KV codec!
@@ -3772,10 +3315,7 @@ index 69fd944..0920f27 100644
 -        plan.dcp_rank(rank),
 -        stream,
 -    )?;
-+    let cpu_kv_on = std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
-+        .ok()
-+        .and_then(|v| v.parse::<usize>().ok())
-+        .unwrap_or(0) > 0;
++    let cpu_kv_on = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env() > 0;
 +    let kv_arena = if cpu_kv_on {
 +        PagedKvArena::alloc_dcp_host_mapped(
 +            sess,
@@ -3806,7 +3346,7 @@ index 69fd944..0920f27 100644
  
      let mut k_idx_caches = Vec::new();
      let mut qsa_raw_k_rings = Vec::new();
-@@ -490,7 +509,15 @@ pub(super) fn init_mtp_state(
+@@ -490,7 +506,15 @@ pub(super) fn init_mtp_state(
          let idx_cache_bytes =
              total_kv_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2;
          for _ in 0..num_layers {
@@ -3845,10 +3385,15 @@ index 116757d..9329133 100644
      let skip_opt_hc_m8 = !use_hc_1hop && tight_vram;
      let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
 diff --git a/crates/onecat-models/src/qwen4_moe/ple.rs b/crates/onecat-models/src/qwen4_moe/ple.rs
-index 49dbffc..2f89d86 100644
+index 49dbffc..8f6d6d7 100644
 --- a/crates/onecat-models/src/qwen4_moe/ple.rs
 +++ b/crates/onecat-models/src/qwen4_moe/ple.rs
-@@ -104,8 +104,17 @@ pub(super) fn init_ple_state(
+@@ -1,3 +1,4 @@
++use super::ple_p12::decode_p12_ple_row;
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — Qwen4 Layer-1 PLE N-gram table, async DMA, and dilated conv layer (safe Rust).
+ 
+@@ -104,8 +105,17 @@ pub(super) fn init_ple_state(
          ple_num_rows,
          ple_row_dim,
      )?;
@@ -3867,7 +3412,7 @@ index 49dbffc..2f89d86 100644
          .filter(|&n| n > 0)
          .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
      let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
-@@ -206,6 +215,39 @@ pub(super) fn init_ple_state(
+@@ -206,6 +216,39 @@ pub(super) fn init_ple_state(
              head_offsets,
              head_vocab_sizes,
              fp8_lut: build_ple_fp8_to_fp16_lut(ws_v[0]),
@@ -3907,7 +3452,7 @@ index 49dbffc..2f89d86 100644
          },
          ngram_ctx,
      });
-@@ -235,13 +277,28 @@ impl PleTable {
+@@ -235,13 +278,28 @@ impl PleTable {
          let row_dim = self.row_dim;
          let mut row_offs = [0usize; 16];
          self.compute_token_row_offs(current, prev1, prev2, &mut row_offs);
@@ -3941,7 +3486,7 @@ index 49dbffc..2f89d86 100644
          }
      }
  }
-@@ -335,11 +392,52 @@ impl PleShared {
+@@ -335,11 +393,52 @@ impl PleShared {
              }
  
              let table = self.table.mmap.as_slice();
@@ -3998,7 +3543,7 @@ index 49dbffc..2f89d86 100644
              }
              slot_idx
          };
-@@ -437,8 +535,14 @@ impl PleShared {
+@@ -437,8 +536,14 @@ impl PleShared {
                  let table = self.table.mmap.as_slice();
                  let total_rows = draft_tokens * 16;
                  const PREFETCH_AHEAD: usize = 16;
@@ -4014,7 +3559,7 @@ index 49dbffc..2f89d86 100644
                  }
                  let mut idx = 0usize;
                  for s in 0..actual_b {
-@@ -446,19 +550,29 @@ impl PleShared {
+@@ -446,19 +551,29 @@ impl PleShared {
                          let tok_base = (s * k1 + 1 + j) * 16;
                          for h in 0..16usize {
                              if idx + PREFETCH_AHEAD < total_rows {
@@ -4053,7 +3598,7 @@ index 49dbffc..2f89d86 100644
                              idx += 1;
                          }
                      }
-@@ -769,6 +883,9 @@ mod tests {
+@@ -769,6 +884,9 @@ mod tests {
              head_offsets: std::array::from_fn(|h| (h as i64) * 32),
              head_vocab_sizes: [32i64; 16],
              fp8_lut: build_ple_fp8_to_fp16_lut(0.5),
@@ -4063,73 +3608,6 @@ index 49dbffc..2f89d86 100644
          };
          let (emb_dim, qsl) = (16 * row_dim, [0usize, 36, 548, n]);
          let (mut row_offs, mut direct) = (vec![0usize; n * 16], vec![0u16; n * emb_dim]);
-@@ -793,3 +910,66 @@ mod tests {
-         assert_eq!(par, direct);
-     }
- }
-+
-+#[inline]
-+fn decode_p12_ple_row(
-+    table: &[u8],
-+    row_idx: usize,
-+    row_dim: usize,
-+    fp16_lut: &[u16; 4096],
-+    esc_bytes: Option<&[u8]>,
-+    out_fp16: &mut [u16],
-+) {
-+    let stride = row_dim + row_dim / 2;
-+    let base = row_idx * stride;
-+    let sm = &table[base..base + row_dim];
-+    let ex = &table[base + row_dim..base + stride];
-+    let mut has_esc = false;
-+    for c2 in 0..(row_dim / 2) {
-+        let eb = ex[c2];
-+        let code0 = (eb & 0x0F) as usize;
-+        let code1 = (eb >> 4) as usize;
-+        let c0 = c2 * 2;
-+        let c1 = c0 + 1;
-+        if code0 == 15 || code1 == 15 {
-+            has_esc = true;
-+        }
-+        out_fp16[c0] = fp16_lut[(code0 << 8) | (sm[c0] as usize)];
-+        out_fp16[c1] = fp16_lut[(code1 << 8) | (sm[c1] as usize)];
-+    }
-+    if has_esc && let Some(esc) = esc_bytes {
-+        let n = esc.len() / 8;
-+        if n > 0 {
-+            let target = row_idx as u32;
-+            let mut lo = 0usize;
-+            let mut hi = n;
-+            while lo < hi {
-+                let mid = (lo + hi) / 2;
-+                let r = u32::from_le_bytes([
-+                    esc[mid * 8],
-+                    esc[mid * 8 + 1],
-+                    esc[mid * 8 + 2],
-+                    esc[mid * 8 + 3],
-+                ]);
-+                if r < target {
-+                    lo = mid + 1;
-+                } else {
-+                    hi = mid;
-+                }
-+            }
-+            while lo < n {
-+                let o = lo * 8;
-+                let r = u32::from_le_bytes([esc[o], esc[o + 1], esc[o + 2], esc[o + 3]]);
-+                if r != target {
-+                    break;
-+                }
-+                let col = u16::from_le_bytes([esc[o + 4], esc[o + 5]]) as usize;
-+                let bf = u16::from_le_bytes([esc[o + 6], esc[o + 7]]);
-+                if col < row_dim {
-+                    out_fp16[col] = onecat_weights::f32_to_f16(f32::from_bits((bf as u32) << 16));
-+                }
-+                lo += 1;
-+            }
-+        }
-+    }
-+}
 diff --git a/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs b/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs
 index 3078415..528a74c 100644
 --- a/crates/onecat-models/src/qwen4_moe/ple_prefetch.rs
@@ -4157,20 +3635,21 @@ index 3078415..528a74c 100644
          return Some(local);
      }
 diff --git a/crates/onecat-models/src/qwen4_moe/types.rs b/crates/onecat-models/src/qwen4_moe/types.rs
-index 516eca0..e424abc 100644
+index 516eca0..c21bcd9 100644
 --- a/crates/onecat-models/src/qwen4_moe/types.rs
 +++ b/crates/onecat-models/src/qwen4_moe/types.rs
-@@ -50,6 +50,9 @@ pub(super) struct PleTable {
+@@ -50,6 +50,10 @@ pub(super) struct PleTable {
      pub(super) head_offsets: [i64; 16],
      pub(super) head_vocab_sizes: [i64; 16],
      pub(super) fp8_lut: [u16; 256],
++    #[allow(dead_code)]
 +    pub(super) p12_lut: Option<[u8; 16]>,
 +    pub(super) p12_fp16_lut: Option<Box<[u16; 4096]>>,
 +    pub(super) p12_esc: Option<MmapReadOnly>,
  }
  
  /// Shared read-only + disjoint-slot PLE state (`Send + Sync`, shared via `Arc<PleShared>`
-@@ -169,6 +172,21 @@ pub(super) enum MoeExpertFormat {
+@@ -169,6 +173,21 @@ pub(super) enum MoeExpertFormat {
          rw_packed: Option<DeviceBuffer>,
          sw_packed: Option<DeviceBuffer>,
      },
@@ -4481,238 +3960,43 @@ index 36a6d4c..b249660 100644
      let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
      let use_hc = pack_probe.map_or(
 diff --git a/crates/onecat-sys/src/ffi.rs b/crates/onecat-sys/src/ffi.rs
-index c736f6e..e064991 100644
+index c736f6e..84451b4 100644
 --- a/crates/onecat-sys/src/ffi.rs
 +++ b/crates/onecat-sys/src/ffi.rs
-@@ -481,6 +481,56 @@ impl Default for OnecatP2pArConvRmsNormDesc {
- // ops_gemm.h structs
- // ============================================================================
+@@ -515,6 +515,7 @@ impl Default for OnecatGemmFp16Desc {
+     }
+ }
  
-+#[repr(C)]
-+#[derive(Debug, Copy, Clone)]
-+pub struct OnecatGemmP12Desc {
-+    pub input: *const c_void,
-+    pub sm: *const c_void,
-+    pub ex: *const c_void,
-+    pub exp_lut: *const c_void,
-+    pub rowptr: *const c_void,
-+    pub ecol: *const c_void,
-+    pub eval: *const c_void,
-+    pub bias: *const c_void,
-+    pub output: *mut c_void,
-+    pub workspace: *mut c_void,
-+    pub workspace_bytes: usize,
-+    pub m: i32,
-+    pub n: i32,
-+    pub k: i32,
-+    pub num_escapes: i32,
-+    pub dp_slot0: [*mut c_void; 3],
-+    pub dp_slot1: [*mut c_void; 3],
-+    pub dp_push_gen: *const c_void,
-+    pub dp_world_size: i32,
-+}
-+
-+impl Default for OnecatGemmP12Desc {
-+    fn default() -> Self {
-+        Self {
-+            input: std::ptr::null(),
-+            sm: std::ptr::null(),
-+            ex: std::ptr::null(),
-+            exp_lut: std::ptr::null(),
-+            rowptr: std::ptr::null(),
-+            ecol: std::ptr::null(),
-+            eval: std::ptr::null(),
-+            bias: std::ptr::null(),
-+            output: std::ptr::null_mut(),
-+            workspace: std::ptr::null_mut(),
-+            workspace_bytes: 0,
-+            m: 0,
-+            n: 0,
-+            k: 0,
-+            num_escapes: 0,
-+            dp_slot0: [std::ptr::null_mut(); 3],
-+            dp_slot1: [std::ptr::null_mut(); 3],
-+            dp_push_gen: std::ptr::null(),
-+            dp_world_size: 0,
-+        }
-+    }
-+}
 +
  #[repr(C)]
  #[derive(Debug, Copy, Clone)]
- pub struct OnecatGemmFp16Desc {
-@@ -6469,6 +6519,44 @@ unsafe extern "C" {
-         desc: *const OnecatGemmFp16Desc,
-         stream: OnecatStream,
-     ) -> OnecatStatus;
-+    pub fn onecat_host_alloc_mapped(
-+        bytes: usize,
-+        host_out: *mut *mut c_void,
-+        dev_out: *mut *mut c_void,
-+    ) -> OnecatStatus;
-+    pub fn onecat_host_free_mapped(host_ptr: *mut c_void) -> OnecatStatus;
-+    pub fn onecat_gemm_p12(
-+        sess: OnecatSession,
-+        desc: *const OnecatGemmP12Desc,
-+        stream: OnecatStream,
-+    ) -> OnecatStatus;
-+    pub fn onecat_gemm_p12_split4(
-+        sess: OnecatSession,
-+        desc: *const OnecatGemmP12Desc,
-+        out0: *mut ::std::os::raw::c_void,
-+        out1: *mut ::std::os::raw::c_void,
-+        out2: *mut ::std::os::raw::c_void,
-+        out3: *mut ::std::os::raw::c_void,
-+        d0: i32,
-+        d1: i32,
-+        d2: i32,
-+        d3: i32,
-+        stream: OnecatStream,
-+    ) -> OnecatStatus;
-+    pub fn onecat_gemm_p12_swiglu(
-+        sess: OnecatSession,
-+        desc: *const OnecatGemmP12Desc,
-+        out_mid: *mut ::std::os::raw::c_void,
-+        inter_local: i32,
-+        stream: OnecatStream,
-+    ) -> OnecatStatus;
-+    pub fn onecat_gemm_p12_geglu(
-+        sess: OnecatSession,
-+        desc: *const OnecatGemmP12Desc,
-+        out_mid: *mut ::std::os::raw::c_void,
-+        inter_local: i32,
-+        stream: OnecatStream,
-+    ) -> OnecatStatus;
-     pub fn onecat_gemm_nvfp4(
-         sess: OnecatSession,
-         desc: *const OnecatGemmNvfp4Desc,
-@@ -7868,3 +7956,40 @@ unsafe extern "C" {
+ pub struct OnecatGemmNvfp4Desc {
+@@ -7868,3 +7869,6 @@ unsafe extern "C" {
      pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
      pub fn onecat_tracer_reset(tracer: OnecatTracer);
  }
 +
-+#[repr(C)]
-+#[derive(Debug, Copy, Clone)]
-+pub struct OnecatMoeP12Desc {
-+    pub hidden_states: *const ::std::os::raw::c_void,
-+    pub w13_sm: *const ::std::os::raw::c_void,
-+    pub w13_ex: *const ::std::os::raw::c_void,
-+    pub w13_luts: *const ::std::os::raw::c_void,
-+    pub w13_rowptr: *const ::std::os::raw::c_void,
-+    pub w13_ecol: *const ::std::os::raw::c_void,
-+    pub w13_eval: *const ::std::os::raw::c_void,
-+    pub w2_sm: *const ::std::os::raw::c_void,
-+    pub w2_ex: *const ::std::os::raw::c_void,
-+    pub w2_luts: *const ::std::os::raw::c_void,
-+    pub w2_rowptr: *const ::std::os::raw::c_void,
-+    pub w2_ecol: *const ::std::os::raw::c_void,
-+    pub w2_eval: *const ::std::os::raw::c_void,
-+    pub expert_ids: *const i32,
-+    pub expert_weights: *const f32,
-+    pub per_expert_scale: *const f32,
-+    pub output: *mut ::std::os::raw::c_void,
-+    pub workspace: *mut ::std::os::raw::c_void,
-+    pub workspace_bytes: usize,
-+    pub num_tokens: i32,
-+    pub num_experts: i32,
-+    pub top_k: i32,
-+    pub hidden_size: i32,
-+    pub intermediate_size: i32,
-+    pub activation: OnecatMoeActivation,
-+}
-+unsafe extern "C" {
-+    pub fn onecat_moe_p12_forward(
-+        sess: OnecatSession,
-+        desc: *const OnecatMoeP12Desc,
-+        stream: OnecatStream,
-+    ) -> OnecatStatus;
-+}
++
++pub use crate::p12_ffi::*;
 diff --git a/crates/onecat-sys/src/lib.rs b/crates/onecat-sys/src/lib.rs
-index f3a3dc8..bef46e2 100644
+index f3a3dc8..88c9009 100644
 --- a/crates/onecat-sys/src/lib.rs
 +++ b/crates/onecat-sys/src/lib.rs
-@@ -283,9 +283,90 @@ impl Drop for Session {
+@@ -2,6 +2,8 @@
+ // 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
+ 
+ pub mod ffi;
++pub mod p12_ffi;
++mod vmm_fold12;
+ pub mod os;
+ 
+ use std::ffi::{CStr, CString, c_void};
+@@ -283,9 +285,14 @@ impl Drop for Session {
  // Owned DeviceBuffer (raw VRAM allocation bound to a Session)
  // ============================================================================
  
 +
-+#[derive(Debug, Clone, Copy)]
-+struct VmmHandles {
-+    va: u64,
-+    total_aligned: usize,
-+    dev_handle: u64,
-+    host_handle: u64,
-+}
-+
-+#[repr(C)]
-+#[derive(Clone, Copy)]
-+struct CuMemLocation {
-+    loc_type: i32,
-+    id: i32,
-+}
-+
-+#[repr(C)]
-+#[derive(Clone, Copy)]
-+struct CuMemAllocationProp {
-+    alloc_type: i32,
-+    requested_handle_types: i32,
-+    location: CuMemLocation,
-+    win32_handle_meta_data: *mut c_void,
-+    alloc_flags: [u8; 16],
-+}
-+
-+#[repr(C)]
-+#[derive(Clone, Copy)]
-+struct CuMemAccessDesc {
-+    location: CuMemLocation,
-+    flags: i32,
-+}
-+
-+struct CuVmmApi {
-+    reserve: unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> i32,
-+    free_va: unsafe extern "C" fn(u64, usize) -> i32,
-+    create: unsafe extern "C" fn(*mut u64, usize, *const CuMemAllocationProp, u64) -> i32,
-+    release: unsafe extern "C" fn(u64) -> i32,
-+    map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> i32,
-+    unmap: unsafe extern "C" fn(u64, usize) -> i32,
-+    set_access: unsafe extern "C" fn(u64, usize, *const CuMemAccessDesc, usize) -> i32,
-+    memset_d8: unsafe extern "C" fn(u64, u8, usize) -> i32,
-+}
-+
-+fn cu_vmm_api() -> Option<&'static CuVmmApi> {
-+    use std::sync::OnceLock;
-+    static API: OnceLock<Option<CuVmmApi>> = OnceLock::new();
-+    API.get_or_init(|| unsafe {
-+        unsafe extern "C" {
-+            fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
-+            fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-+        }
-+        let h = dlopen(c"libcuda.so.1".as_ptr(), 2 /* RTLD_NOW */);
-+        if h.is_null() {
-+            return None;
-+        }
-+        macro_rules! sym {
-+            ($name:literal) => {{
-+                let p = dlsym(h, $name.as_ptr());
-+                if p.is_null() {
-+                    return None;
-+                }
-+                std::mem::transmute(p)
-+            }};
-+        }
-+        Some(CuVmmApi {
-+            reserve: sym!(c"cuMemAddressReserve"),
-+            free_va: sym!(c"cuMemAddressFree"),
-+            create: sym!(c"cuMemCreate"),
-+            release: sym!(c"cuMemRelease"),
-+            map: sym!(c"cuMemMap"),
-+            unmap: sym!(c"cuMemUnmap"),
-+            set_access: sym!(c"cuMemSetAccess"),
-+            memset_d8: sym!(c"cuMemsetD8_v2"),
-+        })
-+    })
-+    .as_ref()
-+}
++use crate::vmm_fold12::{VmmHandles, cu_vmm_api};
 +
  pub struct DeviceBuffer {
      sess_raw: ffi::OnecatSession,
@@ -4722,7 +4006,7 @@ index f3a3dc8..bef46e2 100644
      nbytes: usize,
  }
  
-@@ -330,6 +411,8 @@ impl DeviceBuffer {
+@@ -330,6 +337,8 @@ impl DeviceBuffer {
              return Ok(Self {
                  sess_raw: sess.raw(),
                  ptr: ptr::null_mut(),
@@ -4731,7 +4015,7 @@ index f3a3dc8..bef46e2 100644
                  nbytes: 0,
              });
          }
-@@ -354,10 +437,137 @@ impl DeviceBuffer {
+@@ -354,10 +363,15 @@ impl DeviceBuffer {
          Ok(Self {
              sess_raw: sess.raw(),
              ptr,
@@ -4744,132 +4028,10 @@ index f3a3dc8..bef46e2 100644
 +    /// Allocates zero-initialized pinned zero-copy host-mapped memory (`cudaHostAllocMapped`)
 +    /// accessible directly from GPU kernels via UVA device pointer.
 +    #[track_caller]
-+    pub fn alloc_host_mapped_zeroed(sess: &Session, nbytes: usize) -> Result<Self> {
-+        if nbytes == 0 {
-+            return Ok(Self {
-+                sess_raw: sess.raw(),
-+                ptr: ptr::null_mut(),
-+                host_ptr: ptr::null_mut(),
-+                vmm: None,
-+                nbytes: 0,
-+            });
-+        }
-+        let mut h: *mut c_void = ptr::null_mut();
-+        let mut d: *mut c_void = ptr::null_mut();
-+        check(unsafe { ffi::onecat_host_alloc_mapped(nbytes, &mut h, &mut d) })?;
-+        unsafe { ptr::write_bytes(h as *mut u8, 0, nbytes) };
-+        Ok(Self {
-+            sess_raw: sess.raw(),
-+            ptr: d,
-+            host_ptr: h,
-+            vmm: None,
-+            nbytes,
-+        })
-+    }
-+
-+
-+    /// Allocates a single contiguous CUDA virtual address whose first `gpu_prefix_bytes`
-+    /// (rounded up to 2 MiB) are backed by GPU HBM and the remainder by pinned host RAM.
-+    /// Falls back to pure `alloc_host_mapped_zeroed` if VMM or GPU prefix alloc is unavailable.
-+    #[track_caller]
-+    pub fn alloc_hybrid_vmm_zeroed(
-+        sess: &Session,
-+        nbytes: usize,
-+        gpu_prefix_bytes: usize,
-+    ) -> Result<Self> {
-+        if nbytes == 0 || gpu_prefix_bytes == 0 {
-+            return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+        }
-+        let Some(api) = cu_vmm_api() else {
-+            return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+        };
-+        let gran: usize = 2 * 1024 * 1024;
-+        let total_aligned = (nbytes + gran - 1) & !(gran - 1);
-+        let gpu_bytes = ((gpu_prefix_bytes.min(total_aligned)) + gran - 1) & !(gran - 1);
-+        let host_bytes = total_aligned - gpu_bytes;
-+        let dev_id = sess.device_id();
-+
-+        unsafe {
-+            let mut va: u64 = 0;
-+            if (api.reserve)(&mut va, total_aligned, gran, 0, 0) != 0 {
-+                return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+            }
-+            let prop_dev = CuMemAllocationProp {
-+                alloc_type: 1,
-+                requested_handle_types: 0,
-+                location: CuMemLocation { loc_type: 1, id: dev_id },
-+                win32_handle_meta_data: ptr::null_mut(),
-+                alloc_flags: [0; 16],
-+            };
-+            let mut h_dev: u64 = 0;
-+            if (api.create)(&mut h_dev, gpu_bytes, &prop_dev, 0) != 0 {
-+                (api.free_va)(va, total_aligned);
-+                return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+            }
-+            let mut h_host: u64 = 0;
-+            if host_bytes > 0 {
-+                let prop_host = CuMemAllocationProp {
-+                    alloc_type: 1,
-+                    requested_handle_types: 0,
-+                    location: CuMemLocation { loc_type: 2, id: 0 },
-+                    win32_handle_meta_data: ptr::null_mut(),
-+                    alloc_flags: [0; 16],
-+                };
-+                if (api.create)(&mut h_host, host_bytes, &prop_host, 0) != 0 {
-+                    (api.release)(h_dev);
-+                    (api.free_va)(va, total_aligned);
-+                    return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+                }
-+            }
-+            if (api.map)(va, gpu_bytes, 0, h_dev, 0) != 0 {
-+                if h_host != 0 { (api.release)(h_host); }
-+                (api.release)(h_dev);
-+                (api.free_va)(va, total_aligned);
-+                return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+            }
-+            if host_bytes > 0 && (api.map)(va + gpu_bytes as u64, host_bytes, 0, h_host, 0) != 0 {
-+                (api.unmap)(va, gpu_bytes);
-+                (api.release)(h_host);
-+                (api.release)(h_dev);
-+                (api.free_va)(va, total_aligned);
-+                return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+            }
-+            let ad = CuMemAccessDesc {
-+                location: CuMemLocation { loc_type: 1, id: dev_id },
-+                flags: 3,
-+            };
-+            if (api.set_access)(va, total_aligned, &ad, 1) != 0 {
-+                (api.unmap)(va, total_aligned);
-+                if h_host != 0 { (api.release)(h_host); }
-+                (api.release)(h_dev);
-+                (api.free_va)(va, total_aligned);
-+                return Self::alloc_host_mapped_zeroed(sess, nbytes);
-+            }
-+            let _ = (api.memset_d8)(va, 0, nbytes);
-+            Ok(Self {
-+                sess_raw: sess.raw(),
-+                ptr: va as *mut c_void,
-+                host_ptr: ptr::null_mut(),
-+                vmm: Some(VmmHandles {
-+                    va,
-+                    total_aligned,
-+                    dev_handle: h_dev,
-+                    host_handle: h_host,
-+                }),
-+                nbytes,
-+            })
-+        }
-+    }
-+
-+    #[inline]
-+    pub fn host_ptr(&self) -> *mut c_void {
-+        self.host_ptr
-+    }
-+
      #[inline]
      pub fn as_ptr(&self) -> *const c_void {
          self.ptr as *const c_void
-@@ -440,7 +650,25 @@ impl DeviceBuffer {
+@@ -440,7 +454,25 @@ impl DeviceBuffer {
  
  impl Drop for DeviceBuffer {
      fn drop(&mut self) {
@@ -5511,17 +4673,16 @@ index 9741524..e405344 100644
      Ok(())
  }
 diff --git a/crates/onecat-weights/src/pack_mistral5.rs b/crates/onecat-weights/src/pack_mistral5.rs
-index eef22cb..20f93aa 100644
+index eef22cb..a8f71a8 100644
 --- a/crates/onecat-weights/src/pack_mistral5.rs
 +++ b/crates/onecat-weights/src/pack_mistral5.rs
-@@ -198,7 +198,14 @@ pub fn pack_mistral5_to_onecw(
+@@ -198,7 +198,13 @@ pub fn pack_mistral5_to_onecw(
          || mtp_layers > 0;
      let pack_embedded_mtp = !opts.skip_embedded_mtp && has_embedded_mtp;
  
 -    let vision_plan = detect_mistral5_vision(&store);
 +    let skip_vision = std::env::var("LLM_FOLD12_SKIP_VISION").ok().as_deref() == Some("1")
-+        || std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
-+        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1");
++        || crate::p12_pack::p12_pack_enabled();
 +    let mut vision_plan = detect_mistral5_vision(&store);
 +    if skip_vision && vision_plan.has_vision() {
 +        info!(vision_layers = vision_plan.num_layers, "skipping Mistral 5 vision encoder (text-only P12 mode)");
@@ -5530,30 +4691,24 @@ index eef22cb..20f93aa 100644
      let skipped_vision = if vision_plan.has_vision() {
          0
      } else {
-@@ -231,7 +238,9 @@ pub fn pack_mistral5_to_onecw(
+@@ -231,7 +237,8 @@ pub fn pack_mistral5_to_onecw(
          ],
          "tok_embeddings.weight",
      )?;
 -    let shard_embed = opts.shard_embed_tokens && tp > 1;
-+    let p12_on = std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
-+        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1");
++    let p12_on = crate::p12_pack::p12_pack_enabled();
 +    let shard_embed = (opts.shard_embed_tokens || p12_on) && tp > 1;
      let bad_emb = store
          .meta(&embed_key)
          .and_then(|m| m.shape.first().copied())
 diff --git a/crates/onecat-weights/src/pack_mistral5_layers.rs b/crates/onecat-weights/src/pack_mistral5_layers.rs
-index 252f8e4..c39b3a9 100644
+index 252f8e4..155c2ed 100644
 --- a/crates/onecat-weights/src/pack_mistral5_layers.rs
 +++ b/crates/onecat-weights/src/pack_mistral5_layers.rs
-@@ -187,11 +187,101 @@ fn read_linear_as_fp16(
+@@ -187,11 +187,41 @@ fn read_linear_as_fp16(
      Ok((f16, wm.shape.clone()))
  }
  
-+
-+fn p12_mistral5_enabled() -> bool {
-+    std::env::var("ONECAT_PACK_P12").ok().as_deref() == Some("1")
-+        || std::env::var("LLM_FOLD12_P12_PACK").ok().as_deref() == Some("1")
-+}
 +
 +fn is_p12_mistral5_dst(dst_prefix: &str) -> bool {
 +    dst_prefix.ends_with(".wo")
@@ -5568,25 +4723,13 @@ index 252f8e4..c39b3a9 100644
 +        || dst_prefix == "lm_head"
 +}
 +
-+fn p12_i32_to_bytes(v: &[i32]) -> Vec<u8> {
-+    let mut b = Vec::with_capacity(v.len() * 4);
-+    for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
-+    b
-+}
-+
-+fn p12_f32_to_bytes(v: &[f32]) -> Vec<u8> {
-+    let mut b = Vec::with_capacity(v.len() * 4);
-+    for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
-+    b
-+}
-+
  pub(crate) fn prepare_rep_linear_fp16(
      store: &RawSafetensorsStore,
      src_prefix: &str,
      dst_prefix: &str,
  ) -> Result<Vec<PreparedRepEntry>> {
 +    let wk = format!("{src_prefix}.weight");
-+    if p12_mistral5_enabled() && is_p12_mistral5_dst(dst_prefix)
++    if crate::p12_pack::p12_pack_enabled() && is_p12_mistral5_dst(dst_prefix)
 +        && let Some(wm) = store.meta(&wk)
 +        && wm.dtype == RawStDtype::Bf16
 +        && wm.shape.len() == 2
@@ -5594,65 +4737,22 @@ index 252f8e4..c39b3a9 100644
 +    {
 +        let raw = store.read_tensor(&wk)?;
 +        let (rows, cols) = (wm.shape[0], wm.shape[1]);
-+        let packed = crate::p12_pack::pack_bf16_to_p12(&raw, rows, cols)?;
-+        let mut out = vec![
-+            PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_sm"),
-+                bytes: packed.sm,
-+                dtype: "uint8",
-+                layout: "row_major",
-+                shape: vec![rows as i64, cols as i64],
-+            },
-+            PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_ex"),
-+                bytes: packed.ex,
-+                dtype: "uint8",
-+                layout: "row_major",
-+                shape: vec![rows as i64, (cols / 2) as i64],
-+            },
-+            PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_lut"),
-+                bytes: packed.exp_lut.to_vec(),
-+                dtype: "uint8",
-+                layout: "row_major",
-+                shape: vec![16],
-+            },
-+        ];
-+        if !packed.ecol.is_empty() {
-+            let ne = packed.ecol.len() as i64;
-+            out.push(PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_rowptr"),
-+                bytes: p12_i32_to_bytes(&packed.rowptr),
-+                dtype: "int32",
-+                layout: "row_major",
-+                shape: vec![(rows + 1) as i64],
-+            });
-+            out.push(PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_ecol"),
-+                bytes: p12_i32_to_bytes(&packed.ecol),
-+                dtype: "int32",
-+                layout: "row_major",
-+                shape: vec![ne],
-+            });
-+            out.push(PreparedRepEntry {
-+                name: format!("{dst_prefix}.p12_eval"),
-+                bytes: p12_f32_to_bytes(&packed.eval),
-+                dtype: "fp32",
-+                layout: "row_major",
-+                shape: vec![ne],
-+            });
-+        }
++        let out = crate::p12_pack::pack_bf16_to_p12(&raw, rows, cols)?
++            .into_blobs(dst_prefix, rows, cols)
++            .into_iter()
++            .map(|b| PreparedRepEntry { name: b.name, bytes: b.bytes, dtype: b.dtype, layout: "row_major", shape: b.shape })
++            .collect();
 +        return Ok(out);
 +    }
      let (f16, shape) = read_linear_as_fp16(store, src_prefix, packer_threads())?;
      let mut out = vec![PreparedRepEntry {
          name: format!("{dst_prefix}.weight"),
-@@ -240,6 +330,52 @@ pub(crate) fn prepare_sharded_linear_fp16(
+@@ -240,6 +270,25 @@ pub(crate) fn prepare_sharded_linear_fp16(
      tp: usize,
      max_threads: usize,
  ) -> Result<Vec<PreparedShardedEntry>> {
 +    let wk = format!("{src_prefix}.weight");
-+    if p12_mistral5_enabled() && is_p12_mistral5_dst(dst_prefix)
++    if crate::p12_pack::p12_pack_enabled() && is_p12_mistral5_dst(dst_prefix)
 +        && let Some(wm) = store.meta(&wk)
 +        && wm.dtype == RawStDtype::Bf16
 +        && wm.shape.len() == 2
@@ -5663,44 +4763,17 @@ index 252f8e4..c39b3a9 100644
 +        if local_cols % 16 == 0 {
 +            let raw = store.read_tensor(&wk)?;
 +            let (per_rank_bf16, _) = shard_2d(&raw, &wm.shape, 2, axis, tp)?;
-+            let mut sm_r = Vec::with_capacity(tp);
-+            let mut ex_r = Vec::with_capacity(tp);
-+            let mut lut_r = Vec::with_capacity(tp);
-+            let mut rp_r = Vec::with_capacity(tp);
-+            let mut ec_r = Vec::with_capacity(tp);
-+            let mut ev_r = Vec::with_capacity(tp);
-+            let mut any_esc = false;
-+            for rank_buf in &per_rank_bf16 {
-+                let packed = crate::p12_pack::pack_bf16_to_p12(rank_buf, local_rows, local_cols)?;
-+                if !packed.ecol.is_empty() { any_esc = true; }
-+                sm_r.push(packed.sm);
-+                ex_r.push(packed.ex);
-+                lut_r.push(packed.exp_lut.to_vec());
-+                rp_r.push(packed.rowptr);
-+                ec_r.push(packed.ecol);
-+                ev_r.push(packed.eval);
-+            }
-+            let mut out = vec![
-+                sharded(format!("{dst_prefix}.p12_sm"), "uint8", vec![local_rows as i64, local_cols as i64], sm_r),
-+                sharded(format!("{dst_prefix}.p12_ex"), "uint8", vec![local_rows as i64, (local_cols / 2) as i64], ex_r),
-+                sharded(format!("{dst_prefix}.p12_lut"), "uint8", vec![16], lut_r),
-+            ];
-+            if any_esc {
-+                let max_e = ec_r.iter().map(|v| v.len()).max().unwrap_or(0).max(1);
-+                let rp_b: Vec<Vec<u8>> = rp_r.iter().map(|v| p12_i32_to_bytes(v)).collect();
-+                let ec_b: Vec<Vec<u8>> = ec_r.into_iter().map(|mut v| { v.resize(max_e, 0); p12_i32_to_bytes(&v) }).collect();
-+                let ev_b: Vec<Vec<u8>> = ev_r.into_iter().map(|mut v| { v.resize(max_e, 0.0); p12_f32_to_bytes(&v) }).collect();
-+                out.push(sharded(format!("{dst_prefix}.p12_rowptr"), "int32", vec![(local_rows + 1) as i64], rp_b));
-+                out.push(sharded(format!("{dst_prefix}.p12_ecol"), "int32", vec![max_e as i64], ec_b));
-+                out.push(sharded(format!("{dst_prefix}.p12_eval"), "fp32", vec![max_e as i64], ev_b));
-+            }
++            let out = crate::p12_pack::pack_bf16_sharded_blobs(dst_prefix, local_rows, local_cols, &per_rank_bf16)?
++                .into_iter()
++                .map(|b| sharded(b.name, b.dtype, b.shape, b.per_rank))
++                .collect();
 +            return Ok(out);
 +        }
 +    }
      let (f16, sh) = read_linear_as_fp16(store, src_prefix, max_threads)?;
      if sh.len() != 2 || !sh[axis].is_multiple_of(tp) {
          bail!("'{src_prefix}.weight' shape {sh:?} invalid for axis={axis} tp={tp}");
-@@ -524,22 +660,59 @@ fn prepare_gdp_entries(
+@@ -524,22 +573,59 @@ fn prepare_gdp_entries(
      let b_g = (spec.linear_num_value_heads, r, 1);
      let (sa, da) = (format!("{src_lp}.attention"), format!("{dst_lp}.attention"));
      let mut out = Vec::with_capacity(20);
@@ -5720,7 +4793,7 @@ index 252f8e4..c39b3a9 100644
 -            g,
 -            is_conv,
 -        )?;
-+    if p12_mistral5_enabled() {
++    if crate::p12_pack::p12_pack_enabled() {
 +        // Pre-concatenate [wq, wk, wv, wo_gate, w_decay, w_beta] padded to 32 rows per rank
 +        // so runtime borrows zero-copy from the .1cw arena (~0.9 GiB/GPU VRAM saved!).
 +        let mut parts: Vec<PreparedShardedEntry> = Vec::with_capacity(6);
@@ -6527,10 +5600,10 @@ index 0e6f27f..c61cd85 100644
  
          let ckey = format!("{lp}.linear_attn.conv1d.weight");
 diff --git a/crates/onecat-weights/src/pack_qwen4_linear.rs b/crates/onecat-weights/src/pack_qwen4_linear.rs
-index cdf574b..35c2c8e 100644
+index cdf574b..26adc44 100644
 --- a/crates/onecat-weights/src/pack_qwen4_linear.rs
 +++ b/crates/onecat-weights/src/pack_qwen4_linear.rs
-@@ -213,6 +213,104 @@ pub(crate) fn prepare_sharded_fp16(
+@@ -213,6 +213,26 @@ pub(crate) fn prepare_sharded_fp16(
      }
  }
  
@@ -6541,101 +5614,23 @@ index cdf574b..35c2c8e 100644
 +    cols: usize,
 +    bf16_per_rank: &[Vec<u8>],
 +) -> Result<Vec<ShardedTensor>> {
-+    let tp = bf16_per_rank.len();
-+    let mut packed = Vec::with_capacity(tp);
-+    for r in 0..tp {
-+        packed.push(crate::p12_pack::pack_bf16_to_p12(&bf16_per_rank[r], rows, cols)?);
-+    }
-+    let max_esc = packed.iter().map(|x| x.ecol.len()).max().unwrap_or(0);
-+    let mut sm_ranks = Vec::with_capacity(tp);
-+    let mut ex_ranks = Vec::with_capacity(tp);
-+    let mut lut_ranks = Vec::with_capacity(tp);
-+    let mut rp_ranks = Vec::with_capacity(tp);
-+    let mut ec_ranks = Vec::with_capacity(tp);
-+    let mut ev_ranks = Vec::with_capacity(tp);
-+    for x in packed {
-+        sm_ranks.push(x.sm);
-+        ex_ranks.push(x.ex);
-+        lut_ranks.push(x.exp_lut.to_vec());
-+        if max_esc > 0 {
-+            let mut rp_b = Vec::with_capacity(x.rowptr.len() * 4);
-+            for v in &x.rowptr {
-+                rp_b.extend_from_slice(&v.to_le_bytes());
-+            }
-+            let mut ec_b = Vec::with_capacity(max_esc * 4);
-+            for v in &x.ecol {
-+                ec_b.extend_from_slice(&v.to_le_bytes());
-+            }
-+            ec_b.resize(max_esc * 4, 0);
-+            let mut ev_b = Vec::with_capacity(max_esc * 4);
-+            for v in &x.eval {
-+                ev_b.extend_from_slice(&v.to_le_bytes());
-+            }
-+            ev_b.resize(max_esc * 4, 0);
-+            rp_ranks.push(rp_b);
-+            ec_ranks.push(ec_b);
-+            ev_ranks.push(ev_b);
-+        }
-+    }
-+    let mut out = vec![
-+        ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_sm"),
-+            dtype: "uint8",
++    Ok(crate::p12_pack::pack_bf16_sharded_blobs(canon_prefix, rows, cols, bf16_per_rank)?
++        .into_iter()
++        .map(|b| ShardedTensor {
++            canon: b.name,
++            dtype: b.dtype,
 +            layout: "row_major",
 +            global_scale: 1.0,
-+            shape: vec![rows as i64, cols as i64],
-+            per_rank: sm_ranks,
-+        },
-+        ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_ex"),
-+            dtype: "uint8",
-+            layout: "row_major",
-+            global_scale: 1.0,
-+            shape: vec![rows as i64, (cols / 2) as i64],
-+            per_rank: ex_ranks,
-+        },
-+        ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_lut"),
-+            dtype: "uint8",
-+            layout: "row_major",
-+            global_scale: 1.0,
-+            shape: vec![16],
-+            per_rank: lut_ranks,
-+        },
-+    ];
-+    if max_esc > 0 {
-+        out.push(ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_rowptr"),
-+            dtype: "int32",
-+            layout: "row_major",
-+            global_scale: 1.0,
-+            shape: vec![(rows + 1) as i64],
-+            per_rank: rp_ranks,
-+        });
-+        out.push(ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_ecol"),
-+            dtype: "int32",
-+            layout: "row_major",
-+            global_scale: 1.0,
-+            shape: vec![max_esc as i64],
-+            per_rank: ec_ranks,
-+        });
-+        out.push(ShardedTensor {
-+            canon: format!("{canon_prefix}.p12_eval"),
-+            dtype: "fp32",
-+            layout: "row_major",
-+            global_scale: 1.0,
-+            shape: vec![max_esc as i64],
-+            per_rank: ev_ranks,
-+        });
-+    }
-+    Ok(out)
++            shape: b.shape,
++            per_rank: b.per_rank,
++        })
++        .collect())
 +}
 +
  pub(crate) fn prepare_sharded_linear(
      store: &RawSafetensorsStore,
      src_prefix: &str,
-@@ -282,9 +380,39 @@ pub(crate) fn prepare_sharded_linear(
+@@ -282,9 +302,39 @@ pub(crate) fn prepare_sharded_linear(
              },
          ]);
      }
@@ -6676,7 +5671,7 @@ index cdf574b..35c2c8e 100644
          format!("{canon_prefix}.weight"),
          axis,
          tp,
-@@ -549,10 +677,34 @@ pub(crate) fn prepare_fused_gate_up_linear(
+@@ -549,10 +599,34 @@ pub(crate) fn prepare_fused_gate_up_linear(
              },
          ]);
      }
@@ -7093,488 +6088,40 @@ index ea9e720..62c50fb 100644
                                    cudaStream_t cu_stream);
  
 diff --git a/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu b/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
-index 593e3bc..28f2dc2 100644
+index 593e3bc..11b4d26 100644
 --- a/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
 +++ b/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
-@@ -1450,6 +1450,339 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
-   return ONECAT_OK;
- }
- 
-+
-+template <OnecatKvCodec kCodec>
-+__global__ __launch_bounds__(256, 3) void flash_v100_gather_kv_block_d512_kernel(
-+    const void* __restrict__ k_cache, const void* __restrict__ v_cache,
-+    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
-+    const int32_t* __restrict__ block_table,
-+    const int32_t* __restrict__ seq_lens, __half* __restrict__ k_block,
-+    __half* __restrict__ v_block, int32_t kv_start, int32_t cur_b,
-+    int32_t cur_b_pad, int32_t kv_head, int32_t num_kv_heads,
-+    int32_t max_blocks_per_seq, int32_t block_size, int32_t block_size_shift) {
-+  __shared__ __align__(16) __half s_k[32][264];
-+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
-+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
-+  const int32_t t_base = static_cast<int32_t>(blockIdx.x) * 32;
-+  const int32_t actual_kv_len = __ldg(seq_lens + 0);
-+
-+#pragma unroll
-+  for (int32_t chunk = 0; chunk < 2; ++chunk) {
-+    const int32_t d_off = chunk * 256;
-+#pragma unroll
-+    for (int32_t pass = 0; pass < 4; ++pass) {
-+      const int32_t r = pass * 8 + warp;
-+      const int32_t local_t = t_base + r;
-+      const int32_t kv_pos = kv_start + local_t;
-+      uint4 k_out = make_uint4(0u, 0u, 0u, 0u);
-+      uint4 v_out = make_uint4(0u, 0u, 0u, 0u);
-+      if (local_t < cur_b && kv_pos < actual_kv_len) {
-+        int32_t lblk = 0, boff = 0;
-+        kv_pos_to_block_off(kv_pos, block_size, block_size_shift, lblk, boff);
-+        const int32_t pblk = (lblk >= 0 && lblk < max_blocks_per_seq)
-+                                 ? __ldg(block_table + lblk) : -1;
-+        if (pblk >= 0) {
-+          const int64_t sh =
-+              (static_cast<int64_t>(pblk) * block_size + boff) * num_kv_heads + kv_head;
-+          const int64_t elem_off = (sh << 9) + d_off + (lane << 3);
-+          if constexpr (kCodec == ONECAT_KV_FP16) {
-+            k_out = __ldcs(reinterpret_cast<const uint4*>(
-+                static_cast<const __half*>(k_cache) + elem_off));
-+            v_out = __ldcs(reinterpret_cast<const uint4*>(
-+                static_cast<const __half*>(v_cache) + elem_off));
-+          } else {
-+            constexpr float kScMul =
-+                (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 128.0f : 256.0f;
-+            const half2 k_sc2 = __half2half2(__float2half_rn(__ldg(k_scales + sh) * kScMul));
-+            const half2 v_sc2 = __half2half2(__float2half_rn(__ldg(v_scales + sh) * kScMul));
-+            const uint2 kr = __ldcs(reinterpret_cast<const uint2*>(
-+                static_cast<const uint8_t*>(k_cache) + elem_off));
-+            const uint2 vr = __ldcs(reinterpret_cast<const uint2*>(
-+                static_cast<const uint8_t*>(v_cache) + elem_off));
-+            auto cvt_q8 = [](uint32_t w, half2 sc_h2) -> uint2 {
-+              const uint32_t lo = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
-+                                      ? int8x2_to_half2_div128(w, 0x4140u)
-+                                      : e4m3x2_to_half2_div256(w, 0x4140u);
-+              const uint32_t hi = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
-+                                      ? int8x2_to_half2_div128(w, 0x4342u)
-+                                      : e4m3x2_to_half2_div256(w, 0x4342u);
-+              const half2 h01 = __hmul2(*reinterpret_cast<const half2*>(&lo), sc_h2);
-+              const half2 h23 = __hmul2(*reinterpret_cast<const half2*>(&hi), sc_h2);
-+              return make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
-+                                *reinterpret_cast<const uint32_t*>(&h23));
-+            };
-+            const uint2 k01 = cvt_q8(kr.x, k_sc2), k23 = cvt_q8(kr.y, k_sc2);
-+            const uint2 v01 = cvt_q8(vr.x, v_sc2), v23 = cvt_q8(vr.y, v_sc2);
-+            k_out = make_uint4(k01.x, k01.y, k23.x, k23.y);
-+            v_out = make_uint4(v01.x, v01.y, v23.x, v23.y);
-+          }
-+        }
-+      }
-+      *reinterpret_cast<uint4*>(&s_k[r][lane << 3]) = k_out;
-+      if (local_t < cur_b_pad) {
-+        *reinterpret_cast<uint4*>(v_block + (static_cast<int64_t>(local_t) << 9) +
-+                                  d_off + (lane << 3)) = v_out;
-+      }
-+    }
-+    __syncthreads();
-+    if (t_base + lane < cur_b_pad) {
-+#pragma unroll 4
-+      for (int32_t d = warp; d < 256; d += 8) {
-+        k_block[static_cast<int64_t>(d_off + d) * cur_b_pad + t_base + lane] = s_k[lane][d];
-+      }
-+    }
-+    if (chunk == 0) __syncthreads();
-+  }
-+}
-+
-+__global__ __launch_bounds__(256, 4) void flash_v100_extract_q_head_d512_kernel(
-+    const __half* __restrict__ q, __half* __restrict__ q_h, int32_t q_len,
-+    int32_t gqa_ratio, int32_t kv_head, int32_t num_q_heads) {
-+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
-+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
-+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp;
-+  if (row >= q_len * gqa_ratio) return;
-+  const int32_t tok = row / gqa_ratio;
-+  const int32_t qh = kv_head * gqa_ratio + (row - tok * gqa_ratio);
-+  const int64_t src_base = (static_cast<int64_t>(tok) * num_q_heads + qh) << 9;
-+  const int64_t dst_base = static_cast<int64_t>(row) << 9;
-+#pragma unroll
-+  for (int32_t c = 0; c < 2; ++c) {
-+    const int32_t off = c * 256 + (lane << 3);
-+    *reinterpret_cast<uint4*>(q_h + dst_base + off) = load_half8_u4(q + src_base + off);
-+  }
-+}
-+
-+template <bool kFirstBlock>
-+__global__ __launch_bounds__(256, 4) void flash_v100_o_accum_d512_kernel(
-+    float* __restrict__ o_acc, const __half* __restrict__ o_part,
-+    const float* __restrict__ alpha, int32_t num_rows) {
-+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
-+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
-+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp;
-+  if (row >= num_rows) return;
-+  const float a = kFirstBlock ? 0.0f : __ldg(alpha + row);
-+#pragma unroll
-+  for (int32_t c = 0; c < 2; ++c) {
-+    const int64_t off = (static_cast<int64_t>(row) << 9) + c * 256 + (lane << 3);
-+    const uint4 pv = __ldcs(reinterpret_cast<const uint4*>(o_part + off));
-+    const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&pv.x));
-+    const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&pv.y));
-+    const float2 f45 = __half22float2(*reinterpret_cast<const half2*>(&pv.z));
-+    const float2 f67 = __half22float2(*reinterpret_cast<const half2*>(&pv.w));
-+    float4* dst = reinterpret_cast<float4*>(o_acc + off);
-+    if (kFirstBlock || a == 0.0f) {
-+      __stcs(dst + 0, make_float4(f01.x, f01.y, f23.x, f23.y));
-+      __stcs(dst + 1, make_float4(f45.x, f45.y, f67.x, f67.y));
-+    } else {
-+      const float4 c0 = __ldcs(dst + 0), c1 = __ldcs(dst + 1);
-+      __stcs(dst + 0, make_float4(fmaf(c0.x, a, f01.x), fmaf(c0.y, a, f01.y),
-+                                  fmaf(c0.z, a, f23.x), fmaf(c0.w, a, f23.y)));
-+      __stcs(dst + 1, make_float4(fmaf(c1.x, a, f45.x), fmaf(c1.y, a, f45.y),
-+                                  fmaf(c1.z, a, f67.x), fmaf(c1.w, a, f67.y)));
-+    }
-+  }
-+}
-+
-+__global__ __launch_bounds__(256, 4) void flash_v100_o_epilogue_d512_kernel(
-+    const float* __restrict__ o_acc, const float* __restrict__ l_acc,
-+    __half* __restrict__ output, int32_t m_rows, int32_t gqa_ratio,
-+    int32_t kv_head, int32_t num_q_heads, int32_t num_kv_heads) {
-+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
-+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
-+  const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp;
-+  if (row >= m_rows) return;
-+  const float l_val = __ldg(l_acc + row);
-+  const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-+  int64_t dst_row = static_cast<int64_t>(row);
-+  if (num_kv_heads > 1) {
-+    const int32_t tok = row / gqa_ratio;
-+    const int32_t qh = kv_head * gqa_ratio + (row - tok * gqa_ratio);
-+    dst_row = static_cast<int64_t>(tok) * num_q_heads + qh;
-+  }
-+#pragma unroll
-+  for (int32_t c = 0; c < 2; ++c) {
-+    const int64_t elem = c * 256 + (lane << 3);
-+    const int64_t src_off = (static_cast<int64_t>(row) << 9) + elem;
-+    const float4 o0 = __ldg(reinterpret_cast<const float4*>(o_acc + src_off + 0));
-+    const float4 o1 = __ldg(reinterpret_cast<const float4*>(o_acc + src_off + 4));
-+    const half2 h01 = __floats2half2_rn(o0.x * inv_l, o0.y * inv_l);
-+    const half2 h23 = __floats2half2_rn(o0.z * inv_l, o0.w * inv_l);
-+    const half2 h45 = __floats2half2_rn(o1.x * inv_l, o1.y * inv_l);
-+    const half2 h67 = __floats2half2_rn(o1.z * inv_l, o1.w * inv_l);
-+    store_half8_u4(output + (dst_row << 9) + elem,
-+                   make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
-+                              *reinterpret_cast<const uint32_t*>(&h23),
-+                              *reinterpret_cast<const uint32_t*>(&h45),
-+                              *reinterpret_cast<const uint32_t*>(&h67)));
-+  }
-+}
-+
-+template <OnecatKvCodec kCodec>
-+OnecatStatus try_cublaslt_prefill_d512(OnecatSession sess,
-+                                       const OnecatPagedAttnDesc* desc,
-+                                       int target_dev, cudaStream_t cu_stream,
-+                                       bool& ran_fast) {
-+  ran_fast = false;
-+  if (sess == nullptr || desc->num_seqs != 1 || desc->sliding_window > 0 ||
-+      desc->workspace == nullptr || desc->workspace_bytes == 0u ||
-+      desc->max_q_len < 32 || desc->num_tokens < 32 ||
-+      desc->num_tokens != desc->max_q_len || desc->max_kv_len < 256 ||
-+      desc->max_kv_len < desc->num_tokens) {
-+    return ONECAT_OK;
-+  }
-+  const int32_t q_len = desc->num_tokens, kv_len = desc->max_kv_len;
-+  const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
-+  const int32_t m_rows = q_len * gqa_ratio;
-+  if (m_rows < 64) return ONECAT_OK;
-+  const int32_t dense_len = desc->is_causal ? (kv_len - q_len) : kv_len;
-+
-+  const auto align256 = [](size_t n) -> size_t {
-+    return (n + 255u) & ~static_cast<size_t>(255u);
-+  };
-+  const bool need_extract_q =
-+      (desc->num_kv_heads > 1) || ((reinterpret_cast<uintptr_t>(desc->q) & 15u) != 0u);
-+  const size_t o_acc_bytes = align256(static_cast<size_t>(m_rows) * 512u * 4u);
-+  const size_t vec_m_bytes = align256(static_cast<size_t>(m_rows) * 4u);
-+  const size_t q_h_bytes =
-+      need_extract_q ? align256(static_cast<size_t>(m_rows) * 512u * 2u) : 0u;
-+  const size_t fixed_bytes = o_acc_bytes + 3u * vec_m_bytes + q_h_bytes;
-+
-+  int32_t b_kv = 0, m_tile = 0;
-+  const int32_t eff_kv_span =
-+      std::max<int32_t>(dense_len, std::min<int32_t>(q_len, 1024));
-+  for (int32_t cand : {2048, 1024, 512}) {
-+    if (cand > 1024 && eff_kv_span <= (cand >> 1)) continue;
-+    const size_t kv_b = align256(static_cast<size_t>(cand) * 512u * 2u);
-+    if (fixed_bytes + 2u * kv_b + 1024u > desc->workspace_bytes) continue;
-+    const size_t rem = desc->workspace_bytes - fixed_bytes - 2u * kv_b - 512u;
-+    const size_t row_b = static_cast<size_t>(cand + 512) * 2u;
-+    const int32_t cap = static_cast<int32_t>(
-+        std::min<size_t>(static_cast<size_t>(m_rows), rem / row_b));
-+    int32_t chosen_m = 0;
-+    if (cap >= m_rows) {
-+      chosen_m = m_rows;
-+    } else if (cap >= 256) {
-+      chosen_m = cap & ~255;
-+    } else if (cap >= 64) {
-+      chosen_m = cap & ~63;
-+    } else {
-+      continue;
-+    }
-+    const size_t op_b = align256(static_cast<size_t>(chosen_m) * 512u * 2u);
-+    const size_t sb_b = align256(static_cast<size_t>(chosen_m) * static_cast<size_t>(cand) * 2u);
-+    if (fixed_bytes + 2u * kv_b + op_b + sb_b <= desc->workspace_bytes) {
-+      b_kv = cand; m_tile = chosen_m; break;
-+    }
-+  }
-+  if (b_kv == 0 || m_tile == 0) return ONECAT_OK;
-+
-+  auto* ws = static_cast<uint8_t*>(desc->workspace);
-+  size_t off = 0u;
-+  auto alloc_ws = [&](size_t bytes) -> uint8_t* {
-+    uint8_t* p = ws + off; off += bytes; return p;
-+  };
-+  float* o_acc = reinterpret_cast<float*>(alloc_ws(o_acc_bytes));
-+  __half* o_part = reinterpret_cast<__half*>(alloc_ws(align256(static_cast<size_t>(m_tile) * 512u * 2u)));
-+  float* m_acc = reinterpret_cast<float*>(alloc_ws(vec_m_bytes));
-+  float* l_acc = reinterpret_cast<float*>(alloc_ws(vec_m_bytes));
-+  float* alpha_buf = reinterpret_cast<float*>(alloc_ws(vec_m_bytes));
-+  __half* q_h_buf = (q_h_bytes > 0u) ? reinterpret_cast<__half*>(alloc_ws(q_h_bytes)) : nullptr;
-+  const size_t kv_bytes = align256(static_cast<size_t>(b_kv) * 512u * 2u);
-+  __half* k_block = reinterpret_cast<__half*>(alloc_ws(kv_bytes));
-+  __half* v_block = reinterpret_cast<__half*>(alloc_ws(kv_bytes));
-+  __half* s_block = reinterpret_cast<__half*>(ws + off);
-+
-+  constexpr float kLog2E = 1.44269504088896340736f;
-+  const float qk_alpha = desc->softmax_scale * kLog2E;
-+  const int32_t block_size_shift = compute_pow2_shift(desc->block_size);
-+  const int32_t b_kv_diag = std::min<int32_t>(b_kv, (q_len >= 1024) ? 1024 : 512);
-+
-+  auto run_kv_tile = [&](const __half* q_ptr, int32_t kv_head, int32_t kv_start,
-+                         int32_t cur_b, int32_t m_begin) -> OnecatStatus {
-+    const bool first_blk = (kv_start == 0);
-+    const int32_t cur_b_pad = (cur_b + 31) & ~31;
-+    flash_v100_gather_kv_block_d512_kernel<kCodec><<<
-+        static_cast<unsigned int>(cur_b_pad >> 5), 256, 0, cu_stream>>>(
-+        desc->k_cache, desc->v_cache, static_cast<const float*>(desc->k_scales),
-+        static_cast<const float*>(desc->v_scales), desc->block_table,
-+        desc->seq_lens, k_block, v_block, kv_start, cur_b, cur_b_pad, kv_head,
-+        desc->num_kv_heads, desc->max_blocks_per_seq, desc->block_size,
-+        block_size_shift);
-+
-+    for (int32_t m_start = m_begin; m_start < m_rows; m_start += m_tile) {
-+      const int32_t cur_m = std::min<int32_t>(m_tile, m_rows - m_start);
-+      const __half* q_tile_ptr = q_ptr + static_cast<size_t>(m_start) * 512u;
-+      OnecatStatus st = attn_cublaslt_gemm_f16_f32acc(
-+          sess, target_dev, CUBLAS_OP_N, CUBLAS_OP_N, cur_b_pad, cur_m, 512,
-+          qk_alpha, k_block, cur_b_pad, q_tile_ptr, 512, s_block, cur_b_pad, cu_stream);
-+      if (st != ONECAT_OK) return st;
-+
-+      const int32_t qi_min = m_start / gqa_ratio;
-+      const bool full_interior =
-+          (cur_b == cur_b_pad) &&
-+          (!desc->is_causal || (kv_start + cur_b <= dense_len + qi_min + 1));
-+      launch_online_softmax_d256(
-+          s_block, m_acc + m_start, l_acc + m_start, alpha_buf + m_start,
-+          desc->seq_lens, desc->query_start_loc, cur_m, m_start, gqa_ratio,
-+          kv_start, cur_b, cur_b_pad, desc->is_causal, first_blk, full_interior,
-+          cu_stream);
-+
-+      st = attn_cublaslt_gemm_f16_f32acc(
-+          sess, target_dev, CUBLAS_OP_N, CUBLAS_OP_N, 512, cur_m, cur_b_pad,
-+          1.0f, v_block, 512, s_block, cur_b_pad, o_part, 512, cu_stream);
-+      if (st != ONECAT_OK) return st;
-+
-+      float* o_acc_tile = o_acc + static_cast<size_t>(m_start) * 512u;
-+      const unsigned int o_grid = static_cast<unsigned int>((cur_m + 7) / 8);
-+      if (first_blk) {
-+        flash_v100_o_accum_d512_kernel<true><<<o_grid, 256, 0, cu_stream>>>(
-+            o_acc_tile, o_part, alpha_buf + m_start, cur_m);
-+      } else {
-+        flash_v100_o_accum_d512_kernel<false><<<o_grid, 256, 0, cu_stream>>>(
-+            o_acc_tile, o_part, alpha_buf + m_start, cur_m);
-+      }
-+    }
-+    return ONECAT_OK;
-+  };
-+
-+  for (int32_t kv_head = 0; kv_head < desc->num_kv_heads; ++kv_head) {
-+    const __half* q_ptr = static_cast<const __half*>(desc->q);
-+    if (need_extract_q) {
-+      flash_v100_extract_q_head_d512_kernel<<<
-+          static_cast<unsigned int>((m_rows + 7) / 8), 256, 0, cu_stream>>>(
-+          static_cast<const __half*>(desc->q), q_h_buf, q_len, gqa_ratio,
-+          kv_head, desc->num_q_heads);
-+      q_ptr = q_h_buf;
-+    }
-+    for (int32_t kv_start = 0; kv_start < dense_len; kv_start += b_kv) {
-+      const int32_t cur_b = std::min<int32_t>(b_kv, dense_len - kv_start);
-+      OnecatStatus st = run_kv_tile(q_ptr, kv_head, kv_start, cur_b, 0);
-+      if (st != ONECAT_OK) return st;
-+    }
-+    if (desc->is_causal && dense_len < kv_len) {
-+      const int32_t diag_len = kv_len - dense_len;
-+      for (int32_t diag_off = 0; diag_off < diag_len; diag_off += b_kv_diag) {
-+        const int32_t cur_b = std::min<int32_t>(b_kv_diag, diag_len - diag_off);
-+        const int32_t m_begin = std::min<int32_t>(m_rows, diag_off * gqa_ratio);
-+        if (m_begin >= m_rows) break;
-+        OnecatStatus st =
-+            run_kv_tile(q_ptr, kv_head, dense_len + diag_off, cur_b, m_begin);
-+        if (st != ONECAT_OK) return st;
-+      }
-+    }
-+    flash_v100_o_epilogue_d512_kernel<<<
-+        static_cast<unsigned int>((m_rows + 7) / 8), 256, 0, cu_stream>>>(
-+        o_acc, l_acc, static_cast<__half*>(desc->output), m_rows, gqa_ratio,
-+        kv_head, desc->num_q_heads, desc->num_kv_heads);
-+  }
-+  OnecatStatus st = onecat::detail::check_cuda(
-+      cudaGetLastError(), "onecat_paged_attention(prefill_d512_cublaslt)");
-+  if (st != ONECAT_OK) return st;
-+  ran_fast = true;
-+  return ONECAT_OK;
-+}
-+
- }  // namespace
- 
- namespace onecat::paged_attn_detail {
-@@ -1465,4 +1798,16 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPaged
-       return ONECAT_ERR_UNSUPPORTED;
+@@ -1466,3 +1466,5 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPaged
    }
  }
-+
-+OnecatStatus try_launch_paged_prefill_d512(OnecatSession sess, const OnecatPagedAttnDesc* desc,
-+                                           int cur_dev, cudaStream_t cu_stream, bool& handled) {
-+  handled = false;
-+  switch (desc->kv_codec) {
-+    case ONECAT_KV_FP16: return try_cublaslt_prefill_d512<ONECAT_KV_FP16>(sess, desc, cur_dev, cu_stream, handled);
-+    case ONECAT_KV_INT8_PER_TOKEN_HEAD: return try_cublaslt_prefill_d512<ONECAT_KV_INT8_PER_TOKEN_HEAD>(sess, desc, cur_dev, cu_stream, handled);
-+    case ONECAT_KV_FP8_E4M3: return try_cublaslt_prefill_d512<ONECAT_KV_FP8_E4M3>(sess, desc, cur_dev, cu_stream, handled);
-+    default: return ONECAT_OK;
-+  }
-+}
-+
  }  // namespace onecat::paged_attn_detail
++
++#include "paged_attn_prefill_d512_fold12.cuh"
 diff --git a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
-index cbffd7c..1bd79ba 100644
+index cbffd7c..6180c6c 100644
 --- a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
 +++ b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
-@@ -830,6 +830,116 @@ struct TileBLoader<wload::Fp16Tag> : TileBRowMajor16Loader<false> {};
+@@ -830,17 +830,8 @@ struct TileBLoader<wload::Fp16Tag> : TileBRowMajor16Loader<false> {};
  template <>
  struct TileBLoader<wload::Bf16Tag> : TileBRowMajor16Loader<true> {};
  
-+struct P12Tag {};
+-// ============================================================================
+-// Unified SMEM-Staged Volta HMMA884 Kernel (v2: BN = 128, BK = 64, 2x2 warps)
+-//   - BM in {64, 80}: 256/320 threads, 24/26 KiB SMEM -> 2 CTAs/SM!
+-//   - 2x2 warp tiles (16x64 = 4 MmaAcc8 = 32 regs, 64 HMMA/K64), LDS.128!
+-//   - Zero bank conflicts, lmem == 0, stack == 0, regs <= 128
+-// ============================================================================
+-// Per-QuantTag CTA occupancy hint for BM=80 (320 threads):
+-//   - Tight QPN tags (NVFP4/FP8/INT8) fit in <=96 regs -> 2 CTAs/SM (20 warps/SM)
+-//   - Heavy W4A16/W8A16/RowMajor16 loaders use 104..116 regs -> min_blocks=1
+-//     (avoids any register spill while keeping 100% stack == 0B!).
+-template <typename QuantTag>
++#include "p12_hmma_loader.cuh"
 +
-+// Row-major P12 lossless 12-bit BF16 loader (sm in codes, ex in scales, exp_lut in zeros).
-+// Loads 128 rows x 64 halves via 4 passes x 8 rows/warp (4 lanes/row = 8 elems/lane -> STS.128).
-+template <>
-+struct TileBLoader<P12Tag> {
-+  const uint2* sm_base;
-+  const uint32_t* ex_base;
-+  uint32_t lut0, lut1, lut2, lut3;
-+  int32_t k_u2;
-+  int32_t kh;
-+  int32_t row0_smem;
-+  int32_t off_even;
-+  int32_t off_odd;
-+  bool active;
-+  uint2 sm0, sm1, sm2, sm3;
-+  uint32_t ex0, ex1, ex2, ex3;
-+
-+  __device__ __forceinline__ void init(const ResolvedWeightTile& wt_info,
-+                                       int32_t wt, int32_t kh_arg, int32_t lane,
-+                                       int32_t k, int32_t k64_begin,
-+                                       int32_t /*block_n*/,
-+                                       int32_t /*block_k*/,
-+                                       int32_t /*zp_mode*/) {
-+    active = wt_info.valid;
-+    kh = kh_arg;
-+    const int32_t r_in_8 = lane >> 2;  // 0..7
-+    const int32_t c8 = lane & 3;       // 0..3
-+    row0_smem = wt * 32 + r_in_8;
-+    const int32_t sw0 = swiz32(row0_smem);
-+    off_even = (c8 ^ sw0) * 8;
-+    off_odd = (c8 ^ (sw0 ^ 2)) * 8;
-+    k_u2 = k >> 3;
-+    if (active) {
-+      const int32_t row0 = wt_info.local_row0 + r_in_8;
-+      const size_t off = static_cast<size_t>(row0) * k_u2 + k64_begin * 8 + kh * 4 + c8;
-+      sm_base = reinterpret_cast<const uint2*>(wt_info.codes) + off;
-+      ex_base = reinterpret_cast<const uint32_t*>(wt_info.scales) + off;
-+      const uint4 lv = __ldg(reinterpret_cast<const uint4*>(wt_info.zeros));
-+      lut0 = lv.x; lut1 = lv.y; lut2 = lv.z; lut3 = lv.w;
-+    } else {
-+      sm_base = nullptr;
-+      ex_base = nullptr;
-+      lut0 = lut1 = lut2 = lut3 = 0u;
-+    }
-+    sm0 = sm1 = sm2 = sm3 = make_uint2(0u, 0u);
-+    ex0 = ex1 = ex2 = ex3 = 0u;
-+  }
-+
-+  __device__ __forceinline__ void prefetch(int32_t ks, int32_t /*k64_abs*/,
-+                                           int32_t /*kh*/, int32_t /*bk*/) {
-+    if (active) {
-+      const uint2* ps = sm_base + static_cast<size_t>(ks) * 8u;
-+      const uint32_t* pe = ex_base + static_cast<size_t>(ks) * 8u;
-+      sm0 = __ldg(ps);
-+      sm1 = __ldg(ps + static_cast<size_t>(k_u2) * 8u);
-+      sm2 = __ldg(ps + static_cast<size_t>(k_u2) * 16u);
-+      sm3 = __ldg(ps + static_cast<size_t>(k_u2) * 24u);
-+      ex0 = __ldg(pe);
-+      ex1 = __ldg(pe + static_cast<size_t>(k_u2) * 8u);
-+      ex2 = __ldg(pe + static_cast<size_t>(k_u2) * 16u);
-+      ex3 = __ldg(pe + static_cast<size_t>(k_u2) * 24u);
-+    }
-+  }
-+
-+  __device__ __forceinline__ uint4 decode8(uint2 sm2_v, uint32_t ex_v) const {
-+    auto dec4 = [&](uint32_t sm4, uint32_t c4, half2& h01, half2& h23) {
-+      const uint32_t sel = c4 & 0x7777u;
-+      const uint32_t e_lo = __byte_perm(lut0, lut1, sel);
-+      const uint32_t e_hi = __byte_perm(lut2, lut3, sel);
-+      const uint32_t m = __byte_perm(0u, 0xFFFFFFFFu, (c4 >> 1) & 0x4444u);
-+      const uint32_t exp4 = (e_lo & ~m) | (e_hi & m);
-+      const uint32_t sm01 = __byte_perm(sm4, 0u, 0x4140u);
-+      const uint32_t ex01 = __byte_perm(exp4, 0u, 0x4140u);
-+      const uint32_t bf01 = ((sm01 & 0x00800080u) << 8) | (ex01 << 7) | (sm01 & 0x007F007Fu);
-+      const uint32_t sm23 = __byte_perm(sm4, 0u, 0x4342u);
-+      const uint32_t ex23 = __byte_perm(exp4, 0u, 0x4342u);
-+      const uint32_t bf23 = ((sm23 & 0x00800080u) << 8) | (ex23 << 7) | (sm23 & 0x007F007Fu);
-+      h01 = __floats2half2_rn(__uint_as_float(bf01 << 16), __uint_as_float(bf01 & 0xFFFF0000u));
-+      h23 = __floats2half2_rn(__uint_as_float(bf23 << 16), __uint_as_float(bf23 & 0xFFFF0000u));
-+    };
-+    half2 h0, h1, h2, h3;
-+    dec4(sm2_v.x, ex_v & 0xFFFFu, h0, h1);
-+    dec4(sm2_v.y, ex_v >> 16, h2, h3);
-+    return make_uint4(pack_h2_u32(h0), pack_h2_u32(h1), pack_h2_u32(h2), pack_h2_u32(h3));
-+  }
-+
-+  __device__ __forceinline__ void store_smem(half (&sB)[2][128][32],
-+                                             int32_t /*k64_abs*/,
-+                                             int32_t /*tid*/,
-+                                             int32_t /*bk*/) const {
-+    if (active) {
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 0][off_even]) = decode8(sm0, ex0);
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 8][off_odd]) = decode8(sm1, ex1);
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 16][off_even]) = decode8(sm2, ex2);
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 24][off_odd]) = decode8(sm3, ex3);
-+    } else {
-+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 0][off_even]) = z;
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 8][off_odd]) = z;
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 16][off_even]) = z;
-+      *reinterpret_cast<uint4*>(&sB[kh][row0_smem + 24][off_odd]) = z;
-+    }
-+  }
-+
-+  static __device__ __forceinline__ float epilogue_scale(float global_scale) {
-+    return global_scale;
-+  }
-+};
-+
- // ============================================================================
- // Unified SMEM-Staged Volta HMMA884 Kernel (v2: BN = 128, BK = 64, 2x2 warps)
- //   - BM in {64, 80}: 256/320 threads, 24/26 KiB SMEM -> 2 CTAs/SM!
-@@ -852,6 +962,10 @@ template <>
+ struct TiledBm80Support {
+   static constexpr bool value = true;
+ };
+@@ -852,6 +843,10 @@ template <>
  struct TiledBm80Support<W8a16QpnTag> {
    static constexpr bool value = false;
  };
