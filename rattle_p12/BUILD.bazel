@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_library")
+
+rattle_library(
+    name = "p12",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_exports(
+    name = "p12_exports",
+    crate = ":p12",
+)

@@ -1,0 +1,29 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, true
+
+abbrev pub bf16_sign : ℕ → ℕ
+bf16_sign u = u / 32768
+
+abbrev pub bf16_exp : ℕ → ℕ
+bf16_exp u = (u / 128) % 256
+
+abbrev pub bf16_mant : ℕ → ℕ
+bf16_mant u = u % 128
+
+abbrev pub normalize_bf16 : ℕ → ℕ
+normalize_bf16 u = cond (eqb (u % 32768) 0) 0 u
+
+abbrev pub encode_sm : ℕ → ℕ
+encode_sm u = bf16_sign u * 128 + bf16_mant u
+
+abbrev pub decode_p12_non_esc : ℕ → ℕ → ℕ
+decode_p12_non_esc sm exp = (sm / 128) * 32768 + exp * 128 + (sm % 128)
+
+abbrev pub pack_ex_pair : ℕ → ℕ → ℕ
+pack_ex_pair c0 c1 = c1 * 16 + c0
+
+abbrev pub unpack_ex_lo : ℕ → ℕ
+unpack_ex_lo b = b % 16
+
+abbrev pub unpack_ex_hi : ℕ → ℕ
+unpack_ex_hi b = b / 16

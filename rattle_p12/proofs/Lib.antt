@@ -1,0 +1,7 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.Bits use bit_laws, digit_laws
+
+pub ruleset default_tactic = (auto, bit_laws, digit_laws)

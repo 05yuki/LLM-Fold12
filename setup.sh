@@ -34,13 +34,16 @@ echo "Building CUDA kernels for ${CUDA_ARCH} with ${NVCC}..."
   "$ROOT/csrc/p12_ple.cu" -o "$ROOT/csrc/libp12_ple.so"
 "$NVCC" -O3 -arch="${CUDA_ARCH}" --shared --cudart shared -Xcompiler -fPIC \
   "$ROOT/csrc/sm70_fp8_decode.cu" -o "$ROOT/csrc/libsm70_fp8_decode.so"
+"${CC_BIN:-cc}" -O3 -march=native -fopenmp -shared -fPIC \
+  "$ROOT/csrc/p12_cpu.c" -o "$ROOT/csrc/libp12_cpu.so"
 
 echo "Built:"
-ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libp12_ple.so" "$ROOT/csrc/libsm70_fp8_decode.so"
+ls -lh "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libp12_ple.so" "$ROOT/csrc/libsm70_fp8_decode.so" "$ROOT/csrc/libp12_cpu.so"
 
 mkdir -p "$ROOT/python/yuzuri_1cat/_libs"
 cp -f "$ROOT/csrc/libp12_v2.so" "$ROOT/csrc/libp12_moe.so" \
       "$ROOT/csrc/libp12_kv.so" "$ROOT/csrc/libp12_ple.so" "$ROOT/csrc/libsm70_fp8_decode.so" \
+      "$ROOT/csrc/libp12_cpu.so" \
       "$ROOT/python/yuzuri_1cat/_libs/"
 
 if [[ -z "${PYTHON:-}" ]]; then
