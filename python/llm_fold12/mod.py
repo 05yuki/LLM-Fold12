@@ -23,6 +23,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from llm_fold12.mps_kernels import mps_gemv_bf16, mps_unpack_bf16
+
 _CPU_LIB = None
 _CPU_LIB_TRIED = False
 _CUDA_LIB = None
@@ -287,6 +289,11 @@ def unpack_bf16(
                 )
             return out
 
+    if dev.type == "mps":
+        out_mps = mps_unpack_bf16(sm, ex, exp_lut, rowptr, ecol, eval_fp32)
+        if out_mps is not None:
+            return out_mps
+
     ex_i = ex.to(torch.int32)
     lo = ex_i & 0x0F
     hi = (ex_i >> 4) & 0x0F
@@ -332,6 +339,7 @@ class P12Linear(nn.Module):
         self.register_buffer("p12_ecol", ecol)
         self.register_buffer("p12_eval", eval_fp32)
         self._lut_lo, self._lut_hi = _lut_to_i64_pair(exp_lut)
+        self._has_esc = ecol.numel() > 0
         self._cuda_cache = None
         if bias is not None:
             self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
@@ -460,6 +468,23 @@ class P12Linear(nn.Module):
                 finally:
                     if prev_dev != dev_idx:
                         torch.cuda.set_device(prev_dev)
+                if self.bias is not None:
+                    out = out + self.bias.to(out.dtype)
+                return out.view(*orig_shape[:-1], self.out_features)
+
+        # Fast path: native Apple Silicon Metal GEMV via torch.mps.compile_shader (M <= 8).
+        if x2d.device.type == "mps" and orig_dtype == torch.bfloat16 and 1 <= m <= 8:
+            out = mps_gemv_bf16(
+                x2d,
+                self.p12_sm,
+                self.p12_ex,
+                self.p12_lut,
+                self.p12_rowptr,
+                self.p12_ecol,
+                self.p12_eval,
+                self._has_esc,
+            )
+            if out is not None:
                 if self.bias is not None:
                     out = out + self.bias.to(out.dtype)
                 return out.view(*orig_shape[:-1], self.out_features)

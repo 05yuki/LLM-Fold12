@@ -17,7 +17,7 @@ Packing preserves every finite BF16 weight value bit-exactly and normalizes `-0.
 
 | Backend / Target | Hardware | Integration | What it provides |
 |---|---|---|---|
-| **PyTorch / Hugging Face** | CUDA, Apple MPS, CPU (AVX2+OMP) | [`llm_fold12.fold_model()`](python/llm_fold12/mod.py) · [`csrc/p12_cpu.c`](csrc/p12_cpu.c) · [`examples/transformers_p12.py`](examples/transformers_p12.py) | Transparent BF16 `nn.Linear` -> `P12Linear` drop-in MOD (auto-uses `libp12_v2.so` on CUDA, `libp12_cpu.so` 49.7× AVX2+OMP on CPU) |
+| **PyTorch / Hugging Face** | CUDA, Apple MPS, CPU (AVX2+OMP) | [`llm_fold12.fold_model()`](python/llm_fold12/mod.py) · [`mps_kernels.py`](python/llm_fold12/mps_kernels.py) · [`csrc/p12_cpu.c`](csrc/p12_cpu.c) | Transparent BF16 `nn.Linear` -> `P12Linear` drop-in MOD (native CUDA `libp12_v2.so`, native Metal via `torch.mps.compile_shader`, `libp12_cpu.so` 49.7× AVX2+OMP on CPU) |
 | **vLLM** | NVIDIA SM70–SM120 | Built-in plugin (`LLM_FOLD12=1`) · [`serve.sh`](serve.sh) | On-the-fly weight packing, MoE, optional `p12-KV` |
 | **SGLang (Yuzuri)** | NVIDIA SM120 / Dual-EPYC | [05yuki/yuzuri](https://github.com/05yuki/yuzuri) | Links `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu` |
 | **1CatRT** | NVIDIA SM70 (4× V100) | [05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT) | Dedicated 1CatRT MOD (native SM70 HMMA884 + MoE, 1M CPU KV, 10-config benchmark suite) |
@@ -72,6 +72,15 @@ Single-layer `M=1` decode GEMV through `P12Linear` on one Tesla V100-SXM2 (900 G
 | `17408×5120` | 221.6 us | **156.5 us** | **853 GB/s** | **1.42×** |
 | `5120×17408` | 229.9 us | **162.5 us** | 819 GB/s | **1.41×** |
 
+### Transparent PyTorch MOD (Apple M6 — Native Metal via `torch.mps.compile_shader`)
+
+Zero external dependencies beyond PyTorch on macOS MPS (`Qwen/Qwen2.5-1.5B-Instruct`, 196 folded `nn.Linear` layers, packed on CPU via `libp12_cpu.so` in `2.11s`):
+
+| Mode | MPS Allocated Memory | E2E Decode (64 tok) | Single-Layer `8960×1536` (`M=1`) | Logits Max Diff |
+|---|---:|---:|---:|---:|
+| BF16 baseline | 2.899 GiB | 38.91 tok/s | 215.8 us | — |
+| **p12 MOD (Metal)** | **2.290 GiB (-0.609 GiB)** | **44.24 tok/s (1.14×)** | **168.0 us (1.28×)** | **0.0** |
+
 ### 1CatRT (Four Tesla V100-SXM2 GPUs)
 
 For the dedicated 1CatRT MOD (`apply.sh`, SM70 HMMA884 + MoE, 1M host-mapped CPU KV, Gemma 4 SWA Ring KV) and full 7-model / 10-config benchmark tables (`NemoChonk-95B`, `Muse-Glimmer-30B`, `Qwen4-35B`, `Qwen3.8-27B`, `Qwen3.5-35B`, `Gemma 4 31B/26B`), see **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)**.
@@ -91,6 +100,7 @@ Measured on a `4096×4096` BF16 weight matrix (`33.6 MB`, bit-exact parity inclu
 
 [Standalone WGSL kernels](vulkan/p12_vulkan.py) run through `wgpu` on Vulkan and Metal.
 They unpack BF16 weights and compute GEMV and batched GEMM directly from `p12`.
+Verified end-to-end on both **Apple M6 (Metal)** (`8192×4096` GEMV `1.24×`, `161.5 GB/s` eff) and **Tesla V100-SXM2 (Vulkan, zero CUDA)** (`Qwen/Qwen2.5-1.5B-Instruct`, 196 folded layers `2.62 -> 1.97 GB`, `0-bit` unpack diff, `16/16` greedy token match).
 The vLLM serving plugin and KV cache still require CUDA.
 
 ```bash
