@@ -7,6 +7,7 @@
 //   - Branchless 4-wide __byte_perm (PRMT) P12 LUT decode into BF16x2, FP32x4, and FP16x2.
 #pragma once
 
+#include <cstddef>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -368,16 +369,21 @@ static constexpr uint32_t P12B_MAGIC = 0x42323150u;  // "P12B" little-endian
 struct P12BArenaHeader {
   uint32_t magic;        // +0  P12B_MAGIC
   uint32_t version;      // +4
-  uint32_t rows;         // +8
-  uint32_t cols;         // +12
-  uint32_t flags;        // +16
+  uint32_t flags;        // +8
+  uint32_t rows;         // +12
+  uint32_t cols;         // +16
   uint32_t esc_count;    // +20
   uint32_t esc_cap;      // +24
   uint32_t off_sm;       // +28
   uint32_t off_ex;       // +32
-  uint32_t reserved;     // +36
+  uint32_t off_row_esc;  // +36
   uint32_t off_esc_idx;  // +40
   uint32_t off_esc_val;  // +44
   uint8_t  lut[16];      // +48..63
 };
 static_assert(sizeof(P12BArenaHeader) == 64, "P12BArenaHeader must be 64 bytes");
+static_assert(offsetof(P12BArenaHeader, flags) == 8, "flags offset must be 8");
+static_assert(offsetof(P12BArenaHeader, rows) == 12, "rows offset must be 12");
+static_assert(offsetof(P12BArenaHeader, cols) == 16, "cols offset must be 16");
+static_assert(offsetof(P12BArenaHeader, off_row_esc) == 36, "off_row_esc offset must be 36");
+static_assert(offsetof(P12BArenaHeader, lut) == 48, "lut offset must be 48");

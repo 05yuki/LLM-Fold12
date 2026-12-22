@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -89,8 +90,10 @@ class VulkanDispatch2DTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("p12_vulkan_dispatch_test", p)
             assert spec and spec.loader
             mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
             spec.loader.exec_module(mod)
         finally:
+            sys.modules.pop("p12_vulkan_dispatch_test", None)
             if stubbed_wgpu:
                 sys.modules.pop("wgpu", None)
 

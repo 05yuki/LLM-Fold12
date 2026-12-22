@@ -17,7 +17,7 @@ jobs:
       - name: Check undefined Python names
         run: |
           python -m pip install ruff
-          ruff check --select F821 python vulkan tests/test_p12_vulkan.py
+          ruff check --select F821 python vulkan tests
       - name: Install CPU PyTorch & plugin (editable)
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch

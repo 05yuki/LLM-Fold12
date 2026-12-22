@@ -134,6 +134,7 @@ int p12_cpu_pack_bf16(
     }
     uint8_t exp_to_code[256];
     int contig_base = build_p12_lut(bf16, (size_t)rows * (size_t)cols, out_lut, exp_to_code);
+    (void)contig_base;
 
     int32_t* row_counts = (int32_t*)calloc((size_t)rows, sizeof(int32_t));
     if (!row_counts) return -2;
@@ -225,11 +226,15 @@ int p12_cpu_pack_bf16(
         row_counts[r] = esc_cnt;
     }
 
-    int32_t acc = 0;
+    int64_t acc = 0;
     out_rowptr[0] = 0;
     for (int64_t r = 0; r < rows; ++r) {
-        acc += row_counts[r];
-        out_rowptr[r + 1] = acc;
+        acc += (int64_t)row_counts[r];
+        if (acc > 2147483647LL) {
+            free(row_counts);
+            return -3;
+        }
+        out_rowptr[r + 1] = (int32_t)acc;
     }
     free(row_counts);
 

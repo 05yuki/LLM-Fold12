@@ -11,7 +11,7 @@ Packing preserves every finite BF16 weight value bit-exactly and normalizes `-0.
 
 > [!NOTE]
 > Looking for the **1CatRT integration** (4× Tesla V100-SXM2 16 GB, native SM70 HMMA884 + MoE, 1M host-mapped CPU KV, 7 models / 10 configs)?
-> It lives in the companion repository **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)** (same core/extension split as `yuzuri` / `yuzuri-dsv41`).
+> It lives in the companion repository **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)** (same core/extension split as `yuzuri` / `yuzuri-deepseek-v4.1-flash-1017`).
 
 ## Backends and integrations
 
@@ -124,7 +124,7 @@ cd LLM-Fold12
 ./setup.sh
 ```
 
-Setup builds the CUDA libraries (`p12_v2`, `p12_moe`, `p12_kv`, `p12_lora`, and QSA/overflow helpers) and runs the test suite.
+Setup builds the native CPU library (`libp12_cpu.so`) and CUDA libraries (`p12_v2`, `p12_moe`, `p12_kv`, `p12_ple`, and QSA/overflow helpers), then runs the test suite.
 It skips GPU tests if PyTorch cannot access CUDA.
 Set `CUDA_HOME` to select a toolkit or `CUDA_ARCH` to override detection of the first GPU.
 `csrc/p12_lora.cu` also provides standalone bit-exact BF16 LoRA shrink and expand-add CUDA kernels (`p12_lora_shrink_bf16`, `p12_lora_expand_add_bf16` with coalesced `B^T` layout, per-token `weight_indices`, static CUDA-graph-safe CSR escapes, and SM120 PDL), used by downstream engines such as [Yuzuri](https://github.com/05yuki/yuzuri) (`KT_P12_LORA=1`).

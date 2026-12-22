@@ -193,9 +193,9 @@ Bit-exact BF16 LoRA decode kernels (`p12_lora_shrink_bf16`, `p12_lora_expand_add
 
 Each expert matrix in a `P12B` CPU/GPU arena begins with a 64-byte little-endian header:
 
-- `+0` (`uint32`): `magic` (`0x42323150`, ASCII `"P12B"`), `+4`: `version`, `+8`: `rows`, `+12`: `cols`, `+16`: `flags`
+- `+0` (`uint32`): `magic` (`0x42323150`, ASCII `"P12B"`), `+4`: `version`, `+8`: `flags`, `+12`: `rows`, `+16`: `cols`
 - `+20` (`uint32`): `esc_count`, `+24`: `esc_cap`
-- `+28` (`uint32`): `off_sm`, `+32`: `off_ex`, `+36`: `reserved`, `+40`: `off_esc_idx`, `+44`: `off_esc_val`
+- `+28` (`uint32`): `off_sm`, `+32`: `off_ex`, `+36`: `off_row_esc`, `+40`: `off_esc_idx`, `+44`: `off_esc_val`
 - `+48` (`uint8[16]`): `lut[16]` (Top-15 exponents, `lut[15] = 0`)
 - Within each row of `ex`, 32-column chunks pack columns `0..15` in low nibbles and `16..31` in high nibbles for AVX2 `vpshufb` decode; tail columns `< 32` pack adjacent pairs.
 
