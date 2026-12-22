@@ -17,7 +17,7 @@ pub fn normalize_bf16(u: u16) -> u16
 pub fn encode_sm(u: u16) -> u8
     ensures { result ≡ specs.encode_sm u }
 {
-    (((u >> 8) & 0x80) | (u & 0x7F)) as u8
+    (((u >> 15) << 7) | (u & 0x7F)) as u8
 }
 
 #[total]

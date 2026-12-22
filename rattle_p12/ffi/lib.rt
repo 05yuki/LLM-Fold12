@@ -1,0 +1,326 @@
+//! Thin C-ABI shared-library facade over the machine-proved `p12` Rattle crate.
+//!
+//! Built with `rattle_join` into `libp12_rattle.so` so Python (`ctypes.CDLL`)
+//! and C/Rust callers can invoke Rattle-compiled `p12` pack/unpack kernels directly.
+//!
+//! C ABI matches `csrc/p12_cpu.c` (`p12_rattle_pack_bf16`, `p12_rattle_fill_escapes_bf16`,
+//! `p12_rattle_unpack_bf16`) for drop-in use in `llm_fold12.mod`.
+
+use std::alloc::Heap;
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+fn build_lut(bf16_ptr: *const u16, total: usize, out_lut: &mut [u8; 16], exp_to_code: &mut [u8; 256]) {
+    let mut hist = [0u64; 256];
+    let mut i: usize = 0;
+    while i < total {
+        let u = unsafe { *bf16_ptr.add(i) };
+        if (u & 0x7FFFu16) != 0 {
+            let e = ((u >> 7) & 0xFFu16) as usize;
+            hist[e] += 1;
+        }
+        i += 1;
+    }
+    hist[0] = 0;
+
+    let mut k: usize = 0;
+    while k < 256 {
+        exp_to_code[k] = 15u8;
+        k += 1;
+    }
+    let mut j: usize = 0;
+    while j < 16 {
+        out_lut[j] = 0u8;
+        j += 1;
+    }
+
+    let mut slot: usize = 0;
+    while slot < 15 {
+        let mut best_e: usize = 0;
+        let mut best_c: u64 = 0;
+        let mut e: usize = 1;
+        while e < 256 {
+            if hist[e] > best_c {
+                best_c = hist[e];
+                best_e = e;
+            }
+            e += 1;
+        }
+        if best_c == 0 {
+            break;
+        }
+        out_lut[slot] = best_e as u8;
+        exp_to_code[best_e] = slot as u8;
+        hist[best_e] = 0;
+        slot += 1;
+    }
+}
+
+/// Pack a 2D BF16 matrix `[rows, cols]` (`cols % 16 == 0`) into lossless `p12`.
+///
+/// Returns:
+///   0  on full completion (including escapes),
+///   1  when `total_escapes > max_escapes` (caller allocates exact buffers and calls `p12_rattle_fill_escapes_bf16`),
+///  -1  on invalid arguments,
+///  -3  if total escapes exceed `i32::MAX`.
+#[unsafe(no_mangle)]
+pub extern "C" fn p12_rattle_pack_bf16(
+    bf16_ptr: *const u16,
+    rows: i64,
+    cols: i64,
+    sm_ptr: *mut u8,
+    ex_ptr: *mut u8,
+    lut_ptr: *mut u8,
+    rowptr_ptr: *mut i32,
+    ecol_ptr: *mut i32,
+    eval_ptr: *mut u32,
+    max_escapes: i64,
+) -> i32 {
+    if bf16_ptr.is_null()
+        || sm_ptr.is_null()
+        || ex_ptr.is_null()
+        || lut_ptr.is_null()
+        || rowptr_ptr.is_null()
+        || rows <= 0
+        || cols <= 0
+        || (cols & 15) != 0
+    {
+        return -1;
+    }
+    let n_rows = rows as usize;
+    let n_cols = cols as usize;
+    let half_cols = n_cols >> 1;
+
+    let mut lut = [0u8; 16];
+    let mut exp_to_code = [15u8; 256];
+    build_lut(bf16_ptr, n_rows * n_cols, &mut lut, &mut exp_to_code);
+
+    let mut i: usize = 0;
+    while i < 16 {
+        unsafe {
+            *lut_ptr.add(i) = lut[i];
+        }
+        i += 1;
+    }
+
+    let mut acc: i64 = 0;
+    unsafe {
+        *rowptr_ptr.add(0) = 0;
+    }
+
+    let mut r: usize = 0;
+    while r < n_rows {
+        let row_off = r * n_cols;
+        let ex_off = r * half_cols;
+        let mut row_esc: i64 = 0;
+        let mut p: usize = 0;
+        while p < half_cols {
+            let col0 = p << 1;
+            let u0 = p12::normalize_bf16(unsafe { *bf16_ptr.add(row_off + col0) });
+            let u1 = p12::normalize_bf16(unsafe { *bf16_ptr.add(row_off + col0 + 1) });
+
+            let c0 = if u0 == 0 {
+                15u8
+            } else {
+                exp_to_code[((u0 >> 7) & 0xFFu16) as usize]
+            };
+            let c1 = if u1 == 0 {
+                15u8
+            } else {
+                exp_to_code[((u1 >> 7) & 0xFFu16) as usize]
+            };
+
+            let sm0 = if c0 < 15u8 {
+                p12::encode_sm(u0)
+            } else {
+                if u0 != 0 {
+                    row_esc += 1;
+                }
+                0u8
+            };
+            let sm1 = if c1 < 15u8 {
+                p12::encode_sm(u1)
+            } else {
+                if u1 != 0 {
+                    row_esc += 1;
+                }
+                0u8
+            };
+
+            unsafe {
+                *sm_ptr.add(row_off + col0) = sm0;
+                *sm_ptr.add(row_off + col0 + 1) = sm1;
+                *ex_ptr.add(ex_off + p) = p12::pack_ex_pair(c0, c1);
+            }
+            p += 1;
+        }
+        acc += row_esc;
+        if acc > 2147483647i64 {
+            return -3;
+        }
+        unsafe {
+            *rowptr_ptr.add(r + 1) = acc as i32;
+        }
+        r += 1;
+    }
+
+    if acc == 0 {
+        return 0;
+    }
+    if ecol_ptr.is_null() || eval_ptr.is_null() || max_escapes < acc {
+        return 1;
+    }
+
+    p12_rattle_fill_escapes_bf16(bf16_ptr, rows, cols, ex_ptr, rowptr_ptr, ecol_ptr, eval_ptr)
+}
+
+/// Fill sparse CSR escape arrays (`ecol`, `eval_bits`) after `p12_rattle_pack_bf16` returned 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn p12_rattle_fill_escapes_bf16(
+    bf16_ptr: *const u16,
+    rows: i64,
+    cols: i64,
+    ex_ptr: *const u8,
+    rowptr_ptr: *const i32,
+    ecol_ptr: *mut i32,
+    eval_ptr: *mut u32,
+) -> i32 {
+    if bf16_ptr.is_null()
+        || ex_ptr.is_null()
+        || rowptr_ptr.is_null()
+        || ecol_ptr.is_null()
+        || eval_ptr.is_null()
+        || rows <= 0
+        || cols <= 0
+        || (cols & 1) != 0
+    {
+        return -1;
+    }
+    let n_rows = rows as usize;
+    let n_cols = cols as usize;
+    let half_cols = n_cols >> 1;
+
+    let mut r: usize = 0;
+    while r < n_rows {
+        let mut pos = unsafe { *rowptr_ptr.add(r) } as usize;
+        let end = unsafe { *rowptr_ptr.add(r + 1) } as usize;
+        if pos != end {
+            let row_off = r * n_cols;
+            let ex_off = r * half_cols;
+            let mut p: usize = 0;
+            while p < half_cols {
+                let exb = unsafe { *ex_ptr.add(ex_off + p) };
+                let col0 = p << 1;
+                if p12::unpack_ex_lo(exb) == 15u8 {
+                    let u0 = p12::normalize_bf16(unsafe { *bf16_ptr.add(row_off + col0) });
+                    if u0 != 0 {
+                        unsafe {
+                            *ecol_ptr.add(pos) = col0 as i32;
+                            *eval_ptr.add(pos) = (u0 as u32) << 16;
+                        }
+                        pos += 1;
+                    }
+                }
+                if p12::unpack_ex_hi(exb) == 15u8 {
+                    let u1 = p12::normalize_bf16(unsafe { *bf16_ptr.add(row_off + col0 + 1) });
+                    if u1 != 0 {
+                        unsafe {
+                            *ecol_ptr.add(pos) = (col0 + 1) as i32;
+                            *eval_ptr.add(pos) = (u1 as u32) << 16;
+                        }
+                        pos += 1;
+                    }
+                }
+                p += 1;
+            }
+        }
+        r += 1;
+    }
+    0
+}
+
+/// Unpack a lossless 12-bit `p12` matrix `[rows, cols]` (`cols % 2 == 0`) into BF16 (`u16`).
+///
+/// Returns 0 on success, -1 on invalid dimensions.
+#[unsafe(no_mangle)]
+pub extern "C" fn p12_rattle_unpack_bf16(
+    sm_ptr: *const u8,
+    ex_ptr: *const u8,
+    lut_ptr: *const u8,
+    rowptr_ptr: *const i32,
+    ecol_ptr: *const i32,
+    eval_ptr: *const f32,
+    rows: i64,
+    cols: i64,
+    out_ptr: *mut u16,
+) -> i32 {
+    if rows <= 0 || cols <= 0 || (cols & 1) != 0 {
+        return -1;
+    }
+    let n_rows = rows as usize;
+    let n_cols = cols as usize;
+    let half_cols = n_cols >> 1;
+
+    let mut lut = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        lut[i] = unsafe { *lut_ptr.add(i) };
+        i += 1;
+    }
+
+    let mut r: usize = 0;
+    while r < n_rows {
+        let row_off = r * n_cols;
+        let ex_off = r * half_cols;
+        let mut p: usize = 0;
+        while p < half_cols {
+            let ex_byte = unsafe { *ex_ptr.add(ex_off + p) };
+            let c0 = p12::unpack_ex_lo(ex_byte);
+            let c1 = p12::unpack_ex_hi(ex_byte);
+            let col0 = p << 1;
+            let sm0 = unsafe { *sm_ptr.add(row_off + col0) };
+            let sm1 = unsafe { *sm_ptr.add(row_off + col0 + 1) };
+
+            let out0 = if c0 == 15 {
+                0u16
+            } else {
+                p12::decode_non_esc(sm0, lut[c0 as usize])
+            };
+            let out1 = if c1 == 15 {
+                0u16
+            } else {
+                p12::decode_non_esc(sm1, lut[c1 as usize])
+            };
+            unsafe {
+                *out_ptr.add(row_off + col0) = out0;
+                *out_ptr.add(row_off + col0 + 1) = out1;
+            }
+            p += 1;
+        }
+        r += 1;
+    }
+
+    if !rowptr_ptr.is_null() && !ecol_ptr.is_null() && !eval_ptr.is_null() {
+        let mut r2: usize = 0;
+        while r2 < n_rows {
+            let start = unsafe { *rowptr_ptr.add(r2) } as usize;
+            let end = unsafe { *rowptr_ptr.add(r2 + 1) } as usize;
+            let row_off = r2 * n_cols;
+            let mut idx = start;
+            while idx < end {
+                let col = unsafe { *ecol_ptr.add(idx) } as usize;
+                let f = unsafe { *eval_ptr.add(idx) };
+                let bits = f.to_bits();
+                let rounding = 0x7FFFu32 + ((bits >> 16) & 1u32);
+                let bf16 = ((bits.wrapping_add(rounding)) >> 16) as u16;
+                unsafe {
+                    *out_ptr.add(row_off + col) = p12::normalize_bf16(bf16);
+                }
+                idx += 1;
+            }
+            r2 += 1;
+        }
+    }
+    0
+}

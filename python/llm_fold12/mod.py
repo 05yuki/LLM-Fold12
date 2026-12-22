@@ -74,42 +74,59 @@ def _try_cuda_lib():
     return _CUDA_LIB
 
 
+def _bind_cpu_symbols(lib, prefix: str):
+    pack = getattr(lib, f"{prefix}_pack_bf16")
+    fill = getattr(lib, f"{prefix}_fill_escapes_bf16")
+    unpack = getattr(lib, f"{prefix}_unpack_bf16")
+    pack.restype = ctypes.c_int
+    pack.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int64,
+    ]
+    fill.restype = ctypes.c_int
+    fill.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    unpack.restype = ctypes.c_int
+    unpack.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+    ]
+    return (pack, fill, unpack)
+
+
 def _try_cpu_lib():
     global _CPU_LIB, _CPU_LIB_TRIED
     if _CPU_LIB_TRIED:
         return _CPU_LIB
     _CPU_LIB_TRIED = True
-    candidates = []
+    prefer_rattle = os.environ.get("LLM_FOLD12_USE_RATTLE", "0") == "1"
+    repo_root = Path(__file__).resolve().parents[2]
     env_dir = os.environ.get("LLM_FOLD12_LIB_DIR")
+
+    rattle_specs = []
     if env_dir:
-        candidates.append(Path(env_dir) / "libp12_cpu.so")
-    repo_csrc = Path(__file__).resolve().parents[2] / "csrc" / "libp12_cpu.so"
-    candidates.append(repo_csrc)
-    for path in candidates:
+        rattle_specs.append((Path(env_dir) / "libp12_rattle.so", "p12_rattle"))
+    rattle_specs.append((repo_root / "rattle_p12" / "bazel-bin" / "libp12_rattle.so", "p12_rattle"))
+    rattle_specs.append((repo_root / "csrc" / "libp12_rattle.so", "p12_rattle"))
+
+    c_specs = []
+    if env_dir:
+        c_specs.append((Path(env_dir) / "libp12_cpu.so", "p12_cpu"))
+    c_specs.append((repo_root / "csrc" / "libp12_cpu.so", "p12_cpu"))
+
+    order = (rattle_specs + c_specs) if prefer_rattle else (c_specs + rattle_specs)
+    for path, prefix in order:
         if path.is_file():
             try:
                 lib = ctypes.CDLL(str(path))
-                lib.p12_cpu_pack_bf16.restype = ctypes.c_int
-                lib.p12_cpu_pack_bf16.argtypes = [
-                    ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                    ctypes.c_int64,
-                ]
-                lib.p12_cpu_fill_escapes_bf16.restype = ctypes.c_int
-                lib.p12_cpu_fill_escapes_bf16.argtypes = [
-                    ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ]
-                lib.p12_cpu_unpack_bf16.restype = ctypes.c_int
-                lib.p12_cpu_unpack_bf16.argtypes = [
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                    ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
-                ]
-                _CPU_LIB = lib
+                _CPU_LIB = _bind_cpu_symbols(lib, prefix)
                 break
-            except OSError:
+            except (OSError, AttributeError):
                 continue
     return _CPU_LIB
 
@@ -157,7 +174,7 @@ def pack_bf16(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.T
             cap = max(256, (n * k) // 200)
             ecol_buf = torch.empty(cap, dtype=torch.int32)
             eval_buf = torch.empty(cap, dtype=torch.float32)
-            rc = cpu_lib.p12_cpu_pack_bf16(
+            rc = cpu_lib[0](
                 w_c.data_ptr(), n, k,
                 sm.data_ptr(), ex.data_ptr(), exp_lut.data_ptr(),
                 rowptr.data_ptr(), ecol_buf.data_ptr(), eval_buf.data_ptr(), cap,
@@ -167,7 +184,7 @@ def pack_bf16(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.T
                 if rc == 1 and total_esc > 0:
                     ecol = torch.empty(total_esc, dtype=torch.int32)
                     eval_fp32 = torch.empty(total_esc, dtype=torch.float32)
-                    rc2 = cpu_lib.p12_cpu_fill_escapes_bf16(
+                    rc2 = cpu_lib[1](
                         w_c.data_ptr(), n, k, ex.data_ptr(), rowptr.data_ptr(),
                         ecol.data_ptr(), eval_fp32.data_ptr(),
                     )
@@ -252,7 +269,7 @@ def unpack_bf16(
         if cpu_lib is not None:
             out = torch.empty((n, k), dtype=torch.bfloat16)
             has_esc = ecol.numel() > 0
-            rc = cpu_lib.p12_cpu_unpack_bf16(
+            rc = cpu_lib[2](
                 sm.contiguous().data_ptr(),
                 ex.contiguous().data_ptr(),
                 exp_lut.contiguous().data_ptr(),

@@ -1,11 +1,38 @@
-load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
 
+# Machine-proved core p12 bit-level codecs (requires/ensures + AnTT proofs).
 rattle_library(
     name = "p12",
     deps = ["@rattle//library/std"],
 )
 
+# Thin C-ABI shared-library wrapper linking the proved `:p12` crate.
+rattle_library(
+    name = "p12_ffi",
+    root = "ffi/lib.rt",
+    srcs = ["ffi/lib.rt"],
+    proved = False,
+    deps = [
+        ":p12",
+        "@rattle//library/std",
+    ],
+)
+
 rattle_exports(
     name = "p12_exports",
-    crate = ":p12",
+    crate = ":p12_ffi",
+)
+
+cc_binary(
+    name = "p12_shared_image",
+    linkshared = True,
+    tags = ["manual"],
+    deps = [":p12_exports"],
+)
+
+rattle_join(
+    name = "libp12_rattle.so",
+    crate = ":p12_ffi",
+    image = ":p12_shared_image",
 )

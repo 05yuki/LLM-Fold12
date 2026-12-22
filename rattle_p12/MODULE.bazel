@@ -1,0 +1,8 @@
+bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
+# Override via --override_module=rattle=/path/to/rattle/rattle when building outside the rattle repo.
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle/rattle",
+)

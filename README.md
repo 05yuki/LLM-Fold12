@@ -85,14 +85,16 @@ Zero external dependencies beyond PyTorch on macOS MPS (`Qwen/Qwen2.5-1.5B-Instr
 
 For the dedicated 1CatRT MOD (`apply.sh`, SM70 HMMA884 + MoE, 1M host-mapped CPU KV, Gemma 4 SWA Ring KV) and full 7-model / 10-config benchmark tables (`NemoChonk-95B`, `Muse-Glimmer-30B`, `Qwen4-35B`, `Qwen3.8-27B`, `Qwen3.5-35B`, `Gemma 4 31B/26B`), see **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)**.
 
-### CPU Pack / Unpack (`libp12_cpu.so`, AVX2 + OpenMP)
+### CPU Pack / Unpack (`libp12_cpu.so` & Rattle `libp12_rattle.so`)
 
-Measured on a `4096×4096` BF16 weight matrix (`33.6 MB`, bit-exact parity including `-0.0` normalization and CSR escapes):
+Measured on a `4096×4096` BF16 weight matrix (`33.6 MB`, bit-exact parity across all 65,536 BF16 bit patterns including `-0.0` normalization and CSR escapes):
 
-| Operation | Pure PyTorch | `libp12_cpu.so` (AVX2+OMP) | Speedup | Throughput |
+| Operation | Pure PyTorch | `libp12_rattle.so` (Rattle `-c opt`, 1T) | `libp12_cpu.so` (AVX2+OMP) | Speedup (AVX2+OMP) |
 |---|---:|---:|---:|---:|
-| `pack_bf16` | 296.59 ms | **5.96 ms** | **49.7×** | **5.63 GB/s** |
-| `unpack_bf16` | 195.19 ms | **8.07 ms** | **24.2×** | **4.16 GB/s** |
+| `pack_bf16` | 296.59 ms | 120.69 ms (`2.5×`) | **5.96 ms** (`5.63 GB/s`) | **49.7×** |
+| `unpack_bf16` | 195.19 ms | 61.78 ms (`3.2×`) | **8.07 ms** (`4.16 GB/s`) | **24.2×** |
+
+Set `LLM_FOLD12_USE_RATTLE=1` (with `LLM_FOLD12_LIB_DIR` pointing to `rattle_p12/bazel-bin`) to run `llm_fold12.fold_model()` directly on the Rattle-compiled, AnTT-proved shared library `libp12_rattle.so`.
 
 - **Vulkan & Metal (Apple M6, RTX 5070 Ti) & kernel timings**: see [docs/benchmarks.md](docs/benchmarks.md).
 
