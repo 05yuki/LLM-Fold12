@@ -22,7 +22,7 @@ Packing preserves every finite BF16 weight value bit-exactly and normalizes `-0.
 | **SGLang (Yuzuri)** | NVIDIA SM120 / Dual-EPYC | [05yuki/yuzuri](https://github.com/05yuki/yuzuri) | Links `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu` |
 | **1CatRT** | NVIDIA SM70 (4× V100) | [05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT) | Dedicated 1CatRT MOD (native SM70 HMMA884 + MoE, 1M CPU KV, 10-config benchmark suite) |
 | **Vulkan & Metal** | Apple Silicon, Vulkan GPUs, Lavapipe CPU | [`vulkan/p12_vulkan.py`](vulkan/p12_vulkan.py) | Standalone WGSL GEMV and batched GEMM kernels via `wgpu` |
-| **Formal Proofs & Rattle** | Host (AnTT / Rattle) | [`proofs/`](proofs) · [`rattle_p12/`](rattle_p12) | Machine-checked bit-exact `p12` pack/unpack and paged attention proofs (50/50 declarations admitted) |
+| **Formal Proofs & Rattle** | Host (AnTT / Rattle) | [`proofs/`](proofs) · [`rattle_p12/`](rattle_p12) | Machine-checked bit-exact `p12` pack/unpack and paged attention proofs (20 proved theorems + 30 definitions/types checked by AnTT; proofs cover the mathematical model and core 6 Rattle helpers, not the AVX2/CUDA kernels) |
 
 ## Transparent PyTorch MOD (any Hugging Face BF16 model)
 
@@ -94,7 +94,7 @@ Measured on a `4096×4096` BF16 weight matrix (`33.6 MB`, bit-exact parity acros
 | `pack_bf16` | 296.59 ms | 120.69 ms (`2.5×`) | **5.96 ms** (`5.63 GB/s`) | **49.7×** |
 | `unpack_bf16` | 195.19 ms | 61.78 ms (`3.2×`) | **8.07 ms** (`4.16 GB/s`) | **24.2×** |
 
-Set `LLM_FOLD12_USE_RATTLE=1` (with `LLM_FOLD12_LIB_DIR` pointing to `rattle_p12/bazel-bin`) to run `llm_fold12.fold_model()` directly on the Rattle-compiled, AnTT-proved shared library `libp12_rattle.so`.
+Set `LLM_FOLD12_USE_RATTLE=1` (with `LLM_FOLD12_LIB_DIR` pointing to `rattle_p12/bazel-bin`) to run `llm_fold12.fold_model()` on the Rattle-compiled shared library `libp12_rattle.so` (the 6 core bit-packing helpers in `rattle_p12/src/lib.rt` are formally proved in AnTT; the C-ABI pointer/CSR FFI wrapper in `rattle_p12/ffi/lib.rt` is compiled with `proved = False`).
 
 - **Vulkan & Metal (Apple M6, RTX 5070 Ti) & kernel timings**: see [docs/benchmarks.md](docs/benchmarks.md).
 

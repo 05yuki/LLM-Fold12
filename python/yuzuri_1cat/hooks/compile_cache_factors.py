@@ -22,14 +22,15 @@ _features.register(
     what="the compile cache key covers the package's parts and sources",
 )
 
-_NOT_A_CHOICE = ("_LIB", "_RUN_DIR")
+_NOT_A_CHOICE = ("_LIB", "_LIB_DIR", "_RUN_DIR")
+_ENV_PREFIXES = ("YUZURI_1CAT", "LLM_FOLD12", "P12_", "G31_GEMM_ATTN")
 _DIGEST = []
 
 
 def env_factors(environ) -> dict:
-    """The YUZURI_1CAT_* variables that decide what the hooks do."""
+    """The package/p12 environment variables that decide what the hooks do."""
     return {k: v for k, v in sorted(environ.items())
-            if k.startswith("YUZURI_1CAT") and not k.endswith(_NOT_A_CHOICE)}
+            if k.startswith(_ENV_PREFIXES) and not k.endswith(_NOT_A_CHOICE)}
 
 
 def source_digest(root: str) -> str:

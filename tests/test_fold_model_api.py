@@ -65,6 +65,21 @@ class FoldModelApiTests(unittest.TestCase):
         self.assertIsInstance(net.fp32_head, nn.Linear)
         self.assertIsInstance(net.lm_head, nn.Linear)
 
+    def test_p12_linear_dtype_cast_preserves_escape_fp32(self) -> None:
+        torch.manual_seed(7)
+        lin = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+        with torch.no_grad():
+            lin.weight[0, 0] = torch.tensor(1e20, dtype=torch.bfloat16)
+            lin.weight[3, 17] = torch.tensor(-1e-20, dtype=torch.bfloat16)
+        p12 = llm_fold12.P12Linear.from_linear(lin)
+        self.assertGreater(p12.p12_eval.numel(), 0)
+        ref = p12.dequantize().clone()
+
+        for cast in (lambda m: m.to(torch.bfloat16), lambda m: m.half(), lambda m: m.to(torch.float64)):
+            cast(p12)
+            self.assertEqual(p12.p12_eval.dtype, torch.float32)
+            self.assertTrue(torch.equal(p12.dequantize().view(torch.uint16), ref.view(torch.uint16)))
+
 
 if __name__ == "__main__":
     unittest.main()

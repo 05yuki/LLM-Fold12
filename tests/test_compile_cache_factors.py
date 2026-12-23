@@ -16,6 +16,19 @@ class TestCompileCacheFactors(unittest.TestCase):
         b = env_factors({"YUZURI_1CAT": "1", "YUZURI_1CAT_P12_MOE": "1"})
         self.assertNotEqual(a, b)
 
+    def test_p12_and_fold12_env_vars_included(self):
+        env = {
+            "P12_MIN_WEIGHTS": "1048576",
+            "P12_GEMV_MAX": "4",
+            "LLM_FOLD12": "1",
+            "LLM_FOLD12_LIB_DIR": "/tmp/libs",
+            "G31_GEMM_ATTN": "1",
+        }
+        self.assertEqual(
+            env_factors(env),
+            {"G31_GEMM_ATTN": "1", "LLM_FOLD12": "1", "P12_GEMV_MAX": "4", "P12_MIN_WEIGHTS": "1048576"},
+        )
+
     def test_digest_follows_the_sources(self):
         with tempfile.TemporaryDirectory() as d:
             open(os.path.join(d, "a.py"), "w").write("x = 1\n")

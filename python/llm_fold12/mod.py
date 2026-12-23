@@ -392,7 +392,11 @@ class P12Linear(nn.Module):
 
     def _apply(self, fn, recurse=True):
         self._cuda_cache = None
-        return super()._apply(fn, recurse=recurse)
+        orig_eval = self.p12_eval
+        res = super()._apply(fn, recurse=recurse)
+        if self.p12_eval.dtype != torch.float32:
+            self.p12_eval = orig_eval.to(device=self.p12_eval.device, dtype=torch.float32)
+        return res
 
     def _get_cuda_cache(self):
         cache = self._cuda_cache

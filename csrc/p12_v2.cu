@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Vectorized p12_v2.cu: 4-wide PRMT P12 LUT decode, chunked HFMA2 batched GEMV, and 128-bit coalesced loads.
 #include "p12_common.cuh"
+#include <cstdio>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <stdint.h>
 
@@ -1492,6 +1494,10 @@ void unpack_bf16_u16(const void* sm, const void* ex, const void* rowptr, const v
 
 void gemv_p12_bf16(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
                    const void* x, void* y, int M, int rows, int cols, int64_t lut_lo, int64_t lut_hi, void* stream) {
+  if ((cols & 15) != 0) {
+    fprintf(stderr, "[p12] gemv_p12_bf16 requires cols %% 16 == 0, got %d\n", cols);
+    abort();
+  }
   const P12Lut4 lut = p12_make_lut4((uint64_t)lut_lo, (uint64_t)lut_hi);
   const int grid = (rows + 3) >> 2;
   cudaStream_t s = (cudaStream_t)stream;
@@ -1528,6 +1534,10 @@ void gemv_p12_bf16(const void* sm, const void* ex, const void* rowptr, const voi
 
 void gemv_p12_bf16_act_m(const void* sm, const void* ex, const void* rowptr, const void* ecol, const void* eval,
                          const void* x, void* y, int M, int half_rows, int cols, int64_t lut_lo, int64_t lut_hi, int act_type, void* stream) {
+  if ((cols & 15) != 0) {
+    fprintf(stderr, "[p12] gemv_p12_bf16_act_m requires cols %% 16 == 0, got %d\n", cols);
+    abort();
+  }
   const P12Lut4 lut = p12_make_lut4((uint64_t)lut_lo, (uint64_t)lut_hi);
   const int grid = (half_rows + 3) >> 2;
   cudaStream_t s = (cudaStream_t)stream;
