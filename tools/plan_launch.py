@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automatic, model-agnostic launch planner for yuzuri-1cat / LLM-Fold12.
+"""Automatic, model-agnostic launch planner for yuzuri-1cat / Koyori.
 
 Inspects checkpoint safetensors headers, config.json, GPU VRAM (nvidia-smi),
 and host memory (/proc/meminfo), then derives safe launch parameters:
@@ -459,7 +459,7 @@ def main() -> None:
         print(json.dumps(res))
     else:
         print(
-            "[LLM-Fold12:plan] GPU {free_gib}/{tot_gib} GiB x TP{tp} | "
+            "[Koyori:plan] GPU {free_gib}/{tot_gib} GiB x TP{tp} | "
             "host {host_avail_gib}/{host_tot_gib} GiB (guard {mem_max_gib}G / min_free {mem_min_free_gib}G) | "
             "weights~{weights_gpu_gib} GiB, kv_need~{kv_need_gib} GiB (pinned~{kv_pinned_gib} GiB) -> "
             "util={gpu_memory_utilization}, bt={max_num_batched_tokens}, kb={gemm_attn_kb}, "

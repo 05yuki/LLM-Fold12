@@ -67,16 +67,20 @@ PY
 )
 
 export PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}"
-export LLM_FOLD12=1 YUZURI_1CAT=1
+export KOYORI=1 LLM_FOLD12=1 YUZURI_1CAT=1
 for key in "${!LLM_FOLD12_@}"; do
   export "YUZURI_1CAT_${key#LLM_FOLD12_}=${!key}"
-  unset "$key"  # keep model-specific overrides in downstream workers
+  unset "$key"
+done
+for key in "${!KOYORI_@}"; do
+  export "YUZURI_1CAT_${key#KOYORI_}=${!key}"
+  unset "$key"
 done
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
 MTP="${MTP:-0}"
 if [[ "$MTP" -gt 0 && -z "${MTP_MODEL:-}" && -f "${MODEL%/}-assistant/config.json" ]]; then
   MTP_MODEL="${MODEL%/}-assistant"
-  echo "[LLM-Fold12] Auto-detected sibling assistant checkpoint: $MTP_MODEL"
+  echo "[Koyori] Auto-detected sibling assistant checkpoint: $MTP_MODEL"
 fi
 AUTO_PLAN="${AUTO_PLAN:-1}"
 _P_CGMODE=""
@@ -105,13 +109,13 @@ if [[ "$AUTO_PLAN" == "1" && -f "$ROOT/tools/plan_launch.py" ]]; then
       mkdir -p "$_P_CACHE"
       export VLLM_CACHE_ROOT="$_P_CACHE"
     fi
-    echo "[LLM-Fold12:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION vmm_lend_mtp=$YUZURI_1CAT_VMM_LEND_MTP overflow_gib=$OVERFLOW_KV_GB cg=${_P_CGMODE}$_P_CGSIZES mem_guard=${_P_MEM_MAX}G/${_P_MEM_MIN}G"
+    echo "[Koyori:auto] util=$UTIL chunk=$CHUNK cg_mem_mib=$VLLM_V2_CUDAGRAPH_MEM_MIB embed_uva=$YUZURI_1CAT_P12_EMBED_UVA od_vision=$YUZURI_1CAT_ON_DEMAND_VISION vmm_lend_mtp=$YUZURI_1CAT_VMM_LEND_MTP overflow_gib=$OVERFLOW_KV_GB cg=${_P_CGMODE}$_P_CGSIZES mem_guard=${_P_MEM_MAX}G/${_P_MEM_MIN}G"
   fi
 fi
 
 # Desktop-safe memory guard (MemoryMax + MemorySwapMax=0 + choom + MemAvailable watchdog)
 MEM_GUARD="${MEM_GUARD:-1}"
-if [[ "$MEM_GUARD" == "1" && "${_LLM_FOLD12_GUARDED:-0}" != "1" ]]; then
+if [[ "$MEM_GUARD" == "1" && "${_KOYORI_GUARDED:-0}" != "1" ]]; then
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
   export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
   if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet -- true 2>/dev/null; then
@@ -127,20 +131,20 @@ if [[ "$MEM_GUARD" == "1" && "${_LLM_FOLD12_GUARDED:-0}" != "1" ]]; then
       _G_MAX=$(( _G_AVAIL - _G_MIN ))
       [[ "$_G_MAX" -lt 8 ]] && _G_MAX=8
     fi
-    _G_UNIT="${MEM_GUARD_UNIT:-llm-fold12-p${PORT:-8000}-$$}"
+    _G_UNIT="${MEM_GUARD_UNIT:-koyori-p${PORT:-8000}-$$}"
     (
       for _ in $(seq 50); do systemctl --user is-active -q "${_G_UNIT}.scope" 2>/dev/null && break; sleep 0.1; done
       while systemctl --user is-active -q "${_G_UNIT}.scope" 2>/dev/null; do
         _av="$(awk '/^MemAvailable:/ {print int($2/1048576)}' /proc/meminfo)"
         if [[ "$_av" -lt "$_G_MIN" ]]; then
-          echo "[LLM-Fold12:guard] ${_av} GiB available < ${_G_MIN} GiB: killing ${_G_UNIT}" >&2
+          echo "[Koyori:guard] ${_av} GiB available < ${_G_MIN} GiB: killing ${_G_UNIT}" >&2
           systemctl --user kill -s KILL "${_G_UNIT}.scope" 2>/dev/null || true
           exit 0
         fi
         sleep 0.2
       done
     ) >/dev/null &
-    exec env _LLM_FOLD12_GUARDED=1 \
+    exec env _KOYORI_GUARDED=1 \
       systemd-run --user --scope --quiet --unit="$_G_UNIT" \
       -p "MemoryMax=${_G_MAX}G" -p MemorySwapMax=0 \
       choom -n 1000 -- "$0" "$@"
@@ -197,7 +201,7 @@ if [[ "$CC" -lt 80 ]]; then
   export VLLM_SM70_ADMISSION_MODE="${VLLM_SM70_ADMISSION_MODE:-warn}"
   if [[ "$HAS_OVERFLOW" == "1" ]]; then
     if [[ "${P12_KV:-0}" == "1" ]]; then
-      echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
+      echo "[Koyori] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
     fi
     export YUZURI_1CAT_P12_KV=0
   elif [[ "$IS_QSA" != "1" && ( "$KVD" == "float16" || "$KVD" == "auto" || "$KVD" == "bfloat16" ) ]]; then
@@ -216,7 +220,7 @@ else
   export YUZURI_1CAT_GEMM_ATTN="${YUZURI_1CAT_GEMM_ATTN:-0}"
   if [[ "$HAS_OVERFLOW" == "1" ]]; then
     if [[ "${P12_KV:-0}" == "1" ]]; then
-      echo "[LLM-Fold12] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
+      echo "[Koyori] Note: P12_KV=1 is mutually exclusive with OVERFLOW_KV_GB=${OVERFLOW}; disabling p12-KV." >&2
     fi
     export YUZURI_1CAT_P12_KV=0
   elif [[ "${P12_KV:-0}" == "1" ]]; then
@@ -279,7 +283,7 @@ else
   EXTRA_ARGS+=(--enable-prefix-caching)
 fi
 
-echo "[LLM-Fold12] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID ple=$IS_PLE qsa=$IS_QSA kvd=$KVD ctx=${CTX:-32768} overflow=${OVERFLOW}GiB guard=${_LLM_FOLD12_GUARDED:-0}"
+echo "[Koyori] sm_${CC} model=$SERVED_NAME dtype=$DTYPE tp=$TP moe=$IS_MOE vl=$IS_VL hybrid=$IS_HYBRID ple=$IS_PLE qsa=$IS_QSA kvd=$KVD ctx=${CTX:-32768} overflow=${OVERFLOW}GiB guard=${_KOYORI_GUARDED:-0}"
 
 exec "${VLLM_BIN:-vllm}" serve "$MODEL" \
   --served-model-name "$SERVED_NAME" \

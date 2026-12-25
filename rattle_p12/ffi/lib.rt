@@ -4,7 +4,7 @@
 //! and C/Rust callers can invoke Rattle-compiled `p12` pack/unpack kernels directly.
 //!
 //! C ABI matches `csrc/p12_cpu.c` (`p12_rattle_pack_bf16`, `p12_rattle_fill_escapes_bf16`,
-//! `p12_rattle_unpack_bf16`) for drop-in use in `llm_fold12.mod`.
+//! `p12_rattle_unpack_bf16`) for drop-in use in `koyori.mod`.
 
 use std::alloc::Heap;
 

@@ -1,4 +1,4 @@
-// LLM-Fold12 (P12) Bit-Exact Lossless BF16 CPU Pack & Unpack (AVX2 + OpenMP)
+// Koyori (P12) Bit-Exact Lossless BF16 CPU Pack & Unpack (AVX2 + OpenMP)
 // Algorithm matches the AnTT formal proofs in proofs/p12_pack.antt:
 //   - Pass 1 branchless histogram (pass1_branchless_exact)
 //   - AVX2 contiguous-exponent fast path for base <= 240 (avx2_contig_equiv)

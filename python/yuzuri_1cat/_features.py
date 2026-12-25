@@ -63,7 +63,7 @@ def note(name: str, status: str, text: str = "") -> None:
     if _REPORTED and name in TABLE and (not have or have[0] != status):
         group, opt, what = TABLE[name]
         print(
-            f"[LLM-Fold12] {status:4} {name} [{group}; {'optional' if opt else 'needed'}] "
+            f"[Koyori] {status:4} {name} [{group}; {'optional' if opt else 'needed'}] "
             f"{_STATE[name][1] or what} (after the report: its module was first imported now)",
             flush=True,
         )
@@ -110,7 +110,7 @@ def _write(got: list) -> None:
                 indent=1,
             )
     except OSError as e:
-        print(f"[LLM-Fold12] hooks.json not written: {e}", flush=True)
+        print(f"[Koyori] hooks.json not written: {e}", flush=True)
 
 
 def report(force: bool = False) -> None:
@@ -125,28 +125,28 @@ def report(force: bool = False) -> None:
     gone = [r for r in got if r[3] == "gone"]
     idle = [r for r in got if r[3] == "idle"]
     print(
-        f"[LLM-Fold12] {len(on)} hooks on, {len(tree)} the tree's own, {len(off)} off, "
+        f"[Koyori] {len(on)} hooks on, {len(tree)} the tree's own, {len(off)} off, "
         f"{len(gone)} gone, {len(idle)} idle",
         flush=True,
     )
     for name, group, kind, status, text in got:
         if status != "idle":
-            print(f"[LLM-Fold12] {status:4} {name} [{group}; {kind}] {text}", flush=True)
+            print(f"[Koyori] {status:4} {name} [{group}; {kind}] {text}", flush=True)
     if gone:
         print(
-            f"[LLM-Fold12] NEEDED AND WITHOUT THEIR MODULE in this 1Cat-vLLM: "
+            f"[Koyori] NEEDED AND WITHOUT THEIR MODULE in this 1Cat-vLLM: "
             f"{', '.join(r[0] for r in gone)}",
             flush=True,
         )
     if idle:
         print(
-            f"[LLM-Fold12] idle (target module not imported by this launch): "
+            f"[Koyori] idle (target module not imported by this launch): "
             f"{', '.join(r[0] for r in idle)}",
             flush=True,
         )
     if off:
         print(
-            f"[LLM-Fold12] NOT RUNNING on this 1Cat-vLLM: {', '.join(r[0] for r in off)}",
+            f"[Koyori] NOT RUNNING on this 1Cat-vLLM: {', '.join(r[0] for r in off)}",
             flush=True,
         )
     _write(got)

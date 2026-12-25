@@ -1,4 +1,4 @@
-"""LLM-Fold12 (p12) cross-vendor Vulkan compute backend (via wgpu Vulkan/Metal).
+"""Koyori (p12) cross-vendor Vulkan compute backend (via wgpu Vulkan/Metal).
 
 Implements FORMAT.md Section 2 bit-exact 12-bit BF16 weight format:
   - sm:      uint8[rows, cols]       ((b >> 8) & 0x80) | (b & 0x7F)

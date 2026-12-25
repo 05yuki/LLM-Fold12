@@ -4,7 +4,7 @@ import unittest
 import importlib.util
 
 if any(importlib.util.find_spec(pkg) is None for pkg in ("numpy", "wgpu")):
-    if os.environ.get("FOLD12_REQUIRE_LAVAPIPE") or os.environ.get("FOLD12_GPU_BENCH") == "1":
+    if (os.environ.get("KOYORI_REQUIRE_LAVAPIPE") or os.environ.get("FOLD12_REQUIRE_LAVAPIPE")) or (os.environ.get("KOYORI_GPU_BENCH") or os.environ.get("FOLD12_GPU_BENCH")) == "1":
         raise ImportError("Vulkan tests require numpy and wgpu")
     raise unittest.SkipTest("Vulkan tests require numpy and wgpu")
 
@@ -105,7 +105,7 @@ class TestP12Vulkan(unittest.TestCase):
                     rt.gemv_p12(packed, x[0, :-1])
 
     def test_lavapipe_cpu_emulator(self):
-        if not os.environ.get("FOLD12_REQUIRE_LAVAPIPE") and not any(
+        if not (os.environ.get("KOYORI_REQUIRE_LAVAPIPE") or os.environ.get("FOLD12_REQUIRE_LAVAPIPE")) and not any(
             a.info["adapter_type"] == "CPU" and a.info["backend_type"] == "Vulkan"
             for a in wgpu.gpu.enumerate_adapters_sync()
         ):
@@ -120,7 +120,7 @@ class TestP12Vulkan(unittest.TestCase):
         self._run_suite(rt, "LAVAPIPE-CPU")
         self._check_widths(rt)
 
-    @unittest.skipUnless(os.environ.get("FOLD12_GPU_BENCH") == "1", "opt-in GPU benchmark")
+    @unittest.skipUnless((os.environ.get("KOYORI_GPU_BENCH") or os.environ.get("FOLD12_GPU_BENCH")) == "1", "opt-in GPU benchmark")
     def test_vulkan_discrete_gpu_and_bench(self):
         if not any(a.info["adapter_type"] in ("DiscreteGPU", "IntegratedGPU")
                    and a.info["backend_type"] in ("Vulkan", "Metal")

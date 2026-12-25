@@ -33,7 +33,7 @@
 static inline int p12_kv_check_launch(const char* tag) {
     cudaError_t _e = cudaGetLastError();
     if (_e != cudaSuccess) {
-        fprintf(stderr, "[LLM-Fold12] CUDA launch error in %s: %s (%d)\n",
+        fprintf(stderr, "[Koyori] CUDA launch error in %s: %s (%d)\n",
                 tag, cudaGetErrorString(_e), (int)_e);
     }
     return (int)_e;

@@ -1,4 +1,4 @@
--- LLM-Fold12 (P12) Bit-Exact Lossless BF16 Encoding Specification & Proof in AnTT
+-- Koyori (P12) Bit-Exact Lossless BF16 Encoding Specification & Proof in AnTT
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true

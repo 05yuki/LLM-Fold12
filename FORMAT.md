@@ -1,11 +1,11 @@
-# LLM-Fold12 (`p12` / `p12-KV`) Bit-Level Format Specification
+# Koyori (`p12` / `p12-KV`) Bit-Level Format Specification
 
 This specification covers linear and MoE weights, GPU KV blocks, FP8 decode and per-layer embeddings.
 See [precision and test coverage](docs/precision.md) for runtime behavior and [the CUDA sources](csrc/) for the implementations.
 
 ### Compatibility with Yuzuri
 
-This repository defines the **Fold12 static LUT** layout. The packer selects up to 15
+This repository defines the **Koyori static LUT** layout. The packer selects up to 15
 frequent exponents per matrix and keeps sparse exceptions in CSR. Codes depend on the matrix LUT.
 [Yuzuri](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#format)
 maintains its own kernels. Its static weights use a contiguous exponent window.
@@ -171,14 +171,14 @@ the device limit per axis.
 
 ---
 
-## 6. Format Variants Across LLM-Fold12 and Yuzuri
+## 6. Format Variants Across Koyori and Yuzuri
 
 All four binary variants share the same 12-bit BF16 decomposition (`sm` sign+mantissa byte, 4-bit exponent code `0..14` via a 16-byte LUT with `15` for `+0.0`/escape, and zero-normalized `-0.0 -> +0.0`), but differ in LUT selection and escape container:
 
 | Variant | LUT | Escape Container | Primary Consumer |
 | --- | --- | --- | --- |
-| `p12-lut` (Section 2) | Arbitrary Top-15 `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `LLM-Fold12` (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu`, `vulkan/p12_vulkan.py`) |
-| `p12-window` | Contiguous 15-exponent window `[base..base+14, 0]` passed as `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `yuzuri` static linear/MoE (`p12_runtime.py`) sharing `LLM-Fold12` core kernels |
+| `p12-lut` (Section 2) | Arbitrary Top-15 `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `Koyori` (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu`, `vulkan/p12_vulkan.py`) |
+| `p12-window` | Contiguous 15-exponent window `[base..base+14, 0]` passed as `exp_lut[16]` | CSR (`rowptr`, `ecol`, `ev`) | `yuzuri` static linear/MoE (`p12_runtime.py`) sharing `Koyori` core kernels |
 | `p12-hot-slot` | Per-matrix Top-15 `exp_lut[16]` | Per-slot `rowspan[rows]` (`uint32 off, len`) + shared `esc_ring` (`uint32` packed col+bf16) | `yuzuri` VMM hot-lend slots (`p12_hot_arena.cu`) |
 | `P12B-arena` | Per-expert Top-15 `lut[16]` at header offset `+48` | Flat `esc_idx[esc_count]` (`uint32`) + `esc_val[esc_count]` (`uint16`) inside each expert blob | `kt-kernel` CPU AVX2 arena (`kt-kernel-bf16-p12-arena.patch`) & `yuzuri` GPU arena unpack (`p12_hot_arena.cu`) |
 

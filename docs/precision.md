@@ -48,7 +48,7 @@ Either case can change attention results.
 - Increase `YUZURI_1CAT_P12_KV_ESC_PER_BLOCK` before launch to reserve more space.
 - The Python hook warns on detected drops. `YUZURI_1CAT_P12_KV_STRICT=1` raises an error at the check.
   Checks run on eager or prefill steps, so detection can be delayed during CUDA graph replay.
-- With `prometheus_client` installed, monitor `llm_fold12_p12_kv_escape_drops_total` by `kind` (`k` or `v`).
+- With `prometheus_client` installed, monitor `koyori_p12_kv_escape_drops_total` by `kind` (`k` or `v`).
 
 ## Verification
 

@@ -20,13 +20,13 @@ class TestCompileCacheFactors(unittest.TestCase):
         env = {
             "P12_MIN_WEIGHTS": "1048576",
             "P12_GEMV_MAX": "4",
-            "LLM_FOLD12": "1",
-            "LLM_FOLD12_LIB_DIR": "/tmp/libs",
+            "KOYORI": "1",
+            "KOYORI_LIB_DIR": "/tmp/libs",
             "G31_GEMM_ATTN": "1",
         }
         self.assertEqual(
             env_factors(env),
-            {"G31_GEMM_ATTN": "1", "LLM_FOLD12": "1", "P12_GEMV_MAX": "4", "P12_MIN_WEIGHTS": "1048576"},
+            {"G31_GEMM_ATTN": "1", "KOYORI": "1", "P12_GEMV_MAX": "4", "P12_MIN_WEIGHTS": "1048576"},
         )
 
     def test_digest_follows_the_sources(self):

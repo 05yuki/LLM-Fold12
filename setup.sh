@@ -64,7 +64,7 @@ fi
 
 if [[ "${INSTALL_PLUGIN:-0}" == "1" ]]; then
   echo ""
-  echo "Installing LLM-Fold12 as a vLLM plugin (vllm.general_plugins: llm_fold12)..."
+  echo "Installing Koyori as a vLLM plugin (vllm.general_plugins: koyori)..."
   if "$PYTHON" -m pip --version >/dev/null 2>&1; then
     "$PYTHON" -m pip install --no-build-isolation --no-deps -e "$ROOT"
   elif command -v uv >/dev/null 2>&1; then

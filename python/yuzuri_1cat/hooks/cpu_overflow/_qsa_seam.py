@@ -440,7 +440,7 @@ def _hook_qwen4_qsa(m) -> None:
                 if not _STATE.get("logged_span_cache"):
                     _STATE["logged_span_cache"] = True
                     print(
-                        f"[LLM-Fold12] qsa_span_hot_cache active on {dev}: "
+                        f"[Koyori] qsa_span_hot_cache active on {dev}: "
                         f"page_size={page_size}, hot_blocks={hc.hot_blocks}, "
                         f"n_slots={hc.n_slots} ({hc.hot_blocks * hc.blk_bytes / (1 << 20):.1f} MiB/layer, fused=1, unified=%d)" % int(hc.unified),
                         flush=True,
@@ -556,7 +556,7 @@ def _hook_qwen4_qsa(m) -> None:
                     if _QSA_PROF["n"] % 120 == 0:
                         k = _QSA_PROF["n"]
                         print(
-                            "[LLM-Fold12:qsa-prof] calls=%d avg_nq=%.2f idx=%.3fms wr=%.3fms "
+                            "[Koyori:qsa-prof] calls=%d avg_nq=%.2f idx=%.3fms wr=%.3fms "
                             "span_step=%.3fms attn=%.3fms cmiss=%.1f gmiss=%.1f fb=%d"
                             % (
                                 k,
@@ -582,7 +582,7 @@ def _hook_qwen4_qsa(m) -> None:
         if _prof_on and not _fused_wr_done and 0 < num_tokens <= 8 and not dense and not _STATE.get("logged_fused_miss"):
             _STATE["logged_fused_miss"] = True
             print(
-                f"[LLM-Fold12] fused_skip: qdim={query.dim()} nt={num_tokens} slib={_slib is not None} "
+                f"[Koyori] fused_skip: qdim={query.dim()} nt={num_tokens} slib={_slib is not None} "
                 f"bt_cpu={None if _bt_cpu is None else _bt_cpu.shape} bt={tuple(bt.shape)} "
                 f"ps={page_size} kv_c={self.kv_cache.is_contiguous()} cpu_c={cpu_kv.is_contiguous()} "
                 f"layer={self.layer_name}",
@@ -817,7 +817,7 @@ def _hook_qwen4_qsa(m) -> None:
                         if not _STATE.get("logged_span_cache"):
                             _STATE["logged_span_cache"] = True
                             print(
-                                f"[LLM-Fold12] qsa_span_hot_cache active on {dev}: "
+                                f"[Koyori] qsa_span_hot_cache active on {dev}: "
                                 f"page_size={page_size}, hot_blocks={hc.hot_blocks}, "
                                 f"n_slots={hc.n_slots} ({hc.hot_blocks * hc.blk_bytes / (1 << 20):.1f} MiB/layer)",
                                 flush=True,
@@ -860,7 +860,7 @@ def _hook_qwen4_qsa(m) -> None:
                             if _QSA_PROF["n"] % 120 == 0:
                                 k = _QSA_PROF["n"]
                                 print(
-                                    f"[LLM-Fold12:qsa-prof] calls={k} avg_nq={_QSA_PROF['nq_sum']/k:.2f} "
+                                    f"[Koyori:qsa-prof] calls={k} avg_nq={_QSA_PROF['nq_sum']/k:.2f} "
                                     f"idx={_QSA_PROF['idx_ms']/k:.3f}ms wr={_QSA_PROF['wr_ms']/k:.3f}ms "
                                     f"span_step={_QSA_PROF['step_ms']/k:.3f}ms attn={_QSA_PROF['attn_ms']/k:.3f}ms "
                                     f"cmiss={_QSA_PROF['cmiss']/k:.1f} gmiss={_QSA_PROF['gmiss']/k:.1f} fb={_QSA_PROF['fb']}",

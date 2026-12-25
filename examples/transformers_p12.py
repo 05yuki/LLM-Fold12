@@ -10,7 +10,7 @@ import argparse
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-import llm_fold12
+import koyori
 
 
 def main() -> None:
@@ -24,9 +24,9 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).to(device).eval()
 
-    summary = llm_fold12.fold_model(model, exclude=("lm_head",))
+    summary = koyori.fold_model(model, exclude=("lm_head",))
     print(
-        f"[LLM-Fold12] folded={summary.folded} skipped={summary.skipped} "
+        f"[Koyori] folded={summary.folded} skipped={summary.skipped} "
         f"BF16={summary.bf16_bytes / 1e9:.2f} GB -> p12={summary.p12_bytes / 1e9:.2f} GB "
         f"({summary.compression_ratio * 100:.1f}%)"
     )

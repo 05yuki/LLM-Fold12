@@ -814,7 +814,7 @@ def _hook_ple_layer(m) -> None:
                 if table.load_cache(cache_key, pin_memory=True):
                     table._p12_cache_hit = True
                     cache_hit = True
-                    print(f"[LLM-Fold12:p12_ple] loaded pre-packed cache {cache_key}", file=sys.stderr, flush=True)
+                    print(f"[Koyori:p12_ple] loaded pre-packed cache {cache_key}", file=sys.stderr, flush=True)
 
             passthrough = []
             packed_any = cache_hit and not getattr(table, "_p12_cache_announced", False)
@@ -845,7 +845,7 @@ def _hook_ple_layer(m) -> None:
                 if table.stats()["shards_loaded"] >= expected_shards and not getattr(table, "_p12_cache_saved", False):
                     if table.save_cache(cache_key):
                         table._p12_cache_saved = True
-                        print(f"[LLM-Fold12:p12_ple] saved pre-packed cache {cache_key}", file=sys.stderr, flush=True)
+                        print(f"[Koyori:p12_ple] saved pre-packed cache {cache_key}", file=sys.stderr, flush=True)
 
             loaded = orig(self, passthrough)
             if packed_any:
@@ -859,7 +859,7 @@ def _hook_ple_layer(m) -> None:
                         uva_note = f", uva=off({exc})"
                 st = table.stats()
                 print(
-                    f"[LLM-Fold12:p12_ple] packed {st['shards_loaded']}/{st['shards_total']} shards "
+                    f"[Koyori:p12_ple] packed {st['shards_loaded']}/{st['shards_total']} shards "
                     f"({st['rows']:,} rows): {st['raw_bf16_bytes'] / (1 << 30):.2f} GiB -> "
                     f"{st['packed_bytes'] / (1 << 30):.2f} GiB (-{st['saved_pct']:.1f}%, "
                     f"esc={st['escapes']:,}{uva_note})",

@@ -56,7 +56,7 @@ def _enabled() -> bool:
         if not _OVERFLOW_WARNED:
             _OVERFLOW_WARNED = True
             print(
-                "[LLM-Fold12] WARNING: p12-kv is mutually exclusive with CPU overflow KV "
+                "[Koyori] WARNING: p12-kv is mutually exclusive with CPU overflow KV "
                 "(YUZURI_1CAT_CPU_OVERFLOW_GIB > 0); disabling p12-kv.",
                 file=sys.stderr,
                 flush=True,
@@ -115,7 +115,7 @@ def _find_lib_path() -> str | None:
 
 def _check_cuda(rc: int, op: str) -> None:
     if rc != 0:
-        raise RuntimeError(f"[LLM-Fold12] p12-kv CUDA launch error in {op} (cudaError_t={rc})")
+        raise RuntimeError(f"[Koyori] p12-kv CUDA launch error in {op} (cudaError_t={rc})")
 
 
 def _get_lib():
@@ -205,7 +205,7 @@ def _ensure_layer_rings(
     if rings is not None:
         if rings[6] < pool_cap or rings[7] != esc_per_block:
             raise RuntimeError(
-                f"[LLM-Fold12] p12-kv escape pool cannot be resized mid-run "
+                f"[Koyori] p12-kv escape pool cannot be resized mid-run "
                 f"(existing cap={rings[6]}, esc_per_block={rings[7]}; "
                 f"requested cap={pool_cap}, esc_per_block={esc_per_block}) "
                 f"because live KV blocks hold escape offsets into the existing pool."
@@ -259,7 +259,7 @@ def _get_prom_esc_drops():
     try:
         from prometheus_client import Counter, REGISTRY
 
-        name = "llm_fold12_p12_kv_escape_drops_total"
+        name = "koyori_p12_kv_escape_drops_total"
         existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name)
         if existing is not None:
             _PROM_ESC_DROPS = existing
@@ -300,7 +300,7 @@ def _check_ring_overflow(impl, k_drop, v_drop, esc_per_block: int, num_tokens: i
             if dv > 0:
                 ctr.labels(kind="v").inc(dv)
         msg = (
-            f"[LLM-Fold12] WARNING: p12-kv per-block escape pool overflowed "
+            f"[Koyori] WARNING: p12-kv per-block escape pool overflowed "
             f"(k_dropped={kd}, v_dropped={vd}, esc_per_block={esc_per_block}). "
             f"Overflowed high outliers clamped to 15-exp window boundary; increase YUZURI_1CAT_P12_KV_ESC_PER_BLOCK."
         )
@@ -519,7 +519,7 @@ def _hook_triton_attn(m) -> None:
             if not _LOGGED:
                 _LOGGED = True
                 print(
-                    f"[LLM-Fold12] p12-kv active: D={self.head_size} packed_bytes={packed_bytes(self.head_size)} "
+                    f"[Koyori] p12-kv active: D={self.head_size} packed_bytes={packed_bytes(self.head_size)} "
                     f"({100.0 * (1.0 - packed_bytes(self.head_size) / (2.0 * self.head_size)):.1f}% KV VRAM saved)",
                     flush=True,
                 )

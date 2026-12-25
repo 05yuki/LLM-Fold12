@@ -1,40 +1,40 @@
-![LLM-Fold12 — Lossless 12-Bit BF16 Packing for CUDA, Vulkan & Metal](docs/llm-fold12-cover.jpg)
+![Koyori — Lossless 12-Bit BF16 Packing for CUDA, Vulkan & Metal](docs/koyori-cover.jpg)
 
-# LLM-Fold12
+# Koyori
 
-LLM-Fold12 is an engine-agnostic lossless 12-bit BF16 (`p12`) weight format, kernel suite, and transparent MOD for PyTorch, CUDA, Vulkan, and Metal.
+Koyori is an engine-agnostic lossless 12-bit BF16 (`p12`) weight format, kernel suite, and transparent MOD for PyTorch, CUDA, Vulkan, and Metal.
 Models stay unmodified BF16 checkpoints while eligible weights are packed on the fly to 12 bits per weight (~25% smaller memory footprint, zero offline conversion, zero calibration).
 
 Packing preserves every finite BF16 weight value bit-exactly and normalizes `-0.0` to `+0.0`. [KV cache precision](#precision-and-limits) depends on the input dtype and available escape space.
 
-[Backends](#backends-and-integrations) · [1CatRT MOD](https://github.com/05yuki/LLM-Fold12-1CatRT) · [Quick start](#quick-start) · [Compatibility](docs/runtime.md) · [Benchmarks](docs/benchmarks.md) · [Accuracy](docs/accuracy.md) · [Format](FORMAT.md)
+[Backends](#backends-and-integrations) · [1CatRT MOD](https://github.com/05yuki/koyori-1catrt) · [Quick start](#quick-start) · [Compatibility](docs/runtime.md) · [Benchmarks](docs/benchmarks.md) · [Accuracy](docs/accuracy.md) · [Format](FORMAT.md)
 
 > [!NOTE]
 > Looking for the **1CatRT integration** (4× Tesla V100-SXM2 16 GB, native SM70 HMMA884 + MoE, 1M host-mapped CPU KV, 7 models / 10 configs)?
-> It lives in the companion repository **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)** (same core/extension split as `yuzuri` / `yuzuri-deepseek-v4.1-flash-1017`).
+> It lives in the companion repository **[05yuki/koyori-1catrt](https://github.com/05yuki/koyori-1catrt)** (same core/extension split as `yuzuri` / `yuzuri-deepseek-v4.1-flash-1017`).
 
 ## Backends and integrations
 
 | Backend / Target | Hardware | Integration | What it provides |
 |---|---|---|---|
-| **PyTorch / Hugging Face** | CUDA, Apple MPS, CPU (AVX2+OMP) | [`llm_fold12.fold_model()`](python/llm_fold12/mod.py) · [`mps_kernels.py`](python/llm_fold12/mps_kernels.py) · [`csrc/p12_cpu.c`](csrc/p12_cpu.c) | Transparent BF16 `nn.Linear` -> `P12Linear` drop-in MOD (native CUDA `libp12_v2.so`, native Metal via `torch.mps.compile_shader`, `libp12_cpu.so` 49.7× AVX2+OMP on CPU) |
-| **vLLM** | NVIDIA SM70–SM120 | Built-in plugin (`LLM_FOLD12=1`) · [`serve.sh`](serve.sh) | On-the-fly weight packing, MoE, optional `p12-KV` |
+| **PyTorch / Hugging Face** | CUDA, Apple MPS, CPU (AVX2+OMP) | [`koyori.fold_model()`](python/llm_fold12/mod.py) · [`mps_kernels.py`](python/llm_fold12/mps_kernels.py) · [`csrc/p12_cpu.c`](csrc/p12_cpu.c) | Transparent BF16 `nn.Linear` -> `P12Linear` drop-in MOD (native CUDA `libp12_v2.so`, native Metal via `torch.mps.compile_shader`, `libp12_cpu.so` 49.7× AVX2+OMP on CPU) |
+| **vLLM** | NVIDIA SM70–SM120 | Built-in plugin (`KOYORI=1`) · [`serve.sh`](serve.sh) | On-the-fly weight packing, MoE, optional `p12-KV` |
 | **SGLang (Yuzuri)** | NVIDIA SM120 / Dual-EPYC | [05yuki/yuzuri](https://github.com/05yuki/yuzuri) | Links `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, `csrc/p12_lora.cu` |
-| **1CatRT** | NVIDIA SM70 (4× V100) | [05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT) | Dedicated 1CatRT MOD (native SM70 HMMA884 + MoE, 1M CPU KV, 10-config benchmark suite) |
+| **1CatRT** | NVIDIA SM70 (4× V100) | [05yuki/koyori-1catrt](https://github.com/05yuki/koyori-1catrt) | Dedicated 1CatRT MOD (native SM70 HMMA884 + MoE, 1M CPU KV, 10-config benchmark suite) |
 | **Vulkan & Metal** | Apple Silicon, Vulkan GPUs, Lavapipe CPU | [`vulkan/p12_vulkan.py`](vulkan/p12_vulkan.py) | Standalone WGSL GEMV and batched GEMM kernels via `wgpu` |
 | **Formal Proofs & Rattle** | Host (AnTT / Rattle) | [`proofs/`](proofs) · [`rattle_p12/`](rattle_p12) | Machine-checked bit-exact `p12` pack/unpack and paged attention proofs (20 proved theorems + 30 definitions/types checked by AnTT; proofs cover the mathematical model and core 6 Rattle helpers, not the AVX2/CUDA kernels) |
 
 ## Transparent PyTorch MOD (any Hugging Face BF16 model)
 
-Your model code continues to treat weights as standard BF16 while `llm_fold12.fold_model(model)` transparently replaces eligible `nn.Linear` layers with lossless 12-bit `P12Linear`:
+Your model code continues to treat weights as standard BF16 while `koyori.fold_model(model)` transparently replaces eligible `nn.Linear` layers with lossless 12-bit `P12Linear`:
 
 ```python
 import torch
 from transformers import AutoModelForCausalLM
-import llm_fold12
+import koyori
 
 model = AutoModelForCausalLM.from_pretrained("...", dtype=torch.bfloat16).cuda().eval()
-summary = llm_fold12.fold_model(model, exclude=("lm_head",))
+summary = koyori.fold_model(model, exclude=("lm_head",))
 print(f"folded={summary.folded}, ratio={summary.compression_ratio:.3f}")
 ```
 
@@ -83,7 +83,7 @@ Zero external dependencies beyond PyTorch on macOS MPS (`Qwen/Qwen2.5-1.5B-Instr
 
 ### 1CatRT (Four Tesla V100-SXM2 GPUs)
 
-For the dedicated 1CatRT MOD (`apply.sh`, SM70 HMMA884 + MoE, 1M host-mapped CPU KV, Gemma 4 SWA Ring KV) and full 7-model / 10-config benchmark tables (`NemoChonk-95B`, `Muse-Glimmer-30B`, `Qwen4-35B`, `Qwen3.8-27B`, `Qwen3.5-35B`, `Gemma 4 31B/26B`), see **[05yuki/LLM-Fold12-1CatRT](https://github.com/05yuki/LLM-Fold12-1CatRT)**.
+For the dedicated 1CatRT MOD (`apply.sh`, SM70 HMMA884 + MoE, 1M host-mapped CPU KV, Gemma 4 SWA Ring KV) and full 7-model / 10-config benchmark tables (`NemoChonk-95B`, `Muse-Glimmer-30B`, `Qwen4-35B`, `Qwen3.8-27B`, `Qwen3.5-35B`, `Gemma 4 31B/26B`), see **[05yuki/koyori-1catrt](https://github.com/05yuki/koyori-1catrt)**.
 
 ### CPU Pack / Unpack (`libp12_cpu.so` & Rattle `libp12_rattle.so`)
 
@@ -94,7 +94,7 @@ Measured on a `4096×4096` BF16 weight matrix (`33.6 MB`, bit-exact parity acros
 | `pack_bf16` | 296.59 ms | 120.69 ms (`2.5×`) | **5.96 ms** (`5.63 GB/s`) | **49.7×** |
 | `unpack_bf16` | 195.19 ms | 61.78 ms (`3.2×`) | **8.07 ms** (`4.16 GB/s`) | **24.2×** |
 
-Set `LLM_FOLD12_USE_RATTLE=1` (with `LLM_FOLD12_LIB_DIR` pointing to `rattle_p12/bazel-bin`) to run `llm_fold12.fold_model()` on the Rattle-compiled shared library `libp12_rattle.so` (the 6 core bit-packing helpers in `rattle_p12/src/lib.rt` are formally proved in AnTT; the C-ABI pointer/CSR FFI wrapper in `rattle_p12/ffi/lib.rt` is compiled with `proved = False`).
+Set `KOYORI_USE_RATTLE=1` (with `KOYORI_LIB_DIR` pointing to `rattle_p12/bazel-bin`) to run `koyori.fold_model()` on the Rattle-compiled shared library `libp12_rattle.so` (the 6 core bit-packing helpers in `rattle_p12/src/lib.rt` are formally proved in AnTT; the C-ABI pointer/CSR FFI wrapper in `rattle_p12/ffi/lib.rt` is compiled with `proved = False`).
 
 - **Vulkan & Metal (Apple M6, RTX 5070 Ti) & kernel timings**: see [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -110,8 +110,8 @@ python -m pip install numpy wgpu==0.33.0
 python -m unittest discover -s tests -p test_p12_vulkan.py -v
 ```
 
-The CPU test uses Mesa Lavapipe. Set `FOLD12_REQUIRE_LAVAPIPE=1` to require a Vulkan CPU adapter.
-Set `FOLD12_GPU_BENCH=1` to include the correctness checks and benchmark on a Vulkan or Metal GPU.
+The CPU test uses Mesa Lavapipe. Set `KOYORI_REQUIRE_LAVAPIPE=1` to require a Vulkan CPU adapter.
+Set `KOYORI_GPU_BENCH=1` to include the correctness checks and benchmark on a Vulkan or Metal GPU.
 
 ## Quick start
 
@@ -121,8 +121,8 @@ You also need an NVIDIA GPU, `nvidia-smi`, a CUDA toolkit with `nvcc` and a host
 ### Build
 
 ```bash
-git clone https://github.com/05yuki/LLM-Fold12.git
-cd LLM-Fold12
+git clone https://github.com/05yuki/koyori.git
+cd koyori
 ./setup.sh
 ```
 
@@ -140,7 +140,7 @@ Replace the path with a local BF16 checkpoint directory containing `config.json`
 MODEL=/path/to/Qwen3.5-9B TP=1 CTX=16384 EXTRA=--enforce-eager ./serve.sh
 ```
 
-Direct `vllm serve` launches require `LLM_FOLD12=1` or `YUZURI_1CAT=1` to enable hooks. See [plugin installation and model examples](docs/runtime.md#install-the-plugin).
+Direct `vllm serve` launches require `KOYORI=1` or `YUZURI_1CAT=1` to enable hooks. See [plugin installation and model examples](docs/runtime.md#install-the-plugin).
 
 ### Verify in another terminal
 
@@ -166,7 +166,7 @@ The sign and fraction stay intact. The [format specification](FORMAT.md) describ
 - **GPU KV.** Optional `p12-KV` uses `TRITON_ATTN`. BF16 values round-trip within the escape budget, subject to zero normalization. FP16 inputs round to BF16 first. Overflow can change values.
 - **Host KV.** CPU overflow uses a separate packing path. The launcher disables GPU `p12-KV` when `OVERFLOW_KV_GB` is positive.
 
-See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md). [Yuzuri](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#lossless-12-bit-bf16-p12) links `LLM-Fold12`'s `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, and `csrc/p12_lora.cu` alongside its own KT hot-lend and `P12B` CPU arena kernels (`p12_hot_arena.cu`).
+See [precision and overflow handling](docs/precision.md) and [numerical and retrieval checks](docs/accuracy.md). [Yuzuri](https://github.com/05yuki/yuzuri/blob/main/docs/details.md#lossless-12-bit-bf16-p12) links `Koyori`'s `csrc/p12_v2.cu`, `csrc/p12_moe.cu`, and `csrc/p12_lora.cu` alongside its own KT hot-lend and `P12B` CPU arena kernels (`p12_hot_arena.cu`).
 
 ## Related work
 

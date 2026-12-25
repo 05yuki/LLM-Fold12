@@ -83,7 +83,7 @@ def _hook_v2_model_runner(m) -> None:
         _STATE["step_has_overflow"] = has_ovf
         _STATE["mr_ovf_checked"] = mr_checked
         if has_ovf and not _STATE["logged_overflow"]:
-            print("[LLM-Fold12] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
+            print("[Koyori] cpu_overflow_kv (v2-mr): emergency CPU overflow active (downgrading FULL CG)", flush=True)
             _STATE["logged_overflow"] = True
         return orig(self, scheduler_output, dummy_run)
 
@@ -136,7 +136,7 @@ def _hook_v2_model_runner(m) -> None:
                     if _st["n"] % 20 == 0:
                         k = _st["n"]
                         print(
-                            f"[LLM-Fold12:step-prof] steps={k} exec={_st['exec']/k:.2f}ms "
+                            f"[Koyori:step-prof] steps={k} exec={_st['exec']/k:.2f}ms "
                             f"samp_total={_st['samp']/k:.2f}ms (eagle={_st['eagle']/k:.2f}ms) "
                             f"gap={_st['gap']/k:.2f}ms total={(_st['exec']+_st['samp']+_st['gap'])/k:.2f}ms",
                             flush=True,
@@ -184,7 +184,7 @@ def _prepare_qsa_stages(device, _hot_spans_target, torch):
             if not _STATE.get("logged_span_cache"):
                 _STATE["logged_span_cache"] = True
                 print(
-                    "[LLM-Fold12] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1, unified=%d)"
+                    "[Koyori] qsa_span_hot_cache active on %s: page_size=%d, hot_blocks=%d, n_slots=%d (%.1f MiB/layer, fused=1, unified=%d)"
                     % (
                         device,
                         _ps,
@@ -237,7 +237,7 @@ def _hook_v2_cudagraph(m) -> None:
                     if _dk not in _seen:
                         _seen.add(_dk)
                         print(
-                            f"[LLM-Fold12:cg] {type(self).__name__} nt={num_tokens} -> SPLIT_FULL ({len(split_map[desc][0])} graphs)",
+                            f"[Koyori:cg] {type(self).__name__} nt={num_tokens} -> SPLIT_FULL ({len(split_map[desc][0])} graphs)",
                             flush=True,
                         )
                 return desc
@@ -259,7 +259,7 @@ def _hook_v2_cudagraph(m) -> None:
                 if _dk not in _seen:
                     _seen.add(_dk)
                     print(
-                        f"[LLM-Fold12:cg] {type(self).__name__} nt={num_tokens} -> {res.cg_mode.name} "
+                        f"[Koyori:cg] {type(self).__name__} nt={num_tokens} -> {res.cg_mode.name} "
                         f"(orig={desc.cg_mode.name})",
                         flush=True,
                     )
@@ -377,14 +377,14 @@ def _hook_v2_cudagraph(m) -> None:
                         n_deep = sum(1 for c in sc["qsa_calls"] if c[0] == "deep")
                         kind = "deep" if n_deep == len(sc["qsa_calls"]) else ("mixed" if n_deep else "outer")
                         print(
-                            "[LLM-Fold12] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits (%s)"
+                            "[Koyori] captured split FULL CUDA graph on %s: nt=%d, %d segments / %d QSA splits (%s)"
                             % (self.device, desc.num_tokens, len(sc["graphs"]), len(sc["qsa_calls"]), kind),
                             flush=True,
                         )
                     elif len(sc["graphs"]) == 1 and not sc["qsa_calls"] and sc.get("reuse_hits", 0) > 0:
                         split_map[desc] = (sc["graphs"], [])
                         print(
-                            "[LLM-Fold12] captured zero-bridge FULL CUDA graph on %s: nt=%d, %d QSA reuse hits (%s)"
+                            "[Koyori] captured zero-bridge FULL CUDA graph on %s: nt=%d, %d QSA reuse hits (%s)"
                             % (self.device, desc.num_tokens, sc["reuse_hits"], "multistep" if is_multistep else "decode"),
                             flush=True,
                         )
@@ -465,7 +465,7 @@ def _hook_v2_cudagraph(m) -> None:
                             if _deep_prof_st["n"] % 130 == 0:
                                 k = _deep_prof_st["n"]
                                 print(
-                                    "[LLM-Fold12:deep-prof] calls=%d graph_seg=%.3fms bridge=%.3fms cmiss=%.1f gmiss=%.1f"
+                                    "[Koyori:deep-prof] calls=%d graph_seg=%.3fms bridge=%.3fms cmiss=%.1f gmiss=%.1f"
                                     % (
                                         k,
                                         _deep_prof_st["graph_ms"] / k,

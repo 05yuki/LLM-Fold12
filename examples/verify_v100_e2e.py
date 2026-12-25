@@ -1,4 +1,4 @@
-"""End-to-end 4x V100 verification of LLM-Fold12 transparent BF16 -> p12 MOD.
+"""End-to-end 4x V100 verification of Koyori transparent BF16 -> p12 MOD.
 
 Loads a full 27B-class BF16 Hugging Face model directly across multiple GPUs
 without requiring `accelerate`, runs a baseline BF16 forward + greedy generate,
@@ -22,8 +22,8 @@ import torch.nn as nn
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForImageTextToText, AutoTokenizer
 
-import llm_fold12
-from llm_fold12 import mod as p12_mod
+import koyori
+from koyori import mod as p12_mod
 
 
 def _to_device(obj, dev: torch.device):
@@ -225,8 +225,8 @@ def fold_inplace_via_cpu(model: nn.Module, verify_every: int = 20):
                     dev = w.device
                     w_cpu = w.detach().to("cpu")
                     bias_dev = child.bias.detach() if child.bias is not None else None
-                    sm, ex, lut, rowptr, ecol, eval_fp32 = llm_fold12.pack_bf16(w_cpu)
-                    p12 = llm_fold12.P12Linear(
+                    sm, ex, lut, rowptr, ecol, eval_fp32 = koyori.pack_bf16(w_cpu)
+                    p12 = koyori.P12Linear(
                         in_features=child.in_features,
                         out_features=child.out_features,
                         sm=sm.to(dev, non_blocking=True),

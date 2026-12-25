@@ -23,7 +23,7 @@ _features.register(
 )
 
 _NOT_A_CHOICE = ("_LIB", "_LIB_DIR", "_RUN_DIR")
-_ENV_PREFIXES = ("YUZURI_1CAT", "LLM_FOLD12", "P12_", "G31_GEMM_ATTN")
+_ENV_PREFIXES = ("KOYORI", "YUZURI_1CAT", "LLM_FOLD12", "P12_", "G31_GEMM_ATTN")
 _DIGEST = []
 
 

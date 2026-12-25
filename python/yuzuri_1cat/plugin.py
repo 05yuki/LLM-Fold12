@@ -1,10 +1,10 @@
-"""vLLM general plugin entry point (`vllm.general_plugins`: `llm_fold12`).
+"""vLLM general plugin entry point (`vllm.general_plugins`: `koyori`).
 
 Installed via `pip install -e .` (or `pip install .`) so vLLM / 1Cat-vLLM discovers
-and loads LLM-Fold12 automatically in every process (API server, EngineCore, and TP
+and loads Koyori automatically in every process (API server, EngineCore, and TP
 workers) without requiring `PYTHONPATH` or `sitecustomize.py`.
 
-Set LLM_FOLD12=1 or YUZURI_1CAT=1 to enable hooks for a launch.
+Set KOYORI=1 (or legacy LLM_FOLD12=1 / YUZURI_1CAT=1) to enable hooks for a launch.
 Individual features (`YUZURI_1CAT_P12_LINEAR`, `YUZURI_1CAT_P12_MOE`, `YUZURI_1CAT_P12_KV`,
 etc.) retain their normal opt-in / auto-detect environment controls.
 """

@@ -25,10 +25,10 @@ class TestVllmPlugin(unittest.TestCase):
         self.assertTrue(pyproject.exists(), "pyproject.toml must exist at repo root")
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         eps = data.get("project", {}).get("entry-points", {}).get("vllm.general_plugins", {})
-        self.assertEqual(eps.get("llm_fold12"), "llm_fold12:register")
+        self.assertEqual(eps.get("koyori"), "koyori:register")
         # Ensure sitecustomize.py is NOT packaged as a top-level module in wheels
         pkg_find = data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {})
-        self.assertEqual(pkg_find.get("include"), ["yuzuri_1cat*", "llm_fold12*"])
+        self.assertEqual(pkg_find.get("include"), ["koyori*", "yuzuri_1cat*", "llm_fold12*"])
 
     def test_register_installs_finder_idempotently(self):
         with mock.patch.dict(os.environ, {"YUZURI_1CAT": "1"}, clear=True):
@@ -45,7 +45,7 @@ class TestVllmPlugin(unittest.TestCase):
             self.assertFalse(os.environ)
 
     def test_public_prefix(self):
-        with mock.patch.dict(os.environ, {"LLM_FOLD12": "1", "LLM_FOLD12_P12_LINEAR": "0"}, clear=True):
+        with mock.patch.dict(os.environ, {"KOYORI": "1", "KOYORI_P12_LINEAR": "0"}, clear=True):
             plugin.register()
             self.assertIsNotNone(_finder.FINDER)
             self.assertEqual(os.environ["YUZURI_1CAT_P12_LINEAR"], "0")

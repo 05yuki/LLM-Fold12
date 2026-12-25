@@ -24,7 +24,7 @@ This comparison covers one response.
 The stock baseline used eager mode because of an [SM70 in-place MoE issue](https://github.com/1CatAI/1Cat-vLLM/issues/1664).
 With the affected compiler path, perplexity reached 21.7 million on the templated prompt and 525,000 on raw text.
 On a separate 58-token reply, disabling in-place output gave NLL 2.7016 versus 2.6848 in eager mode.
-LLM-Fold12 disables that path under Inductor.
+Koyori disables that path under Inductor.
 
 For the serving check, set `SERVED_NAME=gemma-4-26b` when launching this model. Use a separate terminal:
 

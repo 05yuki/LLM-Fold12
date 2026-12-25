@@ -6,6 +6,7 @@ import unittest
 import torch
 import torch.nn as nn
 
+import koyori
 import llm_fold12
 
 
@@ -18,8 +19,8 @@ class FoldModelApiTests(unittest.TestCase):
         w[1, 3] = torch.tensor(1e20, dtype=torch.bfloat16)
         w[7, 19] = torch.tensor(-1e-20, dtype=torch.bfloat16)
 
-        packed = llm_fold12.pack_bf16(w)
-        rec = llm_fold12.unpack_bf16(*packed)
+        packed = koyori.pack_bf16(w)
+        rec = koyori.unpack_bf16(*packed)
 
         expected = w.clone()
         expected[0, 0] = torch.tensor(0.0, dtype=torch.bfloat16)
@@ -36,13 +37,13 @@ class FoldModelApiTests(unittest.TestCase):
         with torch.no_grad():
             ref = model(x)
 
-        summary = llm_fold12.fold_model(model)
+        summary = koyori.fold_model(model)
         self.assertEqual(summary.folded, 2)
         self.assertEqual(summary.skipped, 0)
         self.assertLess(summary.p12_bytes, summary.bf16_bytes)
         self.assertLess(summary.compression_ratio, 0.80)
-        self.assertIsInstance(model[0], llm_fold12.P12Linear)
-        self.assertIsInstance(model[2], llm_fold12.P12Linear)
+        self.assertIsInstance(model[0], koyori.P12Linear)
+        self.assertIsInstance(model[2], koyori.P12Linear)
 
         with torch.no_grad():
             out = model(x)
@@ -58,10 +59,10 @@ class FoldModelApiTests(unittest.TestCase):
                 self.lm_head = nn.Linear(32, 16, dtype=torch.bfloat16)
 
         net = TinyNet()
-        summary = llm_fold12.fold_model(net, exclude=("lm_head",))
+        summary = koyori.fold_model(net, exclude=("lm_head",))
         self.assertEqual(summary.folded, 1)
         self.assertEqual(summary.skipped, 2)
-        self.assertIsInstance(net.proj, llm_fold12.P12Linear)
+        self.assertIsInstance(net.proj, koyori.P12Linear)
         self.assertIsInstance(net.fp32_head, nn.Linear)
         self.assertIsInstance(net.lm_head, nn.Linear)
 
@@ -69,9 +70,10 @@ class FoldModelApiTests(unittest.TestCase):
         torch.manual_seed(7)
         lin = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
         with torch.no_grad():
+            lin.weight[0, :24] = (2.0 ** torch.arange(-12, 12, dtype=torch.float32)).to(torch.bfloat16)
             lin.weight[0, 0] = torch.tensor(1e20, dtype=torch.bfloat16)
             lin.weight[3, 17] = torch.tensor(-1e-20, dtype=torch.bfloat16)
-        p12 = llm_fold12.P12Linear.from_linear(lin)
+        p12 = koyori.P12Linear.from_linear(lin)
         self.assertGreater(p12.p12_eval.numel(), 0)
         ref = p12.dequantize().clone()
 
@@ -79,6 +81,10 @@ class FoldModelApiTests(unittest.TestCase):
             cast(p12)
             self.assertEqual(p12.p12_eval.dtype, torch.float32)
             self.assertTrue(torch.equal(p12.dequantize().view(torch.uint16), ref.view(torch.uint16)))
+
+    def test_legacy_llm_fold12_import_alias(self) -> None:
+        self.assertIs(llm_fold12.fold_model, koyori.fold_model)
+        self.assertIs(llm_fold12.P12Linear, koyori.P12Linear)
 
 
 if __name__ == "__main__":

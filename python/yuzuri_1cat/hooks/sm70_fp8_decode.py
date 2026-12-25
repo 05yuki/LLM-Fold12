@@ -280,7 +280,7 @@ def _hook_unified_attn(m) -> None:
                             _LOGGED.add(key)
                             kv_tag = "fp16" if kv_is_fp16 else "fp8_e5m2"
                             print(
-                                f"[LLM-Fold12] sm70_fp8_decode active "
+                                f"[Koyori] sm70_fp8_decode active "
                                 f"(kv={kv_tag}, q_len={max_sq}, D={head_dim}, kv_h={num_kv_heads}, q_h={num_q_heads}, splits={num_splits}, sw={window})",
                                 flush=True,
                             )
@@ -288,7 +288,7 @@ def _hook_unified_attn(m) -> None:
             if not _LOGGED_SKIP:
                 _LOGGED_SKIP = True
                 print(
-                    f"[LLM-Fold12] sm70_fp8_decode skipped: "
+                    f"[Koyori] sm70_fp8_decode skipped: "
                     f"q={getattr(q, 'shape', None)}/{getattr(q, 'dtype', None)}, "
                     f"k={getattr(k, 'shape', None)}/{getattr(k, 'dtype', None)}, "
                     f"qmode={qmode}, sinks={kw.get('sinks') is not None}, "

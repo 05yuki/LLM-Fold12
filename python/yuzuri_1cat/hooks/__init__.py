@@ -1,4 +1,4 @@
-"""Built-in runtime hooks for LLM-Fold12 (model-agnostic & GPU-agnostic p12 runtime)."""
+"""Built-in runtime hooks for Koyori (model-agnostic & GPU-agnostic p12 runtime)."""
 from yuzuri_1cat.hooks import (  # noqa: F401
     compile_cache_factors,
     cpu_overflow_kv,

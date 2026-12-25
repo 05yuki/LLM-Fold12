@@ -1,4 +1,4 @@
--- LLM-Fold12 / 1CatRT SM70 PagedAttention (head_dim = 512) Formal Specification & Proof in AnTT
+-- Koyori / 1CatRT SM70 PagedAttention (head_dim = 512) Formal Specification & Proof in AnTT
 -- Proves:
 --   1. 2-chunk (2 x 256) element addressing bounds, injectivity, and surjectivity for head_dim = 512
 --   2. 2-chunk transposed K-block write bounds and injectivity (no chunk-0 / chunk-1 aliasing)

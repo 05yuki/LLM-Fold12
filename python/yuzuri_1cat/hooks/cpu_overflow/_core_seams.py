@@ -179,7 +179,7 @@ def _hook_kv_utils(m) -> None:
                     _STATE["n_gpu"] = n_gpu
                     _STATE["n_cpu"] = n_cpu
                     print(
-                        f"[LLM-Fold12] cpu_overflow_kv: total={cfgs[0].num_blocks} blocks "
+                        f"[Koyori] cpu_overflow_kv: total={cfgs[0].num_blocks} blocks "
                         f"(GPU={n_gpu}, CPU_overflow={n_cpu}, +{ob / (1 << 30):.2f} GiB/GPU pinned RAM)",
                         flush=True,
                     )
@@ -416,7 +416,7 @@ def _hook_runner(m) -> None:
                     _STATE["cpu_raw"][layer_name] = cpu_t
 
             print(
-                f"[LLM-Fold12] allocated 2-tier KV on {self.device}: GPU={n_gpu} blocks "
+                f"[Koyori] allocated 2-tier KV on {self.device}: GPU={n_gpu} blocks "
                 f"({gpu_bytes_tot / (1 << 30):.2f} GiB, keep_indexer_gpu={keep_idx}) + "
                 f"CPU_overflow={n_cpu} blocks ({cpu_bytes_tot / (1 << 30):.2f} GiB)",
                 flush=True,
@@ -531,7 +531,7 @@ def _hook_runner(m) -> None:
                 if not _STATE["logged_overflow"]:
                     mode_lbl = "downgrading FULL->PIECEWISE" if _use_pw else "forcing eager step"
                     print(
-                        f"[LLM-Fold12] cpu_overflow_kv: emergency CPU overflow active "
+                        f"[Koyori] cpu_overflow_kv: emergency CPU overflow active "
                         f"({mode_lbl} for CPU-backed blocks, dbg={_ovf_dbg})",
                         flush=True,
                     )
@@ -564,7 +564,7 @@ def _hook_runner(m) -> None:
             )
                 if has_overflow and not _STATE.get("logged_ovf_cg") and num_tokens <= 8:
                     _STATE["logged_ovf_cg"] = True
-                    print(f"[LLM-Fold12] overflow decode cg_mode={_res[0]} num_tokens={num_tokens}", flush=True)
+                    print(f"[Koyori] overflow decode cg_mode={_res[0]} num_tokens={num_tokens}", flush=True)
                 return _res
             finally:
                 if _orig_cg_dispatch is not None:
@@ -1055,7 +1055,7 @@ def _hook_attn_utils_v2(m) -> None:
                 _a2m_s = ",2M" if _any_shm_2m else ""
                 _extra_tag += f", shm_rep={_kv_rep}({'leader' if _is_leader else 'follower'}{_a2m_s})"
             print(
-                f"[LLM-Fold12] allocated 2-tier KV (v2) on {device}: GPU={n_gpu} blocks "
+                f"[Koyori] allocated 2-tier KV (v2) on {device}: GPU={n_gpu} blocks "
                 f"({gpu_gib:.2f} GiB, indexer_gpu={keep_gpu_bytes/(1<<30):.2f} GiB) + "
                 f"CPU_overflow={n_cpu} blocks ({cpu_gib:.2f} GiB phys{_extra_tag})",
                 flush=True,
@@ -1159,7 +1159,7 @@ def _hook_attn_utils_v2(m) -> None:
                         _STATE["step_has_overflow"] = has_overflow
             if has_overflow and not _STATE["logged_overflow"]:
                 print(
-                    "[LLM-Fold12] cpu_overflow_kv (v2): emergency CPU overflow active",
+                    "[Koyori] cpu_overflow_kv (v2): emergency CPU overflow active",
                     flush=True,
                 )
                 _STATE["logged_overflow"] = True
@@ -1197,7 +1197,7 @@ def _hook_kv_planning(m) -> None:
                 _STATE["n_gpu"] = n_gpu
                 _STATE["n_cpu"] = n_cpu
                 print(
-                    f"[LLM-Fold12] cpu_overflow_kv (upstream): total={cfgs[0].num_blocks} blocks "
+                    f"[Koyori] cpu_overflow_kv (upstream): total={cfgs[0].num_blocks} blocks "
                     f"(GPU={n_gpu}, CPU_overflow={n_cpu}, +{ob / (1 << 30):.2f} GiB/GPU pinned RAM)",
                     flush=True,
                 )
