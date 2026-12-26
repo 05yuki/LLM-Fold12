@@ -294,7 +294,9 @@ __global__ void __launch_bounds__(256, 1) k_p12_moe_group_build(
     int* __restrict__ gexp,
     int* __restrict__ goff,
     int* __restrict__ gpairs,
-    int* __restrict__ gcount) {
+    int* __restrict__ gcount,
+    float* __restrict__ out_f32,
+    int out_elems) {
   __shared__ int s_cnt[1024];
   __shared__ int s_wpos[1024];
   __shared__ int s_poff[8];
@@ -303,6 +305,21 @@ __global__ void __launch_bounds__(256, 1) k_p12_moe_group_build(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
+
+  if (out_f32 != nullptr) {
+    if ((out_elems & 3) == 0) {
+      float4* o4 = reinterpret_cast<float4*>(out_f32);
+      const int n4 = out_elems >> 2;
+      const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (int i = tid; i < n4; i += 256) {
+        o4[i] = z4;
+      }
+    } else {
+      for (int i = tid; i < out_elems; i += 256) {
+        out_f32[i] = 0.f;
+      }
+    }
+  }
 
   for (int e = tid; e < E; e += 256) {
     s_cnt[e] = 0;
@@ -640,9 +657,11 @@ __global__ void __launch_bounds__(128, 6) k_p12_moe_w2_grouped_t(
     const int* __restrict__ gexp,
     const int* __restrict__ goff,
     const int* __restrict__ gpairs,
-    float* __restrict__ pair_out,
+    const float* __restrict__ topk_weights,
+    float* __restrict__ out_f32,
     int H,
-    int N) {
+    int N,
+    int top_k) {
   p12_pdl_wait();
   const int ue = blockIdx.y;
   if (ue >= p12_ld_ca_i32(gcount)) {
@@ -716,7 +735,8 @@ __global__ void __launch_bounds__(128, 6) k_p12_moe_w2_grouped_t(
         acc += __shfl_down_sync(0xffffffffu, acc, o, LANES);
       }
       if (lane == 0) {
-        pair_out[(size_t)pr0 * H + r] = acc;
+        const float wt = p12_ld_ca_f32(topk_weights + pr0);
+        atomicAdd(out_f32 + (size_t)(pr0 / top_k) * H + r, acc * wt);
       }
     } else {
       int pr[4];
@@ -793,13 +813,26 @@ __global__ void __launch_bounds__(128, 6) k_p12_moe_w2_grouped_t(
             v += __shfl_down_sync(0xffffffffu, v, o, LANES);
           }
           if (lane == 0) {
-            pair_out[(size_t)pr[p] * H + r] = v;
+            const float wt = p12_ld_ca_f32(topk_weights + pr[p]);
+            atomicAdd(out_f32 + (size_t)(pr[p] / top_k) * H + r, v * wt);
           }
         }
       }
     }
   }
   p12_pdl_trigger();
+}
+
+// Single-pass L2-hot FP32 -> FP16/BF16 conversion after grouped atomicAdd W2.
+template <bool IS_BF16>
+__global__ void __launch_bounds__(256, 4) k_p12_moe_f32_to_io_t(
+    const float* __restrict__ out_f32,
+    uint16_t* __restrict__ out,
+    int total_elems) {
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  if (idx >= total_elems) return;
+  p12_pdl_wait();
+  store_io1<IS_BF16>(out + idx, p12_ld_ca_f32(out_f32 + idx));
 }
 
 // Deterministic weighted reduction over top_k from L2-hot pair_out[M*top_k, H].
@@ -1777,8 +1810,10 @@ static inline void launch_moe_grouped(
   int* gpairs = goff + (max_u + 1);
   int* gcount = gpairs + n_pairs;
 
+  const int out_elems = M * H;
   p12_launch_pdl(k_p12_moe_group_build, dim3(1), dim3(256), 0, s,
-      (const int*)topk_ids, n_pairs, E, gexp, goff, gpairs, gcount);
+      (const int*)topk_ids, n_pairs, E, gexp, goff, gpairs, gcount,
+      (float*)pair_out, out_elems);
 
   if (H >= 512) {
     p12_launch_pdl(k_p12_moe_w13_grouped_t<IS_BF16, 32>, dim3((N + 3) >> 2, max_u), 128, 0, s,
@@ -1799,18 +1834,17 @@ static inline void launch_moe_grouped(
         (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
         (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
         (const uint16_t*)mid, (const int*)gcount, (const int*)gexp, (const int*)goff, (const int*)gpairs,
-        (float*)pair_out, H, N);
+        (const float*)topk_weights, (float*)pair_out, H, N, top_k);
   } else {
     p12_launch_pdl(k_p12_moe_w2_grouped_t<IS_BF16, 16>, dim3((H + 7) >> 3, max_u), 128, 0, s,
         (const uint8_t*)w2_sm, (const uint8_t*)w2_ex, (const int*)w2_rowptr,
         (const int*)w2_ecol, (const float*)w2_eval, (const uint8_t*)w2_luts,
         (const uint16_t*)mid, (const int*)gcount, (const int*)gexp, (const int*)goff, (const int*)gpairs,
-        (float*)pair_out, H, N);
+        (const float*)topk_weights, (float*)pair_out, H, N, top_k);
   }
 
-  p12_launch_pdl(k_p12_moe_pair_reduce_t<IS_BF16>, dim3((H + 255) >> 8, M), 256, 0, s,
-      (const float*)pair_out, (const int*)topk_ids, (const float*)topk_weights,
-      (uint16_t*)out, E, H, top_k);
+  p12_launch_pdl(k_p12_moe_f32_to_io_t<IS_BF16>, dim3((out_elems + 255) >> 8), 256, 0, s,
+      (const float*)pair_out, (uint16_t*)out, out_elems);
 }
 
 extern "C" {

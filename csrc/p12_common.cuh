@@ -26,7 +26,7 @@ __device__ __forceinline__ uint4 p12_ld_stream_u4(const uint4* ptr) {
       : "l"(ptr));
   return r;
 #else
-  return __ldg(ptr);
+  return __ldcs(ptr);
 #endif
 }
 
@@ -43,7 +43,7 @@ __device__ __forceinline__ uint2 p12_ld_stream_u2(const uint2* ptr) {
       : "l"(ptr));
   return r;
 #else
-  return __ldg(ptr);
+  return __ldcs(ptr);
 #endif
 }
 
@@ -60,7 +60,7 @@ __device__ __forceinline__ uint32_t p12_ld_stream_u32(const uint32_t* ptr) {
       : "l"(ptr));
   return r;
 #else
-  return __ldg(ptr);
+  return __ldcs(ptr);
 #endif
 }
 
